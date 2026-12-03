@@ -1631,10 +1631,10 @@ prompt_reviewer_bots() { # candidates-file -> normalized bot list on stdout; all
     printf '%s' "reviewer bots> " >&2
     input=''
     if ! IFS= read -r input; then echo "aborted — nothing saved" >&2; return 1; fi   # EOF
-    case "$input" in
+    trimmed="${input#"${input%%[![:space:]]*}"}"; trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    case "$trimmed" in
       [Qq]|[Qq][Uu][Ii][Tt]) echo "aborted — nothing saved" >&2; return 1 ;;
     esac
-    trimmed="${input#"${input%%[![:space:]]*}"}"; trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
     [ -n "$trimmed" ] || { echo "aborted — nothing saved" >&2; return 1; }
     if norm="$(normalize_bots_input "$input" "$candf")"; then
       printf '%s' "$norm"; return 0

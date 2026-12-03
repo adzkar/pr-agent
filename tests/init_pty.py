@@ -247,6 +247,10 @@ scenario("q aborts", b"q\n", {
     "rc": 1, "out": ["aborted"],
 })
 
+scenario("whitespace-padded q aborts", b"  q  \n", {
+    "rc": 1, "out": ["aborted"],
+})
+
 scenario("ctrl-c aborts", b"\x03", {
     "rc": 130,
 })
