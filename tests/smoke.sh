@@ -35,6 +35,14 @@ esac
 exit 0
 STUB
 chmod +x "$G/gh"
+
+# stub devin — cmd_on preflights it before anything else; without it the
+# preflight would mask every validation fixture below on clean machines
+cat >"$G/devin" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+chmod +x "$G/devin"
 export PATH="$G:$PATH" GH_STUB_PRS="42"
 
 D="$PR_AGENT_STATE_DIR/repos/test__smoke"
@@ -130,6 +138,9 @@ else echo "  ok   stale lock didn't shield the phantom"; fi
 echo "smoke: on/add reject numbers that aren't PRs"
 
 check "on: non-PR number dies"              1 "$(try on 6)"
+out="$(./pr-agent on 6 2>&1 || true)"
+case "$out" in *"not a pull request"*) echo "  ok   on dies in validation, not the devin preflight" ;;
+  *) echo "  FAIL on stderr: $out"; fail=1 ;; esac
 if [ -e "$D/targets" ]; then echo "  FAIL on wrote targets before validating"; fail=1
 else echo "  ok   rejected on wrote no targets"; fi
 echo "42" >"$D/targets"

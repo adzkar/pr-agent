@@ -1304,10 +1304,48 @@ EOF
   launchctl bootstrap "gui/$(id -u)" "$LAUNCHD_PLIST"
 }
 
+canonicalize_devin() { # path -> canonical absolute path on stdout iff it is an executable file
+  local dir canon
+  dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" || return 1
+  canon="$dir/$(basename "$1")"
+  [ -f "$canon" ] && [ -x "$canon" ] || return 1
+  printf '%s\n' "$canon"
+}
+
+need_devin() { # -> 0 when $DEVIN_BIN resolves to an executable file; die otherwise.
+               # The watcher inherits the on-shell's environment (nohup) or snapshots
+               # it into the launchd plist, so a binary unresolvable now is unresolvable
+               # for every agent round — fail before any gh call or state write. Bare
+               # names use type -P (command -v accepts builtins/functions in bash 3.2);
+               # absolute PATH resolutions stay bare because PATH travels with the
+               # watcher. A relative resolution comes from a relative PATH entry and
+               # would re-resolve against repo/worktree cwds, so it is canonicalized
+               # like a path-shaped relative value.
+  local notfound="devin CLI not found (DEVIN_BIN=$DEVIN_BIN) — install it or point DEVIN_BIN at the binary; the watcher cannot run agents without it"
+  case "$DEVIN_BIN" in
+    */*) [ -f "$DEVIN_BIN" ] && [ -x "$DEVIN_BIN" ] || die "$notfound"
+         case "$DEVIN_BIN" in
+           /*) ;;
+           *)  local canon
+               canon="$(canonicalize_devin "$DEVIN_BIN")" || die "$notfound"
+               DEVIN_BIN="$canon"; export DEVIN_BIN ;;
+         esac ;;
+    *)   local resolved canon
+         resolved="$(type -P "$DEVIN_BIN" 2>/dev/null || true)"
+         { [ -n "$resolved" ] && [ -f "$resolved" ] && [ -x "$resolved" ]; } || die "$notfound"
+         case "$resolved" in
+           /*) ;;
+           *)  canon="$(canonicalize_devin "$resolved")" || die "$notfound"
+               DEVIN_BIN="$canon"; export DEVIN_BIN ;;
+         esac ;;
+  esac
+}
+
 cmd_on() {
   local use_launchd=0
   if [ "${1:-}" = "--launchd" ]; then use_launchd=1; shift; fi
   is_running && die "already running (pid $(cat "$PID_FILE")) — 'pr-agent off' first"
+  need_devin
   detect_repo
   map_init
   if [ $# -eq 0 ] || [ "$1" = "all" ]; then

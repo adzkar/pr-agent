@@ -13,7 +13,9 @@ starting cold.
 - macOS (uses BSD `date -j`, `stat -f`, `osascript`, `launchctl`)
 - `bash`, `git`, `jq`
 - [`gh`](https://cli.github.com) — authenticated
-- Devin CLI in `PATH` as `devin` (or point `DEVIN_BIN` at it)
+- Devin CLI in `PATH` as `devin` (or point `DEVIN_BIN` at it) — `pr-agent on`
+  fails fast when it doesn't resolve to an executable, since a watcher without
+  it can only fail every agent round
 
 ## Install
 
