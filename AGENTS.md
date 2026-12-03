@@ -18,6 +18,12 @@
 | `tests/` | `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — extracted-function harness for `maybe_update_check`/`pending_update_version` |
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle (local git only) |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
+| `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
+| `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
+| `tests/init-detect.sh` | Extracted-function fixtures for `detect_reviewer_bots` — stubbed-`gh` GraphQL payloads: typename-based bot identification + `[bot]` synthesis, user/null exclusion, state filtering, grouping/ordering/cap, failure + timeout survival |
+| `tests/init-command.sh` | Scratch-state + stubbed-`gh` end-to-end for `pr-agent init` — positional/none/invalid inputs, noninteractive die, replacement/env/watcher warnings, suffixless + 404-only warn-only checks, repo resolution, config-only writes |
+| `tests/init-pty.sh` + `tests/init_pty.py` | Real-PTY interactive fixtures for `pr-agent init` and the `on` prompt — candidate selection, mixed/manual input, typo re-prompting, blank/quit/Ctrl-C/EOF aborts with zero writes and no temp leaks, parent-owned TMPDIR staging of the candidates file, candidate-observed existence-check skip (the master must be drained while reaping — macOS pty session leaders cannot exit with unread output queued) |
+| `tests/init-on.sh` | Scratch-state + stubbed-`gh`/`devin`/`nohup` fixtures for the `cmd_on` bots gate — noninteractive fail-closed, AUTHOR_FILTER/env/saved/`none` bypasses, empty-`CFG_BOTS` fallthrough, validation/devin-preflight ordering, env migration pinning |
 | `tests/review_verdict.sh` | Fixture checks for the `PR_JQ` `.review` verdict derivation (jq only) |
 | `tests/author_match.sh` | Extracted-function fixtures for case-insensitive author/login matching (jq only) |
 | `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
@@ -77,6 +83,12 @@ bash -n release                        # syntax
 shellcheck pr-agent release 2>/dev/null || true # lint if available
 tests/smoke.sh                         # worktree-blocked lifecycle in a scratch repo (no gh)
 tests/devin-preflight.sh               # need_devin fail-closed fixtures (stubbed gh/launchctl/nohup)
+tests/init-parser.sh                   # reviewer-bot input parser fixtures (no gh)
+tests/init-config.sh                   # targeted config-writer fixtures (no gh)
+tests/init-detect.sh                   # GraphQL detection fixtures (stubbed gh)
+tests/init-command.sh                  # pr-agent init end-to-end (stubbed gh, temp HOME)
+tests/init-pty.sh                      # real-PTY interactive init fixtures (needs python3)
+tests/init-on.sh                       # cmd_on bots-gate fixtures (stubbed gh/devin/nohup)
 tests/review_verdict.sh                # .review verdict derivation fixtures (no gh)
 tests/author_match.sh                  # author/login matching fixtures (no gh)
 tests/title_wrap.sh                    # TITLE-cell wrap fixtures (no gh)
@@ -213,6 +225,13 @@ the intent.
   unreachable for every watched repo. Keep the `case` guard on provenance,
   never on the key name: it also keeps generated fallbacks (e.g. `RETRY_MSG`'s
   template) from being frozen as `saved`.
+- **Tempfiles that cross command substitution need parent-owned cleanup.**
+  Create/register them in the caller before a helper is stdout-captured —
+  `INIT_TEMPS+=(...)` inside `foo="$(helper)"` mutates only the substitution
+  subshell — and pass the path into the helper. Use an explicit
+  `"${TMPDIR:-/tmp}/name.XXXXXX"` template on macOS: bare `mktemp` there
+  ignores `TMPDIR`, so leak assertions against a private harness directory
+  are vacuous otherwise.
 - **`status -w` owns the terminal until it hands it back.** `status_watch`
   saves `stty -g`, enters the alternate screen + hides the cursor, sets
   `-icanon -echo` (ISIG kept — ^C stays a signal), and installs an `EXIT`

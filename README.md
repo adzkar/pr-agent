@@ -47,9 +47,16 @@ reopen it for the new renderer.
 
 ```sh
 cd your-repo
+pr-agent init          # first time only: pick your reviewer bots (detected from recent reviews)
 pr-agent on            # watch your open non-draft PRs, poll every 2m
 pr-agent status -w     # live dashboard — arrow keys / jkhl scroll both axes, q or Ctrl-C to exit
 ```
+
+`on` needs to know which `[bot]` reviewers to react to: with none configured it
+prompts once per repo (interactive) or fails closed with remediation
+(noninteractive) — a watcher that silently ignores bot feedback is worse than
+no watcher. Opt out explicitly with `pr-agent init none` or
+`PR_AGENT_BOTS=none`; a non-empty `PR_AGENT_AUTHOR` also bypasses the check.
 
 New feedback on a watched PR — a review, a line comment, or a comment starting
 with `/agent` — triggers an agent round in that PR's own worktree. `status`
@@ -59,7 +66,8 @@ shows where every PR stands.
 
 | Command | What it does |
 | --- | --- |
-| `pr-agent on [--launchd] [all \| N...]` | Start watching (default: your open non-draft PRs — `PR_AGENT_PR_AUTHOR` sets which authors, `@all` = everyone). `--launchd` runs under launchd so the watcher survives reboots/crashes. |
+| `pr-agent init [bots \| none]` | Configure this repo's reviewer bots — comma-separated `[bot]` logins, or `none` to explicitly disable bot feedback. With no arguments (interactive terminal): detects reviewer bots from recent reviews and prompts. Writes only the repo's `CFG_BOTS` config. |
+| `pr-agent on [--launchd] [all \| N...]` | Start watching (default: your open non-draft PRs — `PR_AGENT_PR_AUTHOR` sets which authors, `@all` = everyone). `--launchd` runs under launchd so the watcher survives reboots/crashes. Requires reviewer-bot configuration — prompts once per repo when interactive, fails closed otherwise (see `init`). |
 | `pr-agent off [--now]` | Stop the watcher (`--now` also kills running agents) |
 | `pr-agent status [-w [SECS]]` | Dashboard (`-w`: live refresh, default 5s) |
 | `pr-agent logs [N] [-f]` | Event log, or PR N's latest agent transcript (`-f` follow) |
@@ -160,8 +168,9 @@ recent activity  (full log: pr-agent logs · agent transcript: pr-agent logs N)
 - Submitted reviews and line-level review comments
 - Issue comments on the PR — including review-bot notices
 - **Your own comments starting with `/agent`** (configurable via `PR_AGENT_TRIGGER`)
-- Bot logins listed in `PR_AGENT_BOTS` (empty by default — set it to your review
-  bot's login, e.g. `PR_AGENT_BOTS=review-bot[bot]`); other bots are ignored
+- Bot logins listed in `PR_AGENT_BOTS` (unset by default — run `pr-agent init`
+  to detect and configure your review bots, e.g. `PR_AGENT_BOTS=review-bot[bot]`,
+  or `none` to explicitly opt out); other bots are ignored
   unless listed in `PR_AGENT_AUTHOR`
 - Optionally: failing CI checks (`PR_AGENT_CI=1`) and merge conflicts
   (`PR_AGENT_CONFLICTS=1`)
@@ -189,7 +198,7 @@ invocation only:
 | `PR_AGENT_SANDBOX` | `0` | Pass `--sandbox` to devin |
 | `PR_AGENT_AUTHOR` | anyone but you | Comma list; only react to these logins |
 | `PR_AGENT_PR_AUTHOR` | `@me` | Comma list; in `all` mode only watch PRs by these authors (`@me` = your login, `@all` = everyone). Explicit targets (`on N…`) are unaffected |
-| `PR_AGENT_BOTS` | — | Comma list of `[bot]` logins to react to (e.g. your review bot) |
+| `PR_AGENT_BOTS` | — | Comma list of `[bot]` logins to react to (e.g. your review bot), or `none` to explicitly disable bot feedback — usually set per repo via `pr-agent init` |
 | `PR_AGENT_TRIGGER` | `/agent` | Prefix that turns your own comment into feedback |
 | `PR_AGENT_MAX_FAILS` | `3` | Consecutive failed runs before giving up |
 | `PR_AGENT_MAX_ROUNDS` | `10` | Stop auto-runs after this many rounds (`0` = off) |

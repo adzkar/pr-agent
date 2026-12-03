@@ -7,6 +7,10 @@
 # that session (`devin -r`) so the agent keeps context across review rounds.
 #
 # Usage:
+#   pr-agent init [bots|none]         Configure this repo's reviewer bots — comma-separated
+#                                     [bot] logins, or 'none' to disable bot feedback.
+#                                     With no arguments: detects bots from recent reviews
+#                                     and prompts (interactive terminals only)
 #   pr-agent on [--launchd] [all | N...]  Start watching (default: your open non-draft PRs —
 #                                         @all = everyone; --launchd survives reboot/crash)
 #   pr-agent off [--now]            Stop the watcher (--now also kills running agents)
@@ -46,7 +50,8 @@
 #   PR_AGENT_MODE         devin --permission-mode (default dangerous)
 #   PR_AGENT_SANDBOX      1 = pass --sandbox to devin (default 0)
 #   PR_AGENT_AUTHOR       Comma list; only react to these logins (default: anyone but you)
-#   PR_AGENT_BOTS         Comma list of [bot] logins to react to (default: none);
+#   PR_AGENT_BOTS         Comma list of [bot] logins to react to — or 'none' to
+#                         explicitly disable bot feedback (default: unset);
 #                         other bots are ignored unless listed in PR_AGENT_AUTHOR
 #   PR_AGENT_PR_AUTHOR    Comma list of PR authors to watch in "all" mode
 #                         (@me = your login, @all = everyone; default @me)
@@ -219,6 +224,26 @@ apply_status_defaults() { # mode (watch|plain) -> mode defaults for keys with no
   fi
 }
 
+effective_bots() { # -> BOTS as a comma list of whitespace-trimmed entries with every
+                   # none sentinel removed. Consumers must not see the sentinel:
+                   # retry/status matching compares without a [bot] gate, so a literal
+                   # 'none' entry would silently do nothing there while looking
+                   # configured. Defined here rather than in the reviewer-bot init
+                   # section — load_settings runs before that section is parsed.
+  local rest="$BOTS" item out=''
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *,*) item="${rest%%,*}"; rest="${rest#*,}" ;;
+      *)   item="$rest"; rest='' ;;
+    esac
+    item="${item#"${item%%[![:space:]]*}"}"; item="${item%"${item##*[![:space:]]}"}"
+    [ -n "$item" ] || continue
+    case "$item" in [Nn][Oo][Nn][Ee]) continue ;; esac
+    out+="${out:+,}$item"
+  done
+  printf '%s' "$out"
+}
+
 load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE_DIR/config read-only
   if [ -f "$STATE_DIR/config" ]; then . "$STATE_DIR/config"; fi
   resolve_str  INTERVAL PR_AGENT_INTERVAL 120;              INTERVAL=$RES;        SRC_INTERVAL=$RES_SRC
@@ -227,6 +252,7 @@ load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE
   resolve_str  AUTHOR_FILTER PR_AGENT_AUTHOR '';            AUTHOR_FILTER=$RES;   SRC_AUTHOR_FILTER=$RES_SRC
   resolve_str  PR_AUTHOR_FILTER PR_AGENT_PR_AUTHOR @me;     PR_AUTHOR_FILTER=$RES; SRC_PR_AUTHOR_FILTER=$RES_SRC
   resolve_str  BOTS PR_AGENT_BOTS '';                       BOTS=$RES;            SRC_BOTS=$RES_SRC
+  EBOTS="$(effective_bots)"   # consumers read EBOTS, never raw BOTS — the none sentinel must not reach matching logic
   resolve_str  TRIGGER PR_AGENT_TRIGGER /agent;             TRIGGER=$RES;         SRC_TRIGGER=$RES_SRC
   resolve_str  MAX_FAILS PR_AGENT_MAX_FAILS 3;              MAX_FAILS=$RES;       SRC_MAX_FAILS=$RES_SRC
   resolve_str  MAX_ROUNDS PR_AGENT_MAX_ROUNDS 10;           MAX_ROUNDS=$RES;      SRC_MAX_ROUNDS=$RES_SRC
@@ -500,7 +526,7 @@ seed_seen() { # pr all_file -> create seen/<pr> on first sight, honouring the le
 filter_feedback() { # pr all_file [seen_file] -> new, actionable items (jsonl, oldest first);
                     # default seen file: seen/<pr>
   local seen="${3:-$STATE_DIR/seen/$1}"; [ -f "$seen" ] || seen=/dev/null
-  jq -c -s --arg me "$(me)" --arg only "$AUTHOR_FILTER" --arg bots "$BOTS" --arg skip "$SKIP_RE" \
+  jq -c -s --arg me "$(me)" --arg only "$AUTHOR_FILTER" --arg bots "$EBOTS" --arg skip "$SKIP_RE" \
       --arg retry_re "$RETRY_RE" --arg status_re "$BOT_STATUS_RE" --arg trig "$TRIGGER" --rawfile seen "$seen" '
     ($seen | split("\n") | map(select(length > 0) | {(.): true}) | add // {}) as $S
     | ($only | split(",") | map(gsub("^ +| +$"; "") | ascii_downcase) | map(select(length > 0))) as $O
@@ -549,7 +575,7 @@ retry_cutoff() { # -> ISO timestamp stored in $STATE_DIR/retry_cutoff (created o
 
 review_failure_plan() { # pr all_file -> {key,url,updated,reviewer,stale[],reason} for the latest bot failure notice, or nothing
   local seen="$STATE_DIR/seen/$1"; [ -f "$seen" ] || seen=/dev/null
-  jq -c -s --arg me "$(me)" --arg bots "$BOTS" --arg re "$RETRY_RE" --rawfile seen "$seen" '
+  jq -c -s --arg me "$(me)" --arg bots "$EBOTS" --arg re "$RETRY_RE" --rawfile seen "$seen" '
     ($seen | split("\n") | map(select(length > 0) | {(.): true}) | add // {}) as $S
     | ($bots | split(",") | map(gsub("^ +| +$"; "") | ascii_downcase) | map(select(length > 0))) as $B
     | . as $all
@@ -576,7 +602,7 @@ review_failure_plan() { # pr all_file -> {key,url,updated,reviewer,stale[],reaso
 retry_reset_if_reviewed() { # pr all_file -> clear retry state when the bot produced a real review since the last ping
   [ "$(map_num "$1" retry_count)" -gt 0 ] || return 0
   local last; last="$(map_get "$1" retry_last_ping_ts)"; last="${last:-0000-00-00T00:00:00Z}"
-  if jq -e -s --arg bots "$BOTS" --arg last "$last" '
+  if jq -e -s --arg bots "$EBOTS" --arg last "$last" '
        ($bots | split(",") | map(gsub("^ +| +$"; "") | ascii_downcase) | map(select(length > 0))) as $B
        | any(.[]; (((.author // "") | ascii_downcase) as $a | $B | map(. == $a) | any)
              and (.kind == "review" or .kind == "line") and .ts > $last)' "$2" >/dev/null; then
@@ -1348,12 +1374,15 @@ cmd_on() {
   need_devin
   detect_repo
   map_init
+  local targs n
   if [ $# -eq 0 ] || [ "$1" = "all" ]; then
-    echo "all" >"$STATE_DIR/targets"
+    targs="all"
   else
-    local n; for n in "$@"; do need_real_pr "$n"; done   # validate before anything lands in targets
-    echo "$*" >"$STATE_DIR/targets"
+    for n in "$@"; do need_real_pr "$n"; done   # validate before the bots prompt and before anything lands in targets
+    targs="$*"
   fi
+  ensure_bots_init "$(repo)"
+  echo "$targs" >"$STATE_DIR/targets"
   save_config
   local what; what="$(cat "$STATE_DIR/targets")"
   if [ "$what" = "all" ]; then what="$(scope_label)"; else what="$(hash_list "$what")"; fi
@@ -1396,6 +1425,307 @@ cmd_off() {
     echo "note: agents still running for $(ls "$STATE_DIR/running" | sed 's/^/#/' | tr '\n' ' ')— they'll finish their round ('pr-agent off --now' to kill)"
   fi
   [ "$stopped" -eq 1 ] || die "not running"
+}
+
+# --- reviewer-bot init ------------------------------------------------------------------
+# First-time reviewer initialization: pr-agent ignores [bot] feedback unless the
+# login is listed in BOTS, and an empty BOTS fails silently — every bot review is
+# filtered while the watcher looks healthy. The functions here are the pure
+# primitives behind 'pr-agent init' and the first-run 'pr-agent on' prompt:
+# parsing/normalizing the user's bot list and writing exactly one config key
+# without pinning unrelated settings.
+
+normalize_bots_input() { # raw-input candidates-file -> normalized comma list on stdout;
+                         # nonzero + stderr reason on invalid input. Pure — no gh, no TTY,
+                         # no config access. Numeric tokens pick 1-based rows (displayed
+                         # order) from the candidates file; logins validated against the
+                         # GitHub grammar; 'none' (case-insensitive) is the sole-value opt-out
+  local raw="$1" candf="${2:-}" LC_ALL=C
+  local digit_re='^[0-9]+$'
+  # base login: alnum start/end, alnum+hyphen middle, 1-39 chars; optional literal
+  # [bot] suffix. In a local var — bash 3.2 mis-parses bracket literals inline in =~
+  local login_re='^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?(\[[Bb][Oo][Tt]\])?$'
+  raw="${raw#"${raw%%[![:space:]]*}"}"; raw="${raw%"${raw##*[![:space:]]}"}"   # trim
+  [ -n "$raw" ] || { echo "empty input — enter a bot login, a candidate number, or 'none'" >&2; return 1; }
+  case "$raw" in *,) echo "empty item (trailing comma)" >&2; return 1 ;; esac   # the split below can't see a trailing empty field
+
+  local rest="$raw" item login canon tail out='' seen=0 count=0 key keys=' ' n line
+  while [ -n "$rest" ]; do   # rest strictly shrinks; continues re-test the condition
+    case "$rest" in
+      *,*) item="${rest%%,*}"; rest="${rest#*,}" ;;
+      *)   item="$rest"; rest='' ;;
+    esac
+    item="${item#"${item%%[![:space:]]*}"}"; item="${item%"${item##*[![:space:]]}"}"   # trim
+    [ -n "$item" ] || { echo "empty item between commas" >&2; return 1; }
+    count=$((count + 1))
+    if [[ "$item" =~ $digit_re ]]; then
+      [ "${#item}" -le 9 ] || { echo "candidate number out of range: $item" >&2; return 1; }   # over-length digit strings stay out of arithmetic (overflow); no list is billions long
+      n=$((10#$item))   # 10# forces decimal — a leading zero would otherwise make 08/09 fatal octal
+      line=""
+      [ -n "$candf" ] && [ -f "$candf" ] && line="$(sed -n "${n}p" "$candf" 2>/dev/null || true)"
+      login="${line%%	*}"   # TSV: login is field 1
+      [ -n "$login" ] || { echo "candidate number out of range: $item" >&2; return 1; }
+    else
+      case "$item" in
+        [Nn][Oo][Nn][Ee]) seen=1; continue ;;
+      esac
+      [[ "$item" =~ $login_re ]] || { echo "invalid login '$item' — GitHub logins are alphanumerics and hyphens (no leading/trailing hyphen, max 39 chars), optional [bot] suffix" >&2; return 1; }
+      login="$item"
+    fi
+    # canonicalize the suffix to lowercase [bot]; the base spelling is preserved
+    canon="$login"
+    if [ "${#login}" -ge 5 ]; then
+      tail="${login:$((${#login} - 5))}"   # arithmetic offset — negative offsets are bash-4.2+, and LC_ALL=C makes bytes == chars for the ASCII grammar
+      case "$tail" in \[[Bb][Oo][Tt]\]) canon="${login%?????}[bot]" ;; esac
+    fi
+    key="$(printf '%s' "$canon" | tr 'A-Z' 'a-z')"
+    case "$keys" in *" $key "*) continue ;; esac   # dup (numeric/manual overlap included) — first spelling wins
+    keys+="$key "
+    out+="${out:+,}$canon"
+  done
+
+  if [ "$seen" -eq 1 ]; then
+    [ "$count" -eq 1 ] || { echo "'none' must be the only value — it cannot be mixed with bot logins" >&2; return 1; }
+    printf '%s\n' none; return 0
+  fi
+  [ -n "$out" ] || { echo "no bot logins given" >&2; return 1; }
+  printf '%s\n' "$out"
+}
+
+save_config_value() { # NAME VALUE -> atomically replace CFG_<NAME>= in $STATE_DIR/config:
+                      # anchored strip (foreign lines byte-preserved, duplicates collapse),
+                      # missing config created with the v2 header, legacy headerless configs
+                      # never modernized. rc 2 + stderr on misuse (bad NAME, empty VALUE —
+                      # the explicit empty state is 'none'). Never write empty values
+  local n="$1" v="$2" cfg="$STATE_DIR/config" tmp
+  [[ "$n" =~ ^[A-Z0-9_]+$ ]] || { echo "save_config_value: bad NAME '$n'" >&2; return 2; }
+  [ -n "$v" ] || { echo "save_config_value: empty VALUE for CFG_$n — the explicit empty state is 'none'" >&2; return 2; }
+  mkdir -p "$STATE_DIR"
+  tmp="$(mktemp "$STATE_DIR/config.XXXXXX")"
+  if [ -f "$cfg" ]; then
+    { grep -vE "^CFG_$n=" "$cfg" || true; } >"$tmp"
+  else
+    echo '# pr-agent config v2' >"$tmp"
+  fi
+  printf 'CFG_%s=%q\n' "$n" "$v" >>"$tmp"
+  mv -f "$tmp" "$cfg"
+}
+
+INIT_TEMPS=()
+init_temp_cleanup() { # EXIT trap for cmd_init/ensure_bots_init — bash 3.2 traps can't read function locals
+  [ "${#INIT_TEMPS[@]}" -eq 0 ] || rm -f "${INIT_TEMPS[@]}" 2>/dev/null
+  return 0
+}
+
+resolve_init_repo() { # -> owner/name on stdout for init: PR_AGENT_REPO validated, else the local
+                      # origin remote. Never consults the 'current' fallback, never a gh call —
+                      # init must not silently configure some other repo
+  if [ -n "${PR_AGENT_REPO:-}" ]; then
+    local o="${PR_AGENT_REPO%%/*}" r="${PR_AGENT_REPO#*/}"
+    if [ "$o" = "$PR_AGENT_REPO" ] || [ -z "$o" ] || [ -z "$r" ] || [[ "$r" == */* ]] || [[ "$PR_AGENT_REPO" =~ [[:space:]] ]]; then
+      die "PR_AGENT_REPO must be owner/name — got '$PR_AGENT_REPO'"
+    fi
+    printf '%s\n' "$PR_AGENT_REPO"; return 0
+  fi
+  local name; name="$(git_repo_name)"
+  [ -n "$name" ] || die "not inside a git repo with a GitHub origin — cd into one, or run with PR_AGENT_REPO=owner/name"
+  printf '%s\n' "$name"
+}
+
+detect_reviewer_bots() { # owner/name -> reviewer-bot candidates from recent reviews as TSV rows
+                         # (login, reviews, prs, last-date, states) latest-first, max 5; rc 1 on
+                         # any failure/timeout — detection is best-effort, callers degrade to
+                         # manual input. One bounded GraphQL query: 'gh pr list' must NOT be used —
+                         # it strips the [bot] suffix from bot logins and omits __typename, so it
+                         # cannot distinguish a GitHub App bot from a user at all
+  local owner="${1%%/*}" name="${1#*/}" raw rc=0 q
+  # every line indented — a column-0 } inside the string would end sed /^}/ extraction ranges early
+  q='query($owner:String!, $name:String!) {
+    repository(owner:$owner, name:$name) {
+      pullRequests(first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+        nodes {
+          number
+          reviews(last: 50) {
+            nodes { state submittedAt author { login __typename } }
+          }
+        }
+      }
+    }
+  }
+  '
+  raw="$(run_bounded 8 gh api graphql \
+      -F owner="$owner" -F name="$name" -f query="$q" 2>/dev/null)" || rc=$?
+  [ "$rc" -eq 0 ] && [ -n "$raw" ] || return 1
+  jq -r '
+    [ .data.repository.pullRequests.nodes[]? as $pr
+      | ($pr.reviews.nodes[]?)
+      | select(.author != null and .author.__typename == "Bot")
+      | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "COMMENTED")
+      | {login: (.author.login + "[bot]"), state, ts: .submittedAt, pr: $pr.number} ]
+    | group_by(.login | ascii_downcase)
+    | map({login: .[0].login,
+           total: length,
+           prs: ([.[].pr] | unique | length),
+           last: ([.[].ts] | max),
+           states: ([.[].state] | unique | join(","))})
+    | sort_by(.last) | reverse | .[0:5][]
+    | [.login, (.total | tostring), (.prs | tostring), (.last | split("T")[0]), .states] | @tsv
+  ' <<<"$raw" 2>/dev/null || return 1
+}
+
+init_tty() { [ -t 0 ]; }   # stdin only — piped input is always noninteractive
+
+warn_bots_entry() { # comma-list candidates-file -> stderr warnings (never blocks):
+                    # suffixless manual entries can't match [bot]-suffixed reviewers (retry-ping
+                    # matching is the legitimate suffixless use); manual entries get a bounded
+                    # best-effort existence check — only a confirmed HTTP 404 warns, transport
+                    # failures skip silently and short-circuit the remaining lookups
+  local bots="$1" candf="${2:-}" item lkey rc err candkeys=' ' cl
+  if [ -n "$candf" ] && [ -f "$candf" ]; then
+    while IFS=$'\t' read -r cl _; do
+      [ -n "$cl" ] && { lkey="$(printf '%s' "$cl" | tr 'A-Z' 'a-z')"; candkeys+="$lkey "; }
+    done <"$candf"
+  fi
+  local rest="$bots"
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *,*) item="${rest%%,*}"; rest="${rest#*,}" ;;
+      *)   item="$rest"; rest='' ;;
+    esac
+    [ "$item" = "none" ] && continue
+    case "$item" in
+      *\[bot\]) ;;
+      *) echo "warning: '$item' has no [bot] suffix — bot reviewers report as <login>[bot], so this entry cannot match bot review feedback" >&2 ;;
+    esac
+    lkey="$(printf '%s' "$item" | tr 'A-Z' 'a-z')"
+    case "$candkeys" in *" $lkey "*) continue ;; esac   # observed in real reviews — no lookup needed
+    rc=0; err="$(run_bounded 3 gh api "users/$item" 2>&1 >/dev/null)" || rc=$?
+    if [ "$rc" -eq 0 ]; then continue; fi
+    case "$err" in
+      *"HTTP 404"*) echo "warning: '$item' — no GitHub user named '$item' (typo?)" >&2 ;;
+      *) break ;;   # auth/rate-limit/5xx/timeout: unverifiable, not evidence — and no point piling timeouts onto the remaining entries
+    esac
+  done
+  return 0
+}
+
+prompt_reviewer_bots() { # candidates-file -> normalized bot list on stdout; all chatter on stderr.
+                         # rc 1 on abort: empty input, q/quit, Ctrl-C, EOF. Invalid input re-prompts
+  local candf="$1" ncand=0 input norm trimmed i login total prs lastdate states
+  [ -f "$candf" ] && ncand="$(wc -l <"$candf" | tr -d ' ')"
+  {
+    echo "pr-agent reacts to [bot] reviewers only when they are configured."
+    if [ "$ncand" -gt 0 ]; then
+      echo ""
+      echo "Reviewer bots seen in recent reviews:"
+      i=0
+      while IFS=$'\t' read -r login total prs lastdate states; do
+        i=$((i + 1))
+        printf '  %d) %-28s %s reviews across %s PRs — last %s (%s)\n' "$i" "$login" "$total" "$prs" "$lastdate" "$states"
+      done <"$candf"
+      echo ""
+      echo "Enter numbers and/or [bot] logins, comma-separated — or 'none' to disable bot feedback."
+    else
+      echo "No reviewer bots detected in recent reviews (or detection unavailable)."
+      echo "Enter [bot] logins, comma-separated — or 'none' to disable bot feedback."
+    fi
+  } >&2
+  while :; do
+    printf '%s' "reviewer bots> " >&2
+    input=''
+    if ! IFS= read -r input; then echo "aborted — nothing saved" >&2; return 1; fi   # EOF
+    trimmed="${input#"${input%%[![:space:]]*}"}"; trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    case "$trimmed" in
+      [Qq]|[Qq][Uu][Ii][Tt]) echo "aborted — nothing saved" >&2; return 1 ;;
+    esac
+    [ -n "$trimmed" ] || { echo "aborted — nothing saved" >&2; return 1; }
+    if norm="$(normalize_bots_input "$input" "$candf")"; then
+      printf '%s' "$norm"; return 0
+    fi
+    echo "try again — or q to abort" >&2
+  done
+}
+
+select_reviewer_bots() { # owner/name candidates-file -> validated normalized bot list on stdout; rc 1 on abort.
+                         # repo resolution is the caller's job (cmd_on passes detect_repo's
+                         # resolution, cmd_init its own) so detection targets the same repo
+                         # the config lands in. The caller owns candidates-file cleanup —
+                         # this helper is stdout-captured, so registering it here would die
+                         # with the command-substitution subshell
+  local rr="$1" candf="$2" norm
+  detect_reviewer_bots "$rr" >"$candf" 2>/dev/null || : >"$candf"
+  if ! norm="$(prompt_reviewer_bots "$candf")"; then return 1; fi
+  warn_bots_entry "$norm" "$candf"
+  printf '%s\n' "$norm"
+}
+
+bots_init_needed() { # -> rc 0 when neither bot config nor an author allowlist exists: a watcher
+                     # started now would silently ignore all [bot] feedback. AUTHOR_FILTER
+                     # bypasses regardless of provenance — it is already an explicit selection
+  [ "$SRC_BOTS" = "default" ] && [ -z "$AUTHOR_FILTER" ]
+}
+
+ensure_bots_init() { # owner/name -> guarantee bot configuration before a watcher starts:
+                     # interactive runs prompt once per repo (an abort stops the launch —
+                     # no targets/config write may follow); noninteractive runs fail closed
+                     # with remediation. After an interactive save the in-process values are
+                     # synced so cmd_on's save_config re-pins CFG_BOTS instead of stripping it
+  bots_init_needed || return 0
+  local rr="$1" norm candf
+  trap init_temp_cleanup EXIT   # caller-owned candidates-file cleanup — same guarantees as cmd_init
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if ! init_tty; then
+    die "no reviewer bots configured — bot feedback would be silently ignored.
+  fix: run 'pr-agent init' in this repo, or re-run with PR_AGENT_BOTS='name[bot]'
+       (or PR_AGENT_BOTS=none to opt out), or set PR_AGENT_AUTHOR"
+  fi
+  candf="$(mktemp "${TMPDIR:-/tmp}/pr-agent-init-cands.XXXXXX")"
+  INIT_TEMPS+=("$candf")
+  if ! norm="$(select_reviewer_bots "$rr" "$candf")"; then
+    rm -f "$candf"
+    echo "no reviewer bots configured — not starting the watcher" >&2
+    return 1
+  fi
+  rm -f "$candf"
+  save_config_value BOTS "$norm" || return 1
+  BOTS="$norm"; SRC_BOTS=saved; EBOTS="$(effective_bots)"
+  echo "reviewer bots: $norm" >&2
+}
+
+cmd_init() { # [bot-logins|none…] -> write the current repo's CFG_BOTS; the ONLY state file
+             # init ever writes is config. Positional arguments join with commas;
+             # no args + a tty runs detection + the interactive prompt
+  trap init_temp_cleanup EXIT
+  trap 'exit 130' INT   # bash does not run EXIT traps on fatal-signal deaths —
+  trap 'exit 143' TERM  # converting to a normal exit keeps the temp cleanup guaranteed
+  local rr norm joined candf
+  rr="$(resolve_init_repo)"
+  if [ "$SRC_BOTS" = "env" ]; then
+    echo "warning: PR_AGENT_BOTS is set in the environment ('$BOTS') — it overrides the saved value while set" >&2
+  elif [ "$SRC_BOTS" = "saved" ]; then
+    echo "current reviewer bots: $BOTS — replacing" >&2
+  fi
+  if [ $# -gt 0 ]; then
+    joined="$1"; shift
+    while [ $# -gt 0 ]; do joined+=",$1"; shift; done
+    if ! norm="$(normalize_bots_input "$joined" /dev/null)"; then return 1; fi
+    warn_bots_entry "$norm" ""
+  else
+    init_tty || die "no bot logins given and stdin is not a terminal — pass them explicitly: pr-agent init 'averrooes[bot]' (or 'pr-agent init none')"
+    candf="$(mktemp "${TMPDIR:-/tmp}/pr-agent-init-cands.XXXXXX")"
+    INIT_TEMPS+=("$candf")
+    if ! norm="$(select_reviewer_bots "$rr" "$candf")"; then rm -f "$candf"; return 1; fi
+    rm -f "$candf"
+  fi
+  save_config_value BOTS "$norm" || return 1
+  case "$norm" in
+    none) echo "bot feedback disabled for $rr (explicit 'none' saved to repo config)" ;;
+    *)    echo "reviewer bots for $rr: $norm — saved to repo config" ;;
+  esac
+  if is_running || [ -f "$LAUNCHD_PLIST" ]; then
+    echo "warning: a watcher is active — restart it (pr-agent off, then pr-agent on) for the new value to take effect" >&2
+  fi
 }
 
 # --- manual per-PR commands ------------------------------------------------------------
@@ -2267,7 +2597,7 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   [ -f "$STATE_DIR/last_cycle" ] && last_cycle="$(cat "$STATE_DIR/last_cycle")"
   t="$(cat "$STATE_DIR/targets" 2>/dev/null || echo all)"
   if [ "$t" = "all" ] || [ -z "$t" ]; then watch_lbl="$(scope_label)"; else watch_lbl="$(hash_list "$t")"; fi
-  if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$BOTS" ] && reacts+=" + $BOTS"; fi
+  if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$EBOTS" ] && reacts+=" + $EBOTS"; fi
   [ "$SANDBOX" = "1" ] && extras+=" · sandbox"
   [ "$CI_TRIGGER" = "1" ] && extras+=" · CI"
   [ "$CONFLICT_TRIGGER" = "1" ] && extras+=" · conflicts"
@@ -2355,7 +2685,7 @@ status_skeleton() { # -> the "loading" snapshot: live watcher/cfg reads, empty
   [ -f "$STATE_DIR/last_cycle" ] && last_cycle="$(cat "$STATE_DIR/last_cycle")"
   t="$(cat "$STATE_DIR/targets" 2>/dev/null || echo all)"
   if [ "$t" = "all" ] || [ -z "$t" ]; then watch_lbl="$(scope_label)"; else watch_lbl="$(hash_list "$t")"; fi
-  if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$BOTS" ] && reacts+=" + $BOTS"; fi
+  if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$EBOTS" ] && reacts+=" + $EBOTS"; fi
   [ "$SANDBOX" = "1" ] && extras+=" · sandbox"
   [ "$CI_TRIGGER" = "1" ] && extras+=" · CI"
   [ "$CONFLICT_TRIGGER" = "1" ] && extras+=" · conflicts"
@@ -3284,6 +3614,7 @@ case "${1:-}" in
 esac
 
 case "${1:-}" in
+  init)      shift; cmd_init "$@" ;;
   on)        shift; cmd_on "$@" ;;
   off)       shift; cmd_off "$@" ;;
   status|st) shift; cmd_status "$@" ;;

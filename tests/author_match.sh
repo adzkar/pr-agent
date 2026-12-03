@@ -20,7 +20,7 @@ STATE_DIR="$(mktemp -d)"; trap 'rm -rf "$STATE_DIR"' EXIT
 mkdir -p "$STATE_DIR/seen"
 echo owner >"$STATE_DIR/me"          # me() reads the cached login
 # defaults mirror the script: every regex non-empty, AUTHOR_FILTER off
-AUTHOR_FILTER="" BOTS="devin-bot[bot]" SKIP_RE="in-progress -->"
+AUTHOR_FILTER="" BOTS="devin-bot[bot]" EBOTS="devin-bot[bot]" SKIP_RE="in-progress -->"
 RETRY_RE="^Review failed:" BOT_STATUS_RE='\b(underway|already running|queued)\b' TRIGGER='!do'
 
 fail=0

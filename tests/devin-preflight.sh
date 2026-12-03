@@ -11,6 +11,8 @@ cd "$(dirname "$0")/.."
 
 export PR_AGENT_UPDATE_CHECK=0
 export PR_AGENT_REPO=test/preflight
+# the bots gate is orthogonal to these fixtures — opt out so preflight ordering stays isolated
+export PR_AGENT_BOTS=none
 
 fail=0
 check() { # name want got -> report
