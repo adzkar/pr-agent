@@ -218,7 +218,7 @@ scenario("candidate selection", b"1\n", {
 scenario("mixed numeric and manual", b"1,manual[bot]\n", {
     "rc": 0, "cfg": "averrooes[bot],manual[bot]",
     # manual entries do get the existence check
-    "ghlog": ["users/manual"],
+    "ghlog": ["users/manual[bot]"],
 })
 
 scenario("manual entry only", b"typed[bot]\n", {

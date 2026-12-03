@@ -137,15 +137,16 @@ case "$out" in *"has no [bot] suffix"*) echo "  ok   suffixless warning" ;; *) e
 
 reset_state
 rc=0
-out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" GH_STUB_MISSING=ghost "$P" init 'ghost[bot]' 2>&1)" || rc=$?
+out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" GH_STUB_MISSING='ghost[bot]' "$P" init 'ghost[bot]' 2>&1)" || rc=$?
 check "404 entry still saves rc" 0 "$rc"
 case "$out" in *"no GitHub user named"*) echo "  ok   404 warning names the user" ;; *) echo " FAIL no 404 warning: $out"; fail=1 ;; esac
+case "$(cat "$GH_STUB_LOG" 2>/dev/null)" in *"api users/ghost[bot]"*) echo "  ok   existence check keeps the [bot] suffix" ;; *) echo " FAIL lookup did not use the full bot login: $(cat "$GH_STUB_LOG" 2>/dev/null)"; fail=1 ;; esac
 rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_BOTS"' _ "$D/config" 2>/dev/null)"
 check "404 entry saved anyway" 'ghost[bot]' "$rt"
 
 reset_state
 rc=0
-out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" GH_STUB_500USERS=flaky "$P" init 'flaky[bot]' 2>&1)" || rc=$?
+out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" GH_STUB_500USERS='flaky[bot]' "$P" init 'flaky[bot]' 2>&1)" || rc=$?
 check "transport failure still saves rc" 0 "$rc"
 case "$out" in *"no GitHub user"*) echo " FAIL transport error treated as 404: $out"; fail=1 ;;
   *) echo "  ok   transport/5xx failure is silent" ;; esac

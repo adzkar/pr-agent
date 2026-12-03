@@ -1569,7 +1569,7 @@ warn_bots_entry() { # comma-list candidates-file -> stderr warnings (never block
                     # matching is the legitimate suffixless use); manual entries get a bounded
                     # best-effort existence check — only a confirmed HTTP 404 warns, transport
                     # failures skip silently and short-circuit the remaining lookups
-  local bots="$1" candf="${2:-}" item lkey base rc err candkeys=' ' cl
+  local bots="$1" candf="${2:-}" item lkey rc err candkeys=' ' cl
   if [ -n "$candf" ] && [ -f "$candf" ]; then
     while IFS=$'\t' read -r cl _; do
       [ -n "$cl" ] && { lkey="$(printf '%s' "$cl" | tr 'A-Z' 'a-z')"; candkeys+="$lkey "; }
@@ -1588,11 +1588,10 @@ warn_bots_entry() { # comma-list candidates-file -> stderr warnings (never block
     esac
     lkey="$(printf '%s' "$item" | tr 'A-Z' 'a-z')"
     case "$candkeys" in *" $lkey "*) continue ;; esac   # observed in real reviews — no lookup needed
-    base="${item%\[bot\]}"
-    rc=0; err="$(run_bounded 3 gh api "users/$base" 2>&1 >/dev/null)" || rc=$?
+    rc=0; err="$(run_bounded 3 gh api "users/$item" 2>&1 >/dev/null)" || rc=$?
     if [ "$rc" -eq 0 ]; then continue; fi
     case "$err" in
-      *"HTTP 404"*) echo "warning: '$item' — no GitHub user named '$base' (typo?)" >&2 ;;
+      *"HTTP 404"*) echo "warning: '$item' — no GitHub user named '$item' (typo?)" >&2 ;;
       *) break ;;   # auth/rate-limit/5xx/timeout: unverifiable, not evidence — and no point piling timeouts onto the remaining entries
     esac
   done
