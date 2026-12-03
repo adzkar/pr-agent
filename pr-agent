@@ -1304,10 +1304,36 @@ EOF
   launchctl bootstrap "gui/$(id -u)" "$LAUNCHD_PLIST"
 }
 
+need_devin() { # -> 0 when $DEVIN_BIN resolves to an executable file; die otherwise.
+               # The watcher inherits the on-shell's environment (nohup) or snapshots
+               # it into the launchd plist, so a binary unresolvable now is unresolvable
+               # for every agent round — fail before any gh call or state write. Bare
+               # names use type -P (command -v accepts builtins/functions in bash 3.2)
+               # and are not rewritten — PATH travels with the watcher. Path-shaped
+               # relative values must be canonicalized: watch_loop/run_agent cd into
+               # worktrees and the plist embeds the value verbatim.
+  case "$DEVIN_BIN" in
+    */*) [ -f "$DEVIN_BIN" ] && [ -x "$DEVIN_BIN" ] \
+           || die "devin CLI not found (DEVIN_BIN=$DEVIN_BIN) — install it or point DEVIN_BIN at the binary; the watcher cannot run agents without it"
+         case "$DEVIN_BIN" in
+           /*) ;;
+           *)  local canon
+               canon="$(cd "$(dirname "$DEVIN_BIN")" 2>/dev/null && pwd -P)/$(basename "$DEVIN_BIN")"
+               [ -f "$canon" ] && [ -x "$canon" ] \
+                 || die "devin CLI not found (DEVIN_BIN=$DEVIN_BIN) — install it or point DEVIN_BIN at the binary; the watcher cannot run agents without it"
+               DEVIN_BIN="$canon"; export DEVIN_BIN ;;
+         esac ;;
+    *)   local resolved; resolved="$(type -P "$DEVIN_BIN" 2>/dev/null || true)"
+         { [ -n "$resolved" ] && [ -f "$resolved" ] && [ -x "$resolved" ]; } \
+           || die "devin CLI not found (DEVIN_BIN=$DEVIN_BIN) — install it or point DEVIN_BIN at the binary; the watcher cannot run agents without it" ;;
+  esac
+}
+
 cmd_on() {
   local use_launchd=0
   if [ "${1:-}" = "--launchd" ]; then use_launchd=1; shift; fi
   is_running && die "already running (pid $(cat "$PID_FILE")) — 'pr-agent off' first"
+  need_devin
   detect_repo
   map_init
   if [ $# -eq 0 ] || [ "$1" = "all" ]; then

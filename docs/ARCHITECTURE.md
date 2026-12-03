@@ -80,7 +80,7 @@ Feedback items are jsonl `{key, ts, kind, author, body, url, …}` with
 
 ### `pr-agent on [--launchd] [all|N…]`
 
-`detect_repo` → `need_real_pr` per explicit N → write `targets` → `save_config` → spawn `pr-agent _loop`:
+`need_devin` (fail-closed preflight: `DEVIN_BIN` must resolve to an executable — bare names via `type -P`, relative paths canonicalized + exported) → `detect_repo` → `need_real_pr` per explicit N → write `targets` → `save_config` → spawn `pr-agent _loop`:
 `nohup … &` normally, or a `~/Library/LaunchAgents/dev.pr-agent.<slug>.plist`
 bootstrapped with `KeepAlive` when `--launchd`. `_loop` = `watch_loop` in the
 same script.
