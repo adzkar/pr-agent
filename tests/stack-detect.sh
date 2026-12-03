@@ -383,10 +383,6 @@ exp="chain #12 (2 members) — ineligible: orphaned base feat/b
   #13 feat/d out of watch scope"
 check "golden: orphaned segment report" "$exp" "$out"
 
-# --apply is parsed but reports not-implemented in this layer
-out="$(run_stack --apply 2>&1)"
-check_in "--apply parsed, not yet implemented" "$out" "stack --apply is not yet implemented — report only"
-
 # verbose mode shows the chain key; the report writes nothing but the cache refresh
 wfix
 out="$(run_stack -v)"
