@@ -373,3 +373,73 @@ for missing `DEVIN_BIN`:
 - **GraphQL latency on large repos:** `first: 50` × `last: 50` with an
   8–10s bound balances completeness and responsiveness, but very large
   repos may still hit the deadline and fall back cleanly to manual input.
+
+## Phased rollout and verification plan
+
+Implementation is split into four independently landable issues (land
+1 → 2 → 3 in sequence; Issue 4 may land anywhere in the sequence, including
+first):
+
+| Phase | Scope | Depends on | User-visible? |
+| --- | --- | --- | --- |
+| **1 — Init foundations** | Pure `normalize_bots_input` + atomic `save_config_value` in new `# --- reviewer-bot init ---` section | — | No (internal primitives) |
+| **2 — `pr-agent init`** | `effective_bots` (wired into filters + status), `init_tty`, GraphQL `detect_reviewer_bots`, `prompt_reviewer_bots`, `resolve_init_repo`, `warn_bots_entry`, `select_reviewer_bots`, `cmd_init`, dispatch, usage/README/ARCHITECTURE updates | Phase 1 | Yes — additive command |
+| **3 — `pr-agent on` integration** | `bots_init_needed`, `ensure_bots_init`, hoisted `targets` write in `cmd_on`, quick-start/migration docs | Phase 2 | Yes — breaking for uninitialized noninteractive `on` |
+| **4 — Devin CLI preflight** | `need_devin` in `cmd_on` (before `detect_repo`/`map_init`), `tests/smoke.sh` stub update | — (independent) | Yes — new fail-closed guard in `on` |
+
+### Verification harnesses
+
+All phases must pass `bash -n pr-agent`, `shellcheck pr-agent` (when
+available), and the relevant existing harnesses on macOS Bash 3.2 / BSD
+userland. Every new harness exports `PR_AGENT_UPDATE_CHECK=0` and uses
+temp directories + stubbed `gh` (no live GitHub calls, no real watchers,
+and a temp `HOME` for any launchd plist fixture):
+
+- **Phase 1:**
+  - `tests/init-parser.sh` — single/multi/mixed numeric+manual inputs,
+    whitespace trimming, case-insensitive dedupe (including `1,1` and
+    numeric+manual overlaps), canonicalization (`NONE` → `none`,
+    `Foo[BOT]` → `Foo[bot]`), trailing/leading/consecutive commas, octal
+    (`08`/`09`) and integer-overflow numerics, invalid GitHub logins,
+    mixed `none` rejections, suffixless pass-through.
+  - `tests/init-config.sh` — missing config creation (`# pr-agent config v2`),
+    foreign comment / unknown `CFG_*` / inert `CFG_SRC_*` / headerless
+    legacy config preservation, anchored `^CFG_BOTS=` replacement (comments
+    mentioning `CFG_BOTS` survive), duplicate collapse, shell-sourcing
+    round-trip, empty value rejection, no pinning of unrelated env vars.
+- **Phase 2:**
+  - `tests/init-detect.sh` — stubbed `gh api graphql` fixtures covering
+    `__typename == "Bot"` → `[bot]`, `__typename == "User"` ignored,
+    `author: null` safety, state filtering, grouping/sorting/top-5 cap,
+    failure survival, and `run_bounded` timeout (extracting
+    `worker_tree`..`run_bounded` if run as an extracted-function harness).
+  - `tests/init-command.sh` — interactive/noninteractive matrix, positional
+    comma-joining, `none` sentinel + `effective_bots` status/filter checks,
+    env override warning, live pid and temp-`HOME` launchd plist warnings,
+    D2 suffixless + D8 404-only warnings (skipping candidate-observed
+    logins and transport/timeout errors), D1 repo resolution & invalid
+    `PR_AGENT_REPO` rejection, fresh-repo config-only writes.
+  - `tests/init-pty.sh` + `tests/init_pty.py` — real-PTY candidate picking,
+    typed/mixed inputs, typo re-prompting, blank/`q`/Ctrl-C/EOF abort
+    (with zero config writes or temp-file leaks), piped-stdin
+    noninteractive enforcement.
+- **Phase 3:**
+  - `tests/init-on.sh` — noninteractive fail-closed with zero watcher side
+    effects, env/saved/`none`/`AUTHOR_FILTER` bypasses, empty `CFG_BOTS=`
+    still requiring init, PR-number validation firing before prompt,
+    hoisted `targets` write (untouched on abort), interactive completion
+    persisting via `save_config`, `PR_AGENT_BOTS=none pr-agent on` status
+    regression check.
+  - Existing harness sweep: `tests/smoke.sh`, `tests/upgrade.sh` (verifying
+    `cmd_config`'s `(saved by 'pr-agent on'` footer),
+    `tests/status_snapshot.sh`, `tests/status_pty.sh`,
+    `tests/display-settings.sh`.
+- **Phase 4:**
+  - `tests/devin-preflight.sh` — nonexistent path, non-executable file,
+    directory (`/tmp`), shell builtin/function (`cd`, `die`), missing from
+    `PATH`, relative path canonicalization (`./stub-devin`), zero `gh`
+    calls / zero state writes on failure, firing before `detect_repo` and
+    `need_real_pr`.
+  - Update `tests/smoke.sh` to provide a stub `devin` in `$G` and assert
+    `"not a pull request"` on `on 6` stderr so preflight cannot mask PR
+    validation regressions on clean machines.
