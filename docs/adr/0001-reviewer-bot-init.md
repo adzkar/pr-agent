@@ -313,3 +313,63 @@ spawn nohup or install launchd
   after `detect_repo` — a one-time warning is forgotten while a broken
   watcher runs indefinitely, and running after `detect_repo` wastes three
   GitHub calls and writes state before failing.
+
+## Consequences and migration
+
+### Positive
+
+- Eliminates the silent "watcher running, all bot reviews dropped" failure
+  mode for both interactive and automated `pr-agent on` setups.
+- Eliminates silent watcher startup when the Devin CLI binary is missing,
+  non-executable, or misconfigured.
+- Keeps per-repo config clean: `pr-agent init` modifies only `CFG_BOTS`
+  without pinning ambient `PR_AGENT_*` env overrides or rewriting foreign
+  lines.
+- Keeps all read-only commands (`status`, `config`, `peek`, `logs`) and
+  already-running watchers completely unaffected.
+
+### Breaking changes and backward compatibility
+
+Issue 3 (`ensure_bots_init` in `cmd_on`) is an intentional behavior change
+for uninitialized `pr-agent on`, and Issue 4 adds a new fail-closed guard
+for missing `DEVIN_BIN`:
+
+| Scenario | Behavior after change |
+| --- | --- |
+| Interactive `pr-agent on`, no `BOTS` and no `AUTHOR_FILTER` | Prompts once per repo before writing `targets`/config or starting the watcher |
+| Noninteractive `pr-agent on`, no `BOTS` and no `AUTHOR_FILTER` | Fails closed with actionable remediation (`pr-agent init`, `PR_AGENT_BOTS='name[bot]'`, or `PR_AGENT_BOTS=none`) |
+| Existing saved `CFG_BOTS` (including `none`) | Authoritative; bypasses initialization |
+| Existing `PR_AGENT_BOTS` env workflow (including `none`) | Bypasses prompt and pins `CFG_BOTS` via normal `save_config` |
+| Non-empty `AUTHOR_FILTER` (env or saved) | Bypasses initialization |
+| Empty `CFG_BOTS=` in config | Treated as uninitialized (falls through to default) |
+| Already-running watchers / read-only commands | Unaffected; never prompt or fail |
+| `pr-agent on` with unresolvable `DEVIN_BIN` | Fails closed immediately before `detect_repo`/`map_init` |
+
+- **Migration for intentional no-bot users:** Run `pr-agent init none` once
+  in the repo, or `PR_AGENT_BOTS=none pr-agent on` (which pins
+  `CFG_BOTS=none` via the existing env-pinning path).
+- **Release notes:** `./release` groups changelog entries from PR titles
+  (`feat:*`/`feat(*`/`feat!:*` under Features). The PR landing Issue 3 must
+  mark the breaking change clearly in its title (e.g.
+  `feat!: fail closed when no reviewer bot is configured`).
+
+### Known limitations and risks
+
+- **Comment-only bots are not auto-detected:** `detect_reviewer_bots`
+  inspects GraphQL `reviews` only, not issue comments or inline comments
+  posted outside review objects. Manual entry covers these bots.
+- **GitHub Enterprise / custom SSH host aliases in `init`:** `resolve_init_repo`
+  inherits `git_repo_name`'s `github.com`-only regex; those checkouts must
+  set `PR_AGENT_REPO=owner/name` when running `pr-agent init` (whereas
+  `pr-agent on` uses `detect_repo`'s `gh repo view`).
+- **Bash 3.2 PTY + `SIGINT` plumbing:** Capturing `select_reviewer_bots`
+  stdout via `$(...)` while reading stdin, writing to stderr, running
+  `run_bounded`, and cleaning temp files on Ctrl-C under `set -euo pipefail`
+  is subtle and must be verified end-to-end with a real PTY harness.
+- **Top-level bootstrap directory creation:** `pr-agent` creates empty
+  `$STATE_DIR/{locks,running,seen,feedback,logs}` directories before
+  dispatch (including under `repos/_none/` when outside a repo with no
+  `PR_AGENT_REPO`/`current`). `cmd_init` itself writes only `config`.
+- **GraphQL latency on large repos:** `first: 50` × `last: 50` with an
+  8–10s bound balances completeness and responsiveness, but very large
+  repos may still hit the deadline and fall back cleanly to manual input.
