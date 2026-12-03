@@ -17,7 +17,7 @@
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |
 | `tests/` | `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — extracted-function harness for `maybe_update_check`/`pending_update_version` |
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle (local git only) |
-| `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path canonicalization into the launchd plist |
+| `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/review_verdict.sh` | Fixture checks for the `PR_JQ` `.review` verdict derivation (jq only) |
 | `tests/author_match.sh` | Extracted-function fixtures for case-insensitive author/login matching (jq only) |
 | `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
@@ -397,6 +397,12 @@ the intent.
   `dangerous`, a silent security downgrade — while fixtures passed because
   they only exercised names that coincidentally matched. Fixtures:
   `tests/display-settings.sh`.
+- **`type -P` can return a relative path.** A bare executable found through
+  a relative `PATH` entry (`bin:…` or `.`) resolves against the *current*
+  cwd, so any result reused after `cd` — watchers, worktrees, launchd jobs —
+  must be canonicalized to an absolute path or rejected; never assume PATH
+  lookup yields `/…`. Reference implementation: `canonicalize_devin` in
+  `pr-agent`; fixtures: `tests/devin-preflight.sh`.
 
 ## Commit style
 
