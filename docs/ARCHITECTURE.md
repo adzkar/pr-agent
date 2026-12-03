@@ -81,7 +81,7 @@ Feedback items are jsonl `{key, ts, kind, author, body, url, …}` with
 
 ### `pr-agent on [--launchd] [all|N…]`
 
-`need_devin` (fail-closed preflight: `DEVIN_BIN` must resolve to an executable — bare names via `type -P`; relative path values and relative `type -P` results canonicalized + exported) → `detect_repo` → `need_real_pr` per explicit N → write `targets` → `save_config` → spawn `pr-agent _loop`:
+`need_devin` (fail-closed preflight: `DEVIN_BIN` must resolve to an executable — bare names via `type -P`; relative path values and relative `type -P` results canonicalized + exported) → `detect_repo` → `need_real_pr` per explicit N (validation precedes the bots prompt) → `ensure_bots_init` (fail-closed reviewer-bot gate: bypassed by any `BOTS`/`none`/`AUTHOR_FILTER` provenance; interactive runs prompt once per repo, noninteractive runs die with remediation — an abort stops the launch before `targets`/config writes) → write `targets` → `save_config` → spawn `pr-agent _loop`:
 `nohup … &` normally, or a `~/Library/LaunchAgents/dev.pr-agent.<slug>.plist`
 bootstrapped with `KeepAlive` when `--launchd`. `_loop` = `watch_loop` in the
 same script.

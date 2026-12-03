@@ -47,9 +47,16 @@ reopen it for the new renderer.
 
 ```sh
 cd your-repo
+pr-agent init          # first time only: pick your reviewer bots (detected from recent reviews)
 pr-agent on            # watch your open non-draft PRs, poll every 2m
 pr-agent status -w     # live dashboard — arrow keys / jkhl scroll both axes, q or Ctrl-C to exit
 ```
+
+`on` needs to know which `[bot]` reviewers to react to: with none configured it
+prompts once per repo (interactive) or fails closed with remediation
+(noninteractive) — a watcher that silently ignores bot feedback is worse than
+no watcher. Opt out explicitly with `pr-agent init none` or
+`PR_AGENT_BOTS=none`; a non-empty `PR_AGENT_AUTHOR` also bypasses the check.
 
 New feedback on a watched PR — a review, a line comment, or a comment starting
 with `/agent` — triggers an agent round in that PR's own worktree. `status`
@@ -60,7 +67,7 @@ shows where every PR stands.
 | Command | What it does |
 | --- | --- |
 | `pr-agent init [bots \| none]` | Configure this repo's reviewer bots — comma-separated `[bot]` logins, or `none` to explicitly disable bot feedback. With no arguments (interactive terminal): detects reviewer bots from recent reviews and prompts. Writes only the repo's `CFG_BOTS` config. |
-| `pr-agent on [--launchd] [all \| N...]` | Start watching (default: your open non-draft PRs — `PR_AGENT_PR_AUTHOR` sets which authors, `@all` = everyone). `--launchd` runs under launchd so the watcher survives reboots/crashes. |
+| `pr-agent on [--launchd] [all \| N...]` | Start watching (default: your open non-draft PRs — `PR_AGENT_PR_AUTHOR` sets which authors, `@all` = everyone). `--launchd` runs under launchd so the watcher survives reboots/crashes. Requires reviewer-bot configuration — prompts once per repo when interactive, fails closed otherwise (see `init`). |
 | `pr-agent off [--now]` | Stop the watcher (`--now` also kills running agents) |
 | `pr-agent status [-w [SECS]]` | Dashboard (`-w`: live refresh, default 5s) |
 | `pr-agent logs [N] [-f]` | Event log, or PR N's latest agent transcript (`-f` follow) |

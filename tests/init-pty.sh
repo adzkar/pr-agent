@@ -36,6 +36,11 @@ exit 0
 STUB
 chmod +x "$T/bin/gh"
 
+# on preflights devin and spawns nohup — both stubbed silent-success
+for b in devin nohup launchctl; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/$b"; chmod +x "$T/bin/$b"
+done
+
 # scratch git repo with a github-shaped origin — resolves to test/ptyrepo
 R="$T/scratch"
 mkdir -p "$R"

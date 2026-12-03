@@ -116,9 +116,10 @@ def cfg_bots(state):
     return out.stdout
 
 
-def scenario(name, send, expect):
+def scenario(name, send, expect, subcmd="init"):
     """One pty run: fresh state/TMPDIR/HOME, wait for the prompt, assert the
-    candidates file is staged in TMPDIR, write send, assert rc/config/leaks."""
+    candidates file is staged in TMPDIR, write send, assert rc/config/leaks.
+    subcmd is the pr-agent verb."""
     state = tempfile.mkdtemp(prefix="initpty-state.")
     tmpd = tempfile.mkdtemp(prefix="initpty-tmp.")
     home = tempfile.mkdtemp(prefix="initpty-home.")
@@ -135,7 +136,7 @@ def scenario(name, send, expect):
         })
         env.pop("PR_AGENT_REPO", None)
         p = Pty()
-        pid = p.spawn("cd %s && exec %s init" % (shlex.quote(SCRATCH), shlex.quote(TOOL)), env)
+        pid = p.spawn("cd %s && exec %s %s" % (shlex.quote(SCRATCH), shlex.quote(TOOL), subcmd), env)
         if not p.pump_until(b"reviewer bots> ", 10):
             bad(name + ": prompt appears", "no prompt within 10s — got: %r" % p.buf[-300:])
             try:
@@ -189,6 +190,18 @@ def scenario(name, send, expect):
             ok(name + ": no temp leaks")
         else:
             bad(name + ": temp leaks", leaks)
+        for f in expect.get("files", []):
+            path = os.path.join(state, "repos", "test__ptyrepo", f)
+            if os.path.exists(path):
+                ok(name + ": " + f + " written")
+            else:
+                bad(name + ": state files", f + " missing")
+        for f in expect.get("nofiles", []):
+            path = os.path.join(state, "repos", "test__ptyrepo", f)
+            if not os.path.exists(path):
+                ok(name + ": no " + f)
+            else:
+                bad(name + ": state files", f + " present: %r" % open(path).read()[:80])
         if "ghlog" in expect:
             try:
                 log = open(ghlog).read()
@@ -258,6 +271,20 @@ scenario("ctrl-c aborts", b"\x03", {
 scenario("eof aborts", b"\x04", {
     "rc": 1,
 })
+
+print("init-pty: on integration", flush=True)
+
+scenario("on: selection then launch", b"1\n", {
+    "rc": 0, "cfg": "averrooes[bot]",
+    "files": ["targets", "pid"],
+    "out": ["watching"],
+}, subcmd="on")
+
+scenario("on: abort stops the launch", b"q\n", {
+    "rc": 1,
+    "nofiles": ["targets", "pid"],
+    "out": ["not starting the watcher"],
+}, subcmd="on")
 
 print()
 print("init-pty: %d passed, %d failed" % (OKC, FAILC), flush=True)

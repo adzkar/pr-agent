@@ -1374,12 +1374,15 @@ cmd_on() {
   need_devin
   detect_repo
   map_init
+  local targs n
   if [ $# -eq 0 ] || [ "$1" = "all" ]; then
-    echo "all" >"$STATE_DIR/targets"
+    targs="all"
   else
-    local n; for n in "$@"; do need_real_pr "$n"; done   # validate before anything lands in targets
-    echo "$*" >"$STATE_DIR/targets"
+    for n in "$@"; do need_real_pr "$n"; done   # validate before the bots prompt and before anything lands in targets
+    targs="$*"
   fi
+  ensure_bots_init "$(repo)"
+  echo "$targs" >"$STATE_DIR/targets"
   save_config
   local what; what="$(cat "$STATE_DIR/targets")"
   if [ "$what" = "all" ]; then what="$(scope_label)"; else what="$(hash_list "$what")"; fi
@@ -1654,6 +1657,40 @@ select_reviewer_bots() { # owner/name candidates-file -> validated normalized bo
   if ! norm="$(prompt_reviewer_bots "$candf")"; then return 1; fi
   warn_bots_entry "$norm" "$candf"
   printf '%s\n' "$norm"
+}
+
+bots_init_needed() { # -> rc 0 when neither bot config nor an author allowlist exists: a watcher
+                     # started now would silently ignore all [bot] feedback. AUTHOR_FILTER
+                     # bypasses regardless of provenance — it is already an explicit selection
+  [ "$SRC_BOTS" = "default" ] && [ -z "$AUTHOR_FILTER" ]
+}
+
+ensure_bots_init() { # owner/name -> guarantee bot configuration before a watcher starts:
+                     # interactive runs prompt once per repo (an abort stops the launch —
+                     # no targets/config write may follow); noninteractive runs fail closed
+                     # with remediation. After an interactive save the in-process values are
+                     # synced so cmd_on's save_config re-pins CFG_BOTS instead of stripping it
+  bots_init_needed || return 0
+  local rr="$1" norm candf
+  trap init_temp_cleanup EXIT   # caller-owned candidates-file cleanup — same guarantees as cmd_init
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if ! init_tty; then
+    die "no reviewer bots configured — bot feedback would be silently ignored.
+  fix: run 'pr-agent init' in this repo, or re-run with PR_AGENT_BOTS='name[bot]'
+       (or PR_AGENT_BOTS=none to opt out), or set PR_AGENT_AUTHOR"
+  fi
+  candf="$(mktemp "${TMPDIR:-/tmp}/pr-agent-init-cands.XXXXXX")"
+  INIT_TEMPS+=("$candf")
+  if ! norm="$(select_reviewer_bots "$rr" "$candf")"; then
+    rm -f "$candf"
+    echo "no reviewer bots configured — not starting the watcher" >&2
+    return 1
+  fi
+  rm -f "$candf"
+  save_config_value BOTS "$norm" || return 1
+  BOTS="$norm"; SRC_BOTS=saved; EBOTS="$(effective_bots)"
+  echo "reviewer bots: $norm" >&2
 }
 
 cmd_init() { # [bot-logins|none…] -> write the current repo's CFG_BOTS; the ONLY state file
