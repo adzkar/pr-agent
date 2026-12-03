@@ -224,16 +224,24 @@ apply_status_defaults() { # mode (watch|plain) -> mode defaults for keys with no
   fi
 }
 
-effective_bots() { # -> BOTS with the none sentinel normalized away; the raw value otherwise.
-                   # Consumers must not see the sentinel: retry/status matching compares
-                   # without a [bot] gate, so a literal 'none' entry would silently do
-                   # nothing there while looking configured. Defined here rather than in
-                   # the reviewer-bot init section — load_settings runs before that
-                   # section is parsed.
-  case "$BOTS" in
-    [Nn][Oo][Nn][Ee]) ;;
-    *) printf '%s' "$BOTS" ;;
-  esac
+effective_bots() { # -> BOTS as a comma list of whitespace-trimmed entries with every
+                   # none sentinel removed. Consumers must not see the sentinel:
+                   # retry/status matching compares without a [bot] gate, so a literal
+                   # 'none' entry would silently do nothing there while looking
+                   # configured. Defined here rather than in the reviewer-bot init
+                   # section — load_settings runs before that section is parsed.
+  local rest="$BOTS" item out=''
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *,*) item="${rest%%,*}"; rest="${rest#*,}" ;;
+      *)   item="$rest"; rest='' ;;
+    esac
+    item="${item#"${item%%[![:space:]]*}"}"; item="${item%"${item##*[![:space:]]}"}"
+    [ -n "$item" ] || continue
+    case "$item" in [Nn][Oo][Nn][Ee]) continue ;; esac
+    out+="${out:+,}$item"
+  done
+  printf '%s' "$out"
 }
 
 load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE_DIR/config read-only

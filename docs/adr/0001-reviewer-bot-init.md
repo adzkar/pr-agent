@@ -190,9 +190,11 @@ config writes) and enforces:
 alone (`none,foo[bot]` and `none,1` are rejected) and canonicalizes to
 lowercase `none` in `normalize_bots_input`.
 
-A single helper `effective_bots` maps case-insensitive `none`
-(`[Nn][Oo][Nn][Ee]`) to `""` and is wired into every `BOTS` consumer in
-Issue 2 alongside `pr-agent init none`:
+A single helper `effective_bots` whitespace-trims comma entries and drops
+case-insensitive `none` wherever it appears (init-written values can only
+contain it alone, but env/hand-edited configs cannot be validated at write
+time). It is wired into every `BOTS` consumer in Issue 2 alongside
+`pr-agent init none`:
 
 - `filter_feedback`, `review_failure_plan`, and `retry_reset_if_reviewed`
   (prevents sentinel collisions in `RETRY_RE`/`BOT_STATUS_RE`/retry paths),

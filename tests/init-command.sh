@@ -182,12 +182,18 @@ echo "init: none sentinel — effective_bots normalization"
 # the sentinel must not reach consumers: effective_bots maps it (any case) to empty
 TT="$(mktemp -d /tmp/pr-agent-init-eb.XXXXXX)"
 sed -n '/^effective_bots()/,/^}/p' "$P" >"$TT/eb.sh"
-for val in none NONE None; do
+for val in none NONE None ' none ' 'NONE  '; do
   got="$(bash -c 'BOTS="$1"; . "$2"; effective_bots' _ "$val" "$TT/eb.sh")"
-  check "effective_bots $val → empty" "" "$got"
+  check "effective_bots '$val' → empty" "" "$got"
 done
 got="$(bash -c 'BOTS="a[bot]"; . "$1"; effective_bots' _ "$TT/eb.sh")"
 check "effective_bots real list passes through" "a[bot]" "$got"
+got="$(bash -c 'BOTS="$1"; . "$2"; effective_bots' _ 'a[bot],none' "$TT/eb.sh")"
+check "effective_bots drops a trailing mixed sentinel" "a[bot]" "$got"
+got="$(bash -c 'BOTS="$1"; . "$2"; effective_bots' _ 'none,a[bot]' "$TT/eb.sh")"
+check "effective_bots drops a leading mixed sentinel" "a[bot]" "$got"
+got="$(bash -c 'BOTS="$1"; . "$2"; effective_bots' _ ' a[bot] , NONE , other[bot] ' "$TT/eb.sh")"
+check "effective_bots trims entries and drops sentinels" "a[bot],other[bot]" "$got"
 rm -rf "$TT"
 
 # end-to-end: a saved none shows explicitly in config but never in the status "reacts to" line
