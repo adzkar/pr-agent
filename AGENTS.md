@@ -20,6 +20,9 @@
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
+| `tests/init-detect.sh` | Extracted-function fixtures for `detect_reviewer_bots` — stubbed-`gh` GraphQL payloads: typename-based bot identification + `[bot]` synthesis, user/null exclusion, state filtering, grouping/ordering/cap, failure + timeout survival |
+| `tests/init-command.sh` | Scratch-state + stubbed-`gh` end-to-end for `pr-agent init` — positional/none/invalid inputs, noninteractive die, replacement/env/watcher warnings, suffixless + 404-only warn-only checks, repo resolution, config-only writes |
+| `tests/init-pty.sh` + `tests/init_pty.py` | Real-PTY interactive fixtures for `pr-agent init` — candidate selection, mixed/manual input, typo re-prompting, blank/q/Ctrl-C/EOF aborts with zero writes and no temp leaks, candidate-observed existence-check skip (the master must be drained while reaping — macOS pty session leaders cannot exit with unread output queued) |
 | `tests/review_verdict.sh` | Fixture checks for the `PR_JQ` `.review` verdict derivation (jq only) |
 | `tests/author_match.sh` | Extracted-function fixtures for case-insensitive author/login matching (jq only) |
 | `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
@@ -81,6 +84,9 @@ tests/smoke.sh                         # worktree-blocked lifecycle in a scratch
 tests/devin-preflight.sh               # need_devin fail-closed fixtures (stubbed gh/launchctl/nohup)
 tests/init-parser.sh                   # reviewer-bot input parser fixtures (no gh)
 tests/init-config.sh                   # targeted config-writer fixtures (no gh)
+tests/init-detect.sh                   # GraphQL detection fixtures (stubbed gh)
+tests/init-command.sh                  # pr-agent init end-to-end (stubbed gh, temp HOME)
+tests/init-pty.sh                      # real-PTY interactive init fixtures (needs python3)
 tests/review_verdict.sh                # .review verdict derivation fixtures (no gh)
 tests/author_match.sh                  # author/login matching fixtures (no gh)
 tests/title_wrap.sh                    # TITLE-cell wrap fixtures (no gh)
