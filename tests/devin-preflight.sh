@@ -2,8 +2,10 @@
 # Fixtures for need_devin — the fail-closed Devin CLI preflight in cmd_on.
 # A missing/non-executable/builtin/relative-broken DEVIN_BIN must die before
 # any gh call or repo-metadata state write; a resolvable binary passes through
-# to the rest of cmd_on. Scratch state + stubbed gh/launchctl — no real GitHub,
-# no real watcher, no real launchd (temp HOME for the plist fixture).
+# to the rest of cmd_on. Relative paths — including a bare name resolved
+# through a relative PATH entry — are canonicalized so watcher/worktree cwd
+# changes can't break them. Scratch state + stubbed gh/launchctl — no real
+# GitHub, no real watcher, no real launchd (temp HOME for the plist fixture).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -94,6 +96,17 @@ expect_death() { # name -> assert preflight death: rc 1, devin message, zero gh 
   else echo " FAIL $n: state written — $bad"; fail=1; fi
 }
 
+expect_plist_devin() { # name want -> assert the temp-home launchd plist embeds want as an absolute DEVIN_BIN
+  local n="$1" want="$2" plist embedded
+  plist="$H/Library/LaunchAgents/dev.pr-agent.test__preflight.plist"
+  if [ -f "$plist" ]; then echo "  ok   $n: plist written under temp HOME"
+  else echo " FAIL $n: no plist at $plist — out: $out"; fail=1; fi
+  embedded="$(sed -n 's#.*<key>DEVIN_BIN</key><string>\(.*\)</string>.*#\1#p' "$plist" 2>/dev/null || true)"
+  check "$n: plist DEVIN_BIN canonicalized" "$want" "$embedded"
+  case "$embedded" in /*) echo "  ok   $n: embedded path absolute" ;;
+    *) echo " FAIL $n: embedded path not absolute — $embedded"; fail=1 ;; esac
+}
+
 echo "preflight: unresolvable DEVIN_BIN dies before any gh call or state write"
 
 run_on /nonexistent/bin/devin;            expect_death "nonexistent path"
@@ -103,6 +116,7 @@ case "$out" in *"not a pull request"*) echo " FAIL ordering: validation error in
 
 nf="$R/not-executable"; echo '#!/usr/bin/env bash' >"$nf"   # no +x bit
 run_on "$nf";                                             expect_death "non-executable file"
+run_on "$R/stub-devin/";                                  expect_death "trailing slash on executable file"
 run_on /tmp;                                              expect_death "directory as DEVIN_BIN"
 # cd is a poor builtin fixture on macOS — /usr/bin/cd exists (POSIX builtin
 # executables), so type -P legitimately resolves it. declare is bash-only:
@@ -129,13 +143,17 @@ reset_state; rm -rf "$H"; H="$(mktemp -d /tmp/pr-agent-preflight-home.XXXXXX)"
 P="$(pwd -P)/pr-agent"   # absolute path to the script under test — cwd inside $R needs it
 rc=0
 out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" DEVIN_BIN=./stub-devin HOME="$H" "$P" on --launchd 2>&1)" || rc=$?
-plist="$H/Library/LaunchAgents/dev.pr-agent.test__preflight.plist"
 check "launchd install rc" 0 "$rc"
-if [ -f "$plist" ]; then echo "  ok   plist written under temp HOME"; else echo " FAIL no plist at $plist — out: $out"; fail=1; fi
-embedded="$(sed -n 's#.*<key>DEVIN_BIN</key><string>\(.*\)</string>.*#\1#p' "$plist" 2>/dev/null || true)"
-check "plist DEVIN_BIN canonicalized" "$R/stub-devin" "$embedded"
-case "$embedded" in /*) echo "  ok   embedded path absolute" ;;
-  *) echo " FAIL embedded path not absolute — $embedded"; fail=1 ;; esac
+expect_plist_devin "relative path" "$R/stub-devin"
+
+echo "preflight: bare name resolved through a relative PATH entry is canonicalized"
+
+mkdir "$R/relbin"; cp "$R/stub-devin" "$R/relbin/devin"; chmod +x "$R/relbin/devin"
+reset_state; rm -rf "$H"; H="$(mktemp -d /tmp/pr-agent-preflight-home.XXXXXX)"
+rc=0
+out="$(cd "$R" && env PATH="relbin:$G:$PATH" PR_AGENT_STATE_DIR="$S" DEVIN_BIN=devin HOME="$H" "$P" on --launchd 2>&1)" || rc=$?
+check "relative-PATH launchd install rc" 0 "$rc"
+expect_plist_devin "relative PATH" "$R/relbin/devin"
 
 echo
 if [ "$fail" -eq 0 ]; then echo "devin-preflight: all checks passed"; else echo "devin-preflight: FAILURES"; exit 1; fi
