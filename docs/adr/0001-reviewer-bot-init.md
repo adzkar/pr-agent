@@ -272,7 +272,9 @@ query($owner: String!, $name: String!) {
 `warn_bots_entry <normalized-list> [candidates-file]` checks manually
 entered logins (skipping any login already present case-insensitively in
 `candidates-file` and skipping `none`) via tightly bounded (~2–3s)
-`gh api "users/$login"` calls:
+`gh api "users/$item"` calls, where `$item` is the exact normalized entry
+including any `[bot]` suffix (stripping the suffix can 404 a real GitHub
+App bot or resolve an unrelated user/organization):
 
 - Warns on stderr **only** when stderr reports HTTP 404 (`HTTP 404` /
   `Not Found`, mirroring `gh_err_not_pr`), never on bare nonzero exit.
