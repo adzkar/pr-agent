@@ -22,7 +22,7 @@
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
 | `tests/init-detect.sh` | Extracted-function fixtures for `detect_reviewer_bots` — stubbed-`gh` GraphQL payloads: typename-based bot identification + `[bot]` synthesis, user/null exclusion, state filtering, grouping/ordering/cap, failure + timeout survival |
 | `tests/init-command.sh` | Scratch-state + stubbed-`gh` end-to-end for `pr-agent init` — positional/none/invalid inputs, noninteractive die, replacement/env/watcher warnings, suffixless + 404-only warn-only checks, repo resolution, config-only writes |
-| `tests/init-pty.sh` + `tests/init_pty.py` | Real-PTY interactive fixtures for `pr-agent init` — candidate selection, mixed/manual input, typo re-prompting, blank/q/Ctrl-C/EOF aborts with zero writes and no temp leaks, candidate-observed existence-check skip (the master must be drained while reaping — macOS pty session leaders cannot exit with unread output queued) |
+| `tests/init-pty.sh` + `tests/init_pty.py` | Real-PTY interactive fixtures for `pr-agent init` — candidate selection, mixed/manual input, typo re-prompting, blank/quit/Ctrl-C/EOF aborts with zero writes and no temp leaks, parent-owned TMPDIR staging of the candidates file, candidate-observed existence-check skip (the master must be drained while reaping — macOS pty session leaders cannot exit with unread output queued) |
 | `tests/review_verdict.sh` | Fixture checks for the `PR_JQ` `.review` verdict derivation (jq only) |
 | `tests/author_match.sh` | Extracted-function fixtures for case-insensitive author/login matching (jq only) |
 | `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
@@ -223,6 +223,13 @@ the intent.
   unreachable for every watched repo. Keep the `case` guard on provenance,
   never on the key name: it also keeps generated fallbacks (e.g. `RETRY_MSG`'s
   template) from being frozen as `saved`.
+- **Tempfiles that cross command substitution need parent-owned cleanup.**
+  Create/register them in the caller before a helper is stdout-captured —
+  `INIT_TEMPS+=(...)` inside `foo="$(helper)"` mutates only the substitution
+  subshell — and pass the path into the helper. Use an explicit
+  `"${TMPDIR:-/tmp}/name.XXXXXX"` template on macOS: bare `mktemp` there
+  ignores `TMPDIR`, so leak assertions against a private harness directory
+  are vacuous otherwise.
 - **`status -w` owns the terminal until it hands it back.** `status_watch`
   saves `stty -g`, enters the alternate screen + hides the cursor, sets
   `-icanon -echo` (ISIG kept — ^C stays a signal), and installs an `EXIT`
