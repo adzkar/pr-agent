@@ -1398,6 +1398,90 @@ cmd_off() {
   [ "$stopped" -eq 1 ] || die "not running"
 }
 
+# --- reviewer-bot init ------------------------------------------------------------------
+# First-time reviewer initialization: pr-agent ignores [bot] feedback unless the
+# login is listed in BOTS, and an empty BOTS fails silently — every bot review is
+# filtered while the watcher looks healthy. The functions here are the pure
+# primitives behind 'pr-agent init' and the first-run 'pr-agent on' prompt:
+# parsing/normalizing the user's bot list and writing exactly one config key
+# without pinning unrelated settings.
+
+normalize_bots_input() { # raw-input candidates-file -> normalized comma list on stdout;
+                         # nonzero + stderr reason on invalid input. Pure — no gh, no TTY,
+                         # no config access. Numeric tokens pick 1-based rows (displayed
+                         # order) from the candidates file; logins validated against the
+                         # GitHub grammar; 'none' (case-insensitive) is the sole-value opt-out
+  local raw="$1" candf="${2:-}" LC_ALL=C
+  local digit_re='^[0-9]+$'
+  # base login: alnum start/end, alnum+hyphen middle, 1-39 chars; optional literal
+  # [bot] suffix. In a local var — bash 3.2 mis-parses bracket literals inline in =~
+  local login_re='^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?(\[[Bb][Oo][Tt]\])?$'
+  raw="${raw#"${raw%%[![:space:]]*}"}"; raw="${raw%"${raw##*[![:space:]]}"}"   # trim
+  [ -n "$raw" ] || { echo "empty input — enter a bot login, a candidate number, or 'none'" >&2; return 1; }
+  case "$raw" in *,) echo "empty item (trailing comma)" >&2; return 1 ;; esac   # the split below can't see a trailing empty field
+
+  local rest="$raw" item login canon tail out='' seen=0 count=0 key keys=' ' n line
+  while [ -n "$rest" ]; do   # rest strictly shrinks; continues re-test the condition
+    case "$rest" in
+      *,*) item="${rest%%,*}"; rest="${rest#*,}" ;;
+      *)   item="$rest"; rest='' ;;
+    esac
+    item="${item#"${item%%[![:space:]]*}"}"; item="${item%"${item##*[![:space:]]}"}"   # trim
+    [ -n "$item" ] || { echo "empty item between commas" >&2; return 1; }
+    count=$((count + 1))
+    if [[ "$item" =~ $digit_re ]]; then
+      [ "${#item}" -le 9 ] || { echo "candidate number out of range: $item" >&2; return 1; }   # over-length digit strings stay out of arithmetic (overflow); no list is billions long
+      n=$((10#$item))   # 10# forces decimal — a leading zero would otherwise make 08/09 fatal octal
+      line=""
+      [ -n "$candf" ] && [ -f "$candf" ] && line="$(sed -n "${n}p" "$candf" 2>/dev/null || true)"
+      login="${line%%	*}"   # TSV: login is field 1
+      [ -n "$login" ] || { echo "candidate number out of range: $item" >&2; return 1; }
+    else
+      case "$item" in
+        [Nn][Oo][Nn][Ee]) seen=1; continue ;;
+      esac
+      [[ "$item" =~ $login_re ]] || { echo "invalid login '$item' — GitHub logins are alphanumerics and hyphens (no leading/trailing hyphen, max 39 chars), optional [bot] suffix" >&2; return 1; }
+      login="$item"
+    fi
+    # canonicalize the suffix to lowercase [bot]; the base spelling is preserved
+    canon="$login"
+    if [ "${#login}" -ge 5 ]; then
+      tail="${login:$((${#login} - 5))}"   # arithmetic offset — negative offsets are bash-4.2+, and LC_ALL=C makes bytes == chars for the ASCII grammar
+      case "$tail" in \[[Bb][Oo][Tt]\]) canon="${login%?????}[bot]" ;; esac
+    fi
+    key="$(printf '%s' "$canon" | tr 'A-Z' 'a-z')"
+    case "$keys" in *" $key "*) continue ;; esac   # dup (numeric/manual overlap included) — first spelling wins
+    keys+="$key "
+    out+="${out:+,}$canon"
+  done
+
+  if [ "$seen" -eq 1 ]; then
+    [ "$count" -eq 1 ] || { echo "'none' must be the only value — it cannot be mixed with bot logins" >&2; return 1; }
+    printf '%s\n' none; return 0
+  fi
+  [ -n "$out" ] || { echo "no bot logins given" >&2; return 1; }
+  printf '%s\n' "$out"
+}
+
+save_config_value() { # NAME VALUE -> atomically replace CFG_<NAME>= in $STATE_DIR/config:
+                      # anchored strip (foreign lines byte-preserved, duplicates collapse),
+                      # missing config created with the v2 header, legacy headerless configs
+                      # never modernized. rc 2 + stderr on misuse (bad NAME, empty VALUE —
+                      # the explicit empty state is 'none'). Never write empty values
+  local n="$1" v="$2" cfg="$STATE_DIR/config" tmp
+  [[ "$n" =~ ^[A-Z0-9_]+$ ]] || { echo "save_config_value: bad NAME '$n'" >&2; return 2; }
+  [ -n "$v" ] || { echo "save_config_value: empty VALUE for CFG_$n — the explicit empty state is 'none'" >&2; return 2; }
+  mkdir -p "$STATE_DIR"
+  tmp="$(mktemp "$STATE_DIR/config.XXXXXX")"
+  if [ -f "$cfg" ]; then
+    { grep -vE "^CFG_$n=" "$cfg" || true; } >"$tmp"
+  else
+    echo '# pr-agent config v2' >"$tmp"
+  fi
+  printf 'CFG_%s=%q\n' "$n" "$v" >>"$tmp"
+  mv -f "$tmp" "$cfg"
+}
+
 # --- manual per-PR commands ------------------------------------------------------------
 
 need_pr() { [[ "${1:-}" =~ ^[0-9]+$ ]] || die "expected a PR number"; }
