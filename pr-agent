@@ -1635,16 +1635,16 @@ prompt_reviewer_bots() { # candidates-file -> normalized bot list on stdout; all
   done
 }
 
-select_reviewer_bots() { # owner/name -> validated normalized bot list on stdout; rc 1 on abort.
+select_reviewer_bots() { # owner/name candidates-file -> validated normalized bot list on stdout; rc 1 on abort.
                          # repo resolution is the caller's job (cmd_on passes detect_repo's
                          # resolution, cmd_init its own) so detection targets the same repo
-                         # the config lands in
-  local rr="$1" candf norm
-  candf="$(mktemp)"; INIT_TEMPS+=("$candf")
+                         # the config lands in. The caller owns candidates-file cleanup —
+                         # this helper is stdout-captured, so registering it here would die
+                         # with the command-substitution subshell
+  local rr="$1" candf="$2" norm
   detect_reviewer_bots "$rr" >"$candf" 2>/dev/null || : >"$candf"
-  if ! norm="$(prompt_reviewer_bots "$candf")"; then rm -f "$candf"; return 1; fi
+  if ! norm="$(prompt_reviewer_bots "$candf")"; then return 1; fi
   warn_bots_entry "$norm" "$candf"
-  rm -f "$candf"
   printf '%s\n' "$norm"
 }
 
@@ -1654,7 +1654,7 @@ cmd_init() { # [bot-logins|none…] -> write the current repo's CFG_BOTS; the ON
   trap init_temp_cleanup EXIT
   trap 'exit 130' INT   # bash does not run EXIT traps on fatal-signal deaths —
   trap 'exit 143' TERM  # converting to a normal exit keeps the temp cleanup guaranteed
-  local rr norm joined
+  local rr norm joined candf
   rr="$(resolve_init_repo)"
   if [ "$SRC_BOTS" = "env" ]; then
     echo "warning: PR_AGENT_BOTS is set in the environment ('$BOTS') — it overrides the saved value while set" >&2
@@ -1668,7 +1668,10 @@ cmd_init() { # [bot-logins|none…] -> write the current repo's CFG_BOTS; the ON
     warn_bots_entry "$norm" ""
   else
     init_tty || die "no bot logins given and stdin is not a terminal — pass them explicitly: pr-agent init 'averrooes[bot]' (or 'pr-agent init none')"
-    if ! norm="$(select_reviewer_bots "$rr")"; then return 1; fi
+    candf="$(mktemp "${TMPDIR:-/tmp}/pr-agent-init-cands.XXXXXX")"
+    INIT_TEMPS+=("$candf")
+    if ! norm="$(select_reviewer_bots "$rr" "$candf")"; then rm -f "$candf"; return 1; fi
+    rm -f "$candf"
   fi
   save_config_value BOTS "$norm" || return 1
   case "$norm" in

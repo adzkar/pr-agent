@@ -117,8 +117,8 @@ def cfg_bots(state):
 
 
 def scenario(name, send, expect):
-    """One pty run: fresh state/TMPDIR/HOME, wait for the prompt, write send,
-    assert rc/config/leaks per expect dict."""
+    """One pty run: fresh state/TMPDIR/HOME, wait for the prompt, assert the
+    candidates file is staged in TMPDIR, write send, assert rc/config/leaks."""
     state = tempfile.mkdtemp(prefix="initpty-state.")
     tmpd = tempfile.mkdtemp(prefix="initpty-tmp.")
     home = tempfile.mkdtemp(prefix="initpty-home.")
@@ -145,6 +145,11 @@ def scenario(name, send, expect):
             os.waitpid(pid, 0)
             p.close()
             return
+        staged = [f for f in os.listdir(tmpd) if f.startswith("pr-agent-init-cands.")]
+        if len(staged) == 1:
+            ok(name + ": candidates staged in TMPDIR")
+        else:
+            bad(name + ": candidates staged in TMPDIR", "want one pr-agent-init-cands.* file, got %r" % staged)
         if send:
             os.write(p.master, send)
         rc = reaped(p, pid, 10)

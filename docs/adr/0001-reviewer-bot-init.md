@@ -119,11 +119,14 @@ consults `$STATE_ROOT/current` and never calls `detect_repo`, so `init`
 cannot accidentally configure the last-watched repo or write `repo`/
 `repo_dir`/`me`/`base`.
 
-The shared interactive orchestration helper `select_reviewer_bots <repo>`
-takes `owner/name` explicitly: `cmd_init` passes `resolve_init_repo`, while
-`cmd_on`'s `ensure_bots_init` passes `"$(repo)"` (already resolved by
-`detect_repo` via `gh repo view`, which also works for non-`github.com`
-remotes and local test remotes).
+The shared interactive orchestration helper
+`select_reviewer_bots <repo> <candidates-file>` takes `owner/name`
+explicitly: `cmd_init` passes `resolve_init_repo`, while `cmd_on`'s
+`ensure_bots_init` passes `"$(repo)"` (already resolved by `detect_repo`
+via `gh repo view`, which also works for non-`github.com` remotes and
+local test remotes). The caller creates and registers the candidates file
+before stdout-capturing the helper — a registration inside the
+command-substitution subshell would never reach the parent's `EXIT` trap.
 
 - **Alternative rejected:** Running `detect_repo` inside `init` or falling
   back to `current` — `detect_repo` adds three GitHub calls and mutates
@@ -248,9 +251,11 @@ query($owner: String!, $name: String!) {
   nonzero, save nothing) occurs on empty/whitespace input, `q`/`quit`
   (case-insensitive), Ctrl-C, or EOF (`IFS= read -r` guarded under
   `set -euo pipefail`).
-- Temporary candidates files are tracked in a global variable and cleaned
-  by an `EXIT` trap (required under Bash 3.2 `set -u`, where `EXIT` traps
-  cannot read function `local`s).
+- Temporary candidates files use an explicit `${TMPDIR:-/tmp}` template
+  (macOS bare `mktemp` ignores `TMPDIR`), are registered in a global by the
+  caller before the stdout capture, and are cleaned by an `EXIT` trap
+  (required under Bash 3.2 `set -u`, where `EXIT` traps cannot read
+  function `local`s).
 - `cmd_init` warns when `PR_AGENT_BOTS` env overrides the saved value and
   when a watcher is active (live pid *or* `$LAUNCHD_PLIST`). `cmd_on`
   keeps its existing `is_running` guard so Issue 3 stays focused on
