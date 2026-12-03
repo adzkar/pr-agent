@@ -107,3 +107,209 @@ Bash 3.2.57 / BSD userland, and live GitHub GraphQL/REST responses:
    `tests/upgrade.sh` pins `cmd_config`'s footer substring
    `(saved by 'pr-agent on'`. All code must stay compatible with macOS
    Bash 3.2 and BSD userland under `set -euo pipefail`.
+
+## Decisions
+
+### D1 — Offline repo resolution for `init`, explicit repo parameter for shared flow
+
+`resolve_init_repo` resolves `owner/name` from `PR_AGENT_REPO` (validated
+to contain a single `/` with non-empty halves), else `git_repo_name` from
+the local `origin` remote, else dies with actionable instructions. It never
+consults `$STATE_ROOT/current` and never calls `detect_repo`, so `init`
+cannot accidentally configure the last-watched repo or write `repo`/
+`repo_dir`/`me`/`base`.
+
+The shared interactive orchestration helper `select_reviewer_bots <repo>`
+takes `owner/name` explicitly: `cmd_init` passes `resolve_init_repo`, while
+`cmd_on`'s `ensure_bots_init` passes `"$(repo)"` (already resolved by
+`detect_repo` via `gh repo view`, which also works for non-`github.com`
+remotes and local test remotes).
+
+- **Alternative rejected:** Running `detect_repo` inside `init` or falling
+  back to `current` — `detect_repo` adds three GitHub calls and mutates
+  state files beyond `config`, while `current` risks writing config into an
+  unrelated repo.
+
+### D2 — Targeted single-key config persistence (`save_config_value`)
+
+`cmd_init` writes `CFG_BOTS` through a dedicated atomic single-key writer
+(`save_config_value NAME VALUE`) instead of `save_config`:
+
+- Stages a temp file inside `$STATE_DIR` (`mkdir -p "$STATE_DIR"` +
+  `mktemp "$STATE_DIR/config.XXXXXX"`) and replaces via `mv -f` so renames
+  are always same-filesystem atomic.
+- Validates `NAME` (`^[A-Z0-9_]+$`), rejects empty `VALUE`, and performs an
+  anchored `^CFG_<NAME>=` strip so comments or unknown keys merely
+  mentioning `CFG_BOTS` survive untouched, while duplicate `CFG_BOTS=`
+  lines collapse to one.
+- Uses `printf %q` to match `save_config` quoting and round-trip through
+  shell sourcing.
+- Creates a missing config with `# pr-agent config v2`; preserves existing
+  headerless legacy configs without unsolicited modernization.
+
+In `cmd_on`, `ensure_bots_init` sets `BOTS` and `SRC_BOTS=saved` in memory
+and relies on `cmd_on`'s existing `save_config` call — one save path, no
+double write.
+
+- **Alternative rejected:** Reusing `save_config` in `cmd_init` — would
+  silently persist unrelated `PR_AGENT_*` env overrides from the user's
+  shell into the repo config.
+
+### D3 — Strict GitHub login grammar, canonicalization, and suffixless warnings
+
+`normalize_bots_input <raw> <candidates-file>` is pure (no `gh`, no TTY, no
+config writes) and enforces:
+
+- Comma splitting with whitespace trimming; leading, trailing, and
+  consecutive commas are rejected (avoiding Bash 3.2's `IFS=, read -ra`
+  trailing-empty-field drop).
+- Numeric tokens map 1-based to rows in `<candidates-file>` in displayed
+  order, guarded against octal coercion (`10#`) and integer overflow
+  (over-length digit strings rejected before arithmetic).
+- Logins match the GitHub grammar under `LC_ALL=C` (ASCII letters, digits,
+  hyphens; no leading/trailing hyphen; 1–39 base chars; optional literal
+  `[bot]` suffix matched case-insensitively with regex stored in a `local`
+  variable for Bash 3.2 `\[`/`\]` safety).
+- Case-insensitive deduplication across numeric and manual entries (e.g.
+  `1,1` or `1,averrooes[bot]`), preserving first base-login spelling and
+  order while canonicalizing `[BOT]` → `[bot]`.
+- Suffixless logins are accepted (needed for retry-ping matching of
+  user-account-style bots), but `warn_bots_entry` emits a loud stderr
+  warning in both interactive and noninteractive paths explaining that
+  bare logins will not match `[bot]`-suffixed reviewers.
+
+- **Alternative rejected:** Blocking suffixless logins outright — breaks
+  legitimate retry-ping configuration for user-account-style review bots.
+
+### D4 — `none` sentinel and `effective_bots`
+
+`none` (case-insensitive) is the explicit opt-out sentinel. It must appear
+alone (`none,foo[bot]` and `none,1` are rejected) and canonicalizes to
+lowercase `none` in `normalize_bots_input`.
+
+A single helper `effective_bots` maps case-insensitive `none`
+(`[Nn][Oo][Nn][Ee]`) to `""` and is wired into every `BOTS` consumer in
+Issue 2 alongside `pr-agent init none`:
+
+- `filter_feedback`, `review_failure_plan`, and `retry_reset_if_reviewed`
+  (prevents sentinel collisions in `RETRY_RE`/`BOT_STATUS_RE`/retry paths),
+- `status_gather` and `status_skeleton` (prevents `humans + none` in the
+  dashboard header).
+
+`cmd_config` continues to print `BOTS  none (saved)` so the opt-out stays
+explicit.
+
+- **Alternative rejected:** Leaving `none` raw in filters and fixing only
+  the two status strings in Issue 3 — would ship a broken `humans + none`
+  status header in Issue 2 and leave `RETRY_RE`/`BOT_STATUS_RE` exposed to
+  a `none` author collision.
+
+### D5 — GraphQL auto-detection with bounded execution
+
+`detect_reviewer_bots <repo>` runs one bounded `gh api graphql` call under
+`run_bounded` (8–10s deadline) over the 50 most recently updated PRs and
+their last 50 reviews:
+
+```graphql
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number
+        reviews(last: 50) {
+          nodes { state submittedAt author { __typename login } }
+        }
+      }
+    }
+  }
+}
+```
+
+- Filters `(.author.__typename // "") == "Bot"`, `(.author.login // "") != ""`,
+  and `state` in `APPROVED|CHANGES_REQUESTED|COMMENTED`.
+- Synthesizes `<login>[bot]` (unless already `[bot]`-suffixed), groups
+  case-insensitively preserving first spelling, counts reviews and distinct
+  PRs, tracks the latest PR number, sorts by latest `submittedAt`
+  descending, and caps output at 5 TSV rows.
+- Any failure, timeout, or empty result degrades cleanly to manual input.
+
+- **Alternative rejected:** `gh pr list --json number,reviews` — GraphQL
+  `Actor.login` strips `[bot]` and `gh pr list` omits `__typename`, causing
+  zero detections for every GitHub App bot.
+
+### D6 — Interactive prompt semantics, abort escapes, and `init_tty`
+
+- `init_tty` checks `[ -t 0 ]` only — piped stdin is always noninteractive
+  even when a controlling terminal exists.
+- `prompt_reviewer_bots` writes all instructions, candidates, current
+  value/provenance (`$BOTS ($SRC_BOTS)`), and errors to **stderr**; only
+  the normalized value is printed to **stdout** for capture.
+- Invalid input re-prompts indefinitely with a clear reason; abort (exit
+  nonzero, save nothing) occurs on empty/whitespace input, `q`/`quit`
+  (case-insensitive), Ctrl-C, or EOF (`IFS= read -r` guarded under
+  `set -euo pipefail`).
+- Temporary candidates files are tracked in a global variable and cleaned
+  by an `EXIT` trap (required under Bash 3.2 `set -u`, where `EXIT` traps
+  cannot read function `local`s).
+- `cmd_init` warns when `PR_AGENT_BOTS` env overrides the saved value and
+  when a watcher is active (live pid *or* `$LAUNCHD_PLIST`). `cmd_on`
+  keeps its existing `is_running` guard so Issue 3 stays focused on
+  initialization.
+
+- **Alternative rejected:** Aborting on first typo or probing `/dev/tty` —
+  aborting on typo frustrates first-run `on`, while `/dev/tty` probing can
+  hang scripted invocations with piped stdin.
+
+### D7 — Best-effort warn-only login existence check (`warn_bots_entry`)
+
+`warn_bots_entry <normalized-list> [candidates-file]` checks manually
+entered logins (skipping any login already present case-insensitively in
+`candidates-file` and skipping `none`) via tightly bounded (~2–3s)
+`gh api "users/$login"` calls:
+
+- Warns on stderr **only** when stderr reports HTTP 404 (`HTTP 404` /
+  `Not Found`, mirroring `gh_err_not_pr`), never on bare nonzero exit.
+- Auth errors, rate limits, 5xxs, and timeouts (`rc 124`) skip silently and
+  short-circuit remaining lookups so offline multi-entry saves do not
+  multiply timeouts.
+- Called from both `cmd_init` and `ensure_bots_init` (via
+  `select_reviewer_bots`).
+
+- **Alternative rejected:** Making login existence a hard error — turns a
+  local config write into a fragile network dependency.
+
+### D8 — Fail-closed `cmd_on` ordering and Devin CLI preflight
+
+`cmd_on` adopts the following order:
+
+```text
+is_running die
+need_devin                                        (Issue 4 — zero-network, zero-state-write)
+detect_repo
+map_init
+validate explicit N arguments with need_real_pr   (all branch validates nothing)
+ensure_bots_init                                  (Issue 3 — prompt if TTY, else die)
+write targets                                     (hoisted out of both if/else branches)
+save_config
+spawn nohup or install launchd
+```
+
+- `bots_init_needed` is true iff `SRC_BOTS=default` (empty) and
+  `AUTHOR_FILTER` is empty.
+- `need_devin` verifies a real executable file:
+  - Path-shaped (`*/*`): `[ -f "$DEVIN_BIN" ] && [ -x "$DEVIN_BIN" ]`; if
+    relative (no leading `/`), canonicalizes to an absolute path and
+    `export DEVIN_BIN` so `watch_loop`/`run_agent` `cd`s into worktrees and
+    launchd plists resolve the same binary.
+  - Bare name: `resolved="$(type -P "$DEVIN_BIN" 2>/dev/null)"` (rejects
+    shell builtins and functions like `cd`/`die` that `command -v` accepts
+    in Bash 3.2) plus `[ -f "$resolved" ] && [ -x "$resolved" ]`.
+- Running `need_devin` before `detect_repo`/`map_init` ensures missing
+  `devin` fails immediately with zero `gh` calls and zero state writes.
+- Running `need_real_pr` before `ensure_bots_init` prevents prompting on a
+  mistyped PR number and preserves `tests/smoke.sh`'s no-targets invariant.
+
+- **Alternative rejected:** Warning-only preflight or running `need_devin`
+  after `detect_repo` — a one-time warning is forgotten while a broken
+  watcher runs indefinitely, and running after `detect_repo` wastes three
+  GitHub calls and writes state before failing.
