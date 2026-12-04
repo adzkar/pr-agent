@@ -1636,7 +1636,7 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
   fi
 
   # report per-member outcome, then repair member worktrees
-  local br os res st count bw=0 npushed=0 pos=0 num
+  local br os res st count bw=0 npushed=0 pos=0 num line
   while IFS="$us" read -r br os res st count; do
     [ -n "$br" ] && [ "${#br}" -gt "$bw" ] && bw=${#br}
   done < <(printf '%s\n' "$rows")
