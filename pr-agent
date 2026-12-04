@@ -38,8 +38,9 @@
 #                                   banner depends on merged PR N.
 #   pr-agent stack [-v] [--apply [chain-id]]
 #                                   Report stacked-PR chains: per-member merge readiness and the
-#                                   containment invariant (-v also shows chain keys). --apply restacks
-#                                   ready chains (rebase cascade, merge fallback, atomic push).
+#                                   containment invariant (-v also shows chain keys). --apply runs
+#                                   ready chains end-to-end: restack → retarget tip → merge → verify
+#                                   the cascade (PR_AGENT_STACK_STYLE tip|sequential).
 #   pr-agent config                 Show effective settings
 #   pr-agent map                    Show the raw PR → session/worktree map
 #   pr-agent version                Print the installed version
@@ -92,6 +93,13 @@
 #                         review watcher skips. After a verified sync push, dep-gated
 #                         drafts ('do not review before #N' banner, all N merged) are
 #                         marked ready and unbannered. (default 0)
+#   PR_AGENT_STACK_MERGE  auto = each poll also advances in-flight stacked chains and executes
+#                         fully-ready ones end-to-end (restack → tip retarget → merge → cascade
+#                         verification). Off by default — zero behavior change. Requires the repo
+#                         to allow merge-commit merges. (default off)
+#   PR_AGENT_STACK_STYLE  tip (default) = retarget just the tip PR and let GitHub's merge cascade
+#                         absorb the chain; sequential = retarget + merge members bottom-up.
+#                         Sequential halts on repos requiring up-to-date branches. (default tip)
 #   PR_AGENT_TABLE_ROWS   PR records in the status table (default 0 = every
 #                         record renders; a positive N caps the list — whatever
 #                         doesn't fit falls to the frame clip)
@@ -179,7 +187,7 @@ mkdir -p "$STATE_DIR"/{locks,running,seen,feedback,logs}
 
 SETTING_NOTES=''   # "NAME:src" entries for rejected invalid numeric values — reported by config, source files untouched
 
-SETTINGS="INTERVAL PERM_MODE SANDBOX AUTHOR_FILTER PR_AUTHOR_FILTER BOTS TRIGGER MAX_FAILS MAX_ROUNDS STOP_ON_APPROVE CONCURRENCY CI_TRIGGER CONFLICT_TRIGGER NOTIFY RETRY RETRY_MAX RETRY_RE RETRY_MSG SKIP_RE BOT_STATUS_RE SETUP_CMD MAIN_SYNC TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES UPDATE_CHECK UPDATE_CHECK_EVERY STACK_STYLE"
+SETTINGS="INTERVAL PERM_MODE SANDBOX AUTHOR_FILTER PR_AUTHOR_FILTER BOTS TRIGGER MAX_FAILS MAX_ROUNDS STOP_ON_APPROVE CONCURRENCY CI_TRIGGER CONFLICT_TRIGGER NOTIFY RETRY RETRY_MAX RETRY_RE RETRY_MSG SKIP_RE BOT_STATUS_RE SETUP_CMD MAIN_SYNC TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES UPDATE_CHECK UPDATE_CHECK_EVERY STACK_STYLE STACK_MERGE"
 
 DISPLAY_SETTINGS="TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES"   # keys whose provenance persists via CFG_SRC_* markers — the only keys a marker may demote
 
@@ -299,6 +307,7 @@ load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE
   resolve_str  UPDATE_CHECK PR_AGENT_UPDATE_CHECK 1;        UPDATE_CHECK=$RES;    SRC_UPDATE_CHECK=$RES_SRC
   resolve_num  UPDATE_CHECK_EVERY PR_AGENT_UPDATE_CHECK_EVERY 86400; UPDATE_CHECK_EVERY=$RES; SRC_UPDATE_CHECK_EVERY=$RES_SRC
   resolve_enum STACK_STYLE PR_AGENT_STACK_STYLE tip tip sequential; STACK_STYLE=$RES; SRC_STACK_STYLE=$RES_SRC
+  resolve_enum STACK_MERGE PR_AGENT_STACK_MERGE off off auto; STACK_MERGE=$RES; SRC_STACK_MERGE=$RES_SRC
 }
 
 load_settings
@@ -1015,7 +1024,12 @@ sync_scan() { # mode(report|apply|watch) [dep-filter-pr] -> detect PRs behind ba
   base="$(default_base)"
   fetch_base "$base" || { [ "$mode" != "watch" ] && echo "sync: can't fetch origin/$base" >&2; return 1; }
   bsha="$(base_sha "$base")"; [ -n "$bsha" ] || return 1
+  local ifm_sync='' ifb_sync ifm_row
+  while IFS=$'\x1f' read -r ifb_sync ifm_row; do
+    [ -n "$ifb_sync" ] && ifm_sync+="$ifm_row "
+  done < <(chain_inflight)
   for pr in $(scan_sync_candidates); do
+    case " $ifm_sync " in *" $pr "*) continue ;; esac   # in-flight chain member — the chain owns it
     if [ "$(map_get "$pr" paused)" = "1" ]; then map_del "$pr" sync_pending; continue; fi
     [ -n "$depf" ] && { depf_match "$pr" "$depf" || continue; }
     head="$(branch_head "$pr")"; branch="$(pr_info "$pr" branch)"; key="$(sync_key "$head" "$bsha")"
@@ -1516,35 +1530,44 @@ restack_run() { # chain-id -> acquire ordered locks, run restack_run_locked, rel
   members="$(chain_members "$id")"
   [ -n "$members" ] || { echo "  restack: no such chain" >&2; return 1; }
 
-  # defer on live agents or already-held member locks — never interrupt a review round mid-flight (D6)
+  # defer on live agents or already-held member locks — never interrupt a review round mid-flight
+  # (D6). When the parent pre-acquired (PRAGENT_STACK_PRELOCKED) the member locks are ours.
   for m in $members; do
     if [ -f "$STATE_DIR/running/$m" ]; then
       echo "  restack deferred: PR #$m has an agent running"
       return 2
     fi
-    if [ -d "$STATE_DIR/locks/$m" ]; then
+    if [ "${PRAGENT_STACK_PRELOCKED:-}" != "1" ] && [ -d "$STATE_DIR/locks/$m" ]; then
       echo "  restack deferred: PR #$m is busy"
       return 2
     fi
   done
 
-  # acquire locks in ascending PR order, rolling back partial acquisitions on contention
+  # acquire locks in ascending PR order, rolling back partial acquisitions on contention.
+  # Prelocked children inherit the parent's synchronous acquisition: nothing to mkdir, and the
+  # stack lock stays out of the release set — the forked child's trap frees it at exit.
   local -a acquired
   sorted="$(printf '%s\n' $members | sort -n | tr '\n' ' ')"
-  if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
-    echo "  restack deferred: another restack is in flight"
-    return 2
-  fi
-  acquired=("stack-$bottom")
-  local contention=''
-  for m in $sorted; do
-    if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then acquired+=("$m")
-    else contention=1; break; fi
-  done
-  if [ -n "$contention" ]; then
-    for m in ${acquired[@]+"${acquired[@]}"}; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
-    echo "  restack deferred: PR #$m is busy"
-    return 2
+  if [ "${PRAGENT_STACK_PRELOCKED:-}" = "1" ]; then
+    acquired=()
+    local pm
+    for pm in $sorted; do acquired+=("$pm"); done
+  else
+    if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
+      echo "  restack deferred: another restack is in flight"
+      return 2
+    fi
+    acquired=("stack-$bottom")
+    local contention=''
+    for m in $sorted; do
+      if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then acquired+=("$m")
+      else contention=1; break; fi
+    done
+    if [ -n "$contention" ]; then
+      for m in ${acquired[@]+"${acquired[@]}"}; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
+      echo "  restack deferred: PR #$m is busy"
+      return 2
+    fi
   fi
 
   restack_run_locked "$id" || rc=$?
@@ -1968,10 +1991,11 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
     return "$vrc"
   fi
 
-  # step 1: restack unless already converged or mid-flight
+  # step 1: restack unless mid-flight. There is no phase-based skip on purpose: restack_run's own
+  # containment idempotency is the only correct no-op gate — a chain that drifted after reaching
+  # "restacked" MUST rewrite again, and a converged one no-ops cheaply inside the engine.
   case "$phase" in
     merging|verifying) ;;
-    restacked) ;;
     *)
       rrc=0
       restack_run "$bottom" || rrc=$?
@@ -2034,6 +2058,88 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
       ;;
   esac
   return "$mrc"
+}
+
+chain_idle() { # members... -> 0 when no member has a live running/ marker or a held locks/<pr> (D6)
+  local m
+  for m in "$@"; do
+    [ -f "$STATE_DIR/running/$m" ] && return 1
+    [ -d "$STATE_DIR/locks/$m" ] && return 1
+  done
+  return 0
+}
+
+stack_acquire_locks() { # bottom members... -> synchronously acquire locks/stack-<bottom> + sorted member locks; rollback + rc 1 on contention
+  local bottom="$1"; shift
+  local m sorted acquired=''
+  sorted="$(printf '%s\n' "$@" | sort -n | tr '\n' ' ')"
+  mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || return 1
+  for m in $sorted; do
+    if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then
+      acquired+="$m "
+    else
+      rmdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || true
+      local a
+      for a in $acquired; do rmdir "$STATE_DIR/locks/$a" 2>/dev/null || true; done
+      return 1
+    fi
+  done
+  return 0
+}
+
+stack_release_pr_locks() { # members... -> release member locks/<pr> (the stack lock is the forked child's trap job)
+  local m
+  for m in "$@"; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
+}
+
+stack_fork_child() { # bottom members... -> the forked watch-mode unit: restack + merge step, lock hygiene by trap
+  # owns the parent-acquired locks: member locks release inside restack right after repair, and the
+  # exit trap sweeps anything left (early deferral paths skip the ordered release) plus the stack
+  # lock — a crashed child can't hold the chain hostage past the watcher's own startup lock sweep.
+  local bottom="$1"; shift
+  trap 'rmdir "$STATE_DIR/locks/stack-'"$bottom"'" 2>/dev/null || true; stack_release_pr_locks '"$*"'' EXIT
+  PRAGENT_STACK_PRELOCKED=1 stack_merge_run "$bottom" watch || true
+}
+
+stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bounded by CONCURRENCY
+  # Runs before sync_scan in the watch loop so a ready chain claims its bottom PR before main-sync
+  # can spawn a redundant agent session. Everything is non-blocking: one transition per chain per
+  # cycle, never a sleep-poll — CONCURRENCY slots stay free for normal review rounds.
+  [ "$STACK_MERGE" = "auto" ] || return 0
+  local us=$'' ifb ifm line id members reason m gv ready key
+
+  # 1. advance active in-flight chains first — one non-blocking transition each
+  while IFS="$us" read -r ifb ifm; do
+    [ -n "$ifb" ] || continue
+    [ -d "$STATE_DIR/locks/stack-$ifb" ] && continue   # a child is already working it
+    stack_acquire_locks "$ifb" $ifm || continue
+    while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
+    ( stack_fork_child "$ifb" $ifm ) &
+  done < <(chain_inflight)
+
+  # 2. discover ready chains over the cycle's already-refreshed cache
+  local rows; rows="$(find_chains)"
+  [ -n "$rows" ] || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    IFS="$us" read -r id members reason <<<"$line"
+    [ -z "$reason" ] || continue          # ineligible structures are report concerns, not watch spam
+    # backoff: blocked keys skip automatic execution — manual --apply is the retry path
+    key="$(stack_key "$id" 2>/dev/null || true)"
+    if [ -n "$key" ] && [ "$key" = "$(map_get "$id" stack_blocked_key)" ]; then continue; fi
+    ready=1
+    local gate; gate="$(chain_gate "$id" pre-restack)"
+    for m in $members; do
+      gv="$(chain_gate_verdict "$gate" "$m")"
+      case "$gv" in ok*) ;; *) ready=0 ;; esac
+    done
+    [ "$ready" -eq 1 ] || continue
+    chain_idle $members || continue       # a live agent or held lock anywhere defers the whole chain
+    while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
+    stack_acquire_locks "$id" $members || continue   # synchronous — no TOCTOU before the fork
+    log "stack #$id: auto-merging ready chain ($STACK_STYLE style)"
+    ( stack_fork_child "$id" $members ) &
+  done <<<"$rows"
 }
 
 stack_print_chain() { # id members reason verbose -> print one chain's report block (gate, table, containment)
@@ -2413,6 +2519,7 @@ watch_loop() {
         while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
         ( check_pr "$pr" "$sig" || true ) &
       done
+      if [ "$STACK_MERGE" = "auto" ]; then stack_scan watch || true; fi
       if [ "$MAIN_SYNC" = "1" ]; then sync_scan watch || true; fi
     elif [ "$gh_down" -eq 0 ]; then
       gh_down=1; log "WARNING can't reach GitHub (gh auth status?) — retrying every ${INTERVAL}s"
