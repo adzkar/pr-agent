@@ -331,3 +331,45 @@ shipped:
 - **Key-based restack idempotency** — rejected during implementation in
   favor of the semantic containment check, which is correct under both
   convergence and re-drift where a bare key comparison is not.
+
+## Consequences
+
+Positive:
+
+- One command (`pr-agent stack --apply`) completes an approved chain
+  end-to-end: no manual rebase endgame, no ordering mistakes.
+- Opt-in automation (`STACK_MERGE=auto`) finishes chains as they become
+  ready, without ever racing review rounds or main-sync.
+- Every halt is resumable and specific — the command's output is the
+  incident report.
+- The remote is never half-rewritten: one atomic push, lease-pinned.
+
+Costs and risks:
+
+- The narrow force-push exception: restack rewrites *are* force-pushes
+  (lease-pinned, atomic). Anyone with a local checkout of a member
+  branch must reset — the repair handles clean cases and flags the rest.
+- Approval dismissal on push (branch protection) can strip approvals
+  mid-flight; the gate re-check halts rather than loops, but the human
+  re-approval round-trip remains.
+- `CODEOWNERS`/expanded-diff interaction with tip retargeting can
+  revoke mergeability at the last step; the halt names the exact unwind
+  command.
+- Merge-commit-only constraint excludes squash/rebase-only repos.
+- The `prs.jsonl --limit 100` window can age out long-lived bottoms in
+  high-churn repos; surfaces as orphaned/ineligible rather than wrong
+  behavior, but the chain is invisible until the window includes it
+  again.
+- The cascade itself is GitHub-internal behavior: verified in practice,
+  bounded in time, always verified post-merge — but not contractual.
+
+## Migration and compatibility
+
+Fully additive. `STACK_MERGE` defaults to `off`; absent keys resolve to
+defaults — no config migration is needed or performed. Read-only
+commands never evaluate or mutate chain state. The only new writes in
+the default configuration are none: nothing happens until the user runs
+`pr-agent stack --apply` or sets `STACK_MERGE=auto`. `pr-agent reset N`
+clears the `stack_*` keys along with existing sync/session state.
+`watch_loop`'s startup lock sweep cleans orphaned `locks/stack-*` after
+crashed watchers.
