@@ -66,7 +66,9 @@ id saves it for every later agent invocation. The noninteractive forms are
 write-time keyword — unlike the bots `none` sentinel it is never a valid
 runtime setting. Init probes candidates against `devin` when possible;
 a probe that cannot reach a verdict (for example offline or an unresolvable
-binary) is noted and does not block setup.
+binary) is noted and does not block setup. If an exported `PR_AGENT_MODEL`
+would continue overriding the write or deletion, init warns that it must be
+unset.
 
 New feedback on a watched PR — a review, a line comment, or a comment starting
 with `/agent` — triggers an agent round in that PR's own worktree. `status`
@@ -212,13 +214,16 @@ including resumes, so saving it later also applies to the next run of a
 session created before the pin. Leaving it empty preserves the Devin CLI's
 own resolution. Identifiers are passed verbatim — short aliases can float,
 and reasoning suffixes such as `-high` are part of the identifier. Unpinned
-sessions inherit Devin's own resolution chain, including an exported
-`DEVIN_MODEL`; an explicit `PR_AGENT_MODEL` pin wins because it is passed as
-the CLI flag. `inherit` is a write-time keyword accepted by `init` to delete
-the pin, not a runtime model id: a stray exported `PR_AGENT_MODEL=inherit`
-is passed literally and Devin rejects it. Because process environment is not
-stable evidence later, the unpinned status display reads the CLI config file
-rather than trying to reconstruct a watcher's inherited `DEVIN_MODEL`.
+sessions inherit Devin's own resolution chain. On the ordinary `nohup`
+watcher path that includes an exported `DEVIN_MODEL`; `--launchd` snapshots a
+fixed environment and does not propagate `DEVIN_MODEL`. An explicit
+`PR_AGENT_MODEL` pin wins because it is passed as the CLI flag. `inherit` is
+a write-time keyword accepted by `init` to delete the pin, not a runtime
+model id: a stray exported `PR_AGENT_MODEL=inherit` is passed literally and
+Devin rejects it (and `on`'s usual env migration saves that invalid literal
+while it remains exported). Because process environment is not stable
+evidence later, the unpinned status display reads the CLI config file rather
+than trying to reconstruct a watcher's inherited `DEVIN_MODEL`.
 
 | Var | Default | Meaning |
 | --- | --- | --- |
