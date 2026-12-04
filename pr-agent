@@ -2106,7 +2106,7 @@ stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bou
   # can spawn a redundant agent session. Everything is non-blocking: one transition per chain per
   # cycle, never a sleep-poll — CONCURRENCY slots stay free for normal review rounds.
   [ "$STACK_MERGE" = "auto" ] || return 0
-  local us=$'' ifb ifm line id members reason m gv ready key
+  local us=$'\x1f' ifb ifm line id members reason m gv ready key
 
   # 1. advance active in-flight chains first — one non-blocking transition each
   while IFS="$us" read -r ifb ifm; do
