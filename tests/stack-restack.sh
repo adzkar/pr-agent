@@ -57,7 +57,8 @@ mkgh() { # dir -> stubbed gh answering pr list from GH_STUB_LIST, recording comm
 case "\$1/\$2" in
   pr/list) printf '%s\n' "\${GH_STUB_LIST:-}" ;;
   pr/comment) echo "comment" >>"$T/comments.log" ;;
-  pr/view) echo MERGED ;;   # merge execution is outside this fixture's scope; complete it immediately
+  pr/view) echo '{"number":10,"state":"OPEN"}' ;;
+  api/*|api) printf 'false\tfalse\n' ;;   # merge execution is outside this fixture's scope; stop at the capability gate
 esac
 exit 0
 STUB
@@ -289,7 +290,7 @@ echo "stack-restack: atomic lease — a moved remote branch rejects the whole ba
 sed -n '/^restack_worktree()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_plan()/,/^}/p
         /^restack_rebase_chain()/,/^}/p;/^restack_merge_chain()/,/^}/p;/^restack_push()/,/^}/p
         /^restack_repair_worktrees()/,/^}/p;/^worktree_holding()/,/^}/p
-        /^chain_rows()/,/^}/p;/^chain_frozen()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p;/^chain_member_rows()/,/^}/p
+        /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p;/^chain_member_rows()/,/^}/p
         /^targets()/,/^}/p;/^me()/,/^}/p;/^repo_dir()/,/^}/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
         /^map_init()/,/^}/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
   pr-agent >"$T/funcs.sh"

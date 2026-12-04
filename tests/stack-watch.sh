@@ -198,6 +198,17 @@ PY
 out="$(runsync "$SD8" STACK_MERGE=auto)"
 check "in-flight members not synced" "" "$out"
 
+echo "stack-watch: sync_scan skips parked chain members under auto"
+
+SD11="$(mkh s11)"
+python3 - <<PY
+import json
+d = {"prs":{"10":{"stack_phase":"merge_refused","stack_members":"10 11"}}}
+json.dump(d, open("$SD11/map.json","w"))
+PY
+out="$(runsync "$SD11" STACK_MERGE=auto)"
+check "merge-refused members not synced" "" "$out"
+
 echo "stack-watch: sync exclusion is inert when stack automation is off"
 
 SD10="$(mkh s10)"
