@@ -493,6 +493,28 @@ printf 'true\ttrue\n' >"$W18/caps"
 out="$(run_apply "$W18" "$FIX18")"
 check_in "resume after enabling merge commits completes" "$out" "chain #10 complete"
 
+echo "stack-merge: merge_refused resume preserves the original tip base for the unwind recipe"
+
+# scenario: the refusal parked with the tip already retargeted to main; while resolving, the user
+# reverted the tip to feat/b by hand — the cache still shows main (stale). The resume must re-pin
+# and re-retarget, but never overwrite the persisted original base: when the post-retarget refresh
+# then reports CONFLICTING, the unwind recipe must name feat/b, not a self-referential main.
+W21="$(mkworld w21)"
+FIX21="$T/fix21.jsonl"; fix3 "$FIX21" main   # cache still shows the retargeted base
+cp "$FIX21" "$W21/current.jsonl"
+cp "$FIX21" "$W21/postedit.jsonl"
+sed -i '' '/"number":19/s/"mergeable":"MERGEABLE"/"mergeable":"CONFLICTING"/' "$W21/postedit.jsonl"
+python3 - <<PY
+import json
+d={"prs":{"10":{"stack_phase":"merge_refused","stack_key":"k","stack_members":"10 11 19","stack_tip_pr":"19","stack_tip_sha":"$(git -C "$R" rev-parse origin/feat/c)","stack_orig_tip_base":"feat/b","stack_merge_style_used":"tip"}}}
+json.dump(d, open("$W21/state/repos/test__chain/map.json","w"))
+PY
+echo feat/b >"$W21/pbase/19"   # the user's manual revert — live base differs from the stale cache
+out="$(run_apply "$W21" "$FIX21")"
+check_in "unwind recipe names the original base" "$out" "unwind manually with: gh pr edit 19 --repo test/chain --base feat/b"
+check_not_in "recipe is not self-referential"    "$out" "--base main"
+check "persisted original base uncorrupted" "feat/b" "$(python3 -c "import json;print(json.load(open('$W21/state/repos/test__chain/map.json'))['prs']['10'].get('stack_orig_tip_base',''))")"
+
 echo "stack-merge: tip merged by hand before first apply skips the retarget mutation"
 
 W19="$(mkworld w19)"

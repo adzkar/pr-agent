@@ -1904,10 +1904,14 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
     tipsha="$(map_get "$bottom" stack_tip_sha)"
     origbase="$(map_get "$bottom" stack_orig_tip_base)"
   else
-    # first entry: capture the live tip sha + base — nothing is persisted or mutated yet
+    # first entry (or merge_refused resume): capture the live tip sha — the resume re-pins the
+    # current head — but never overwrite the persisted original base: it records where the tip
+    # pointed before the first retarget, and a merge_refused resume re-reads the already-retargeted
+    # base, which would corrupt the unwind recipe with a self-referential edit.
     tip="$(printf '%s' "$members" | awk '{print $NF}')"
     tipsha="$(pr_info "$tip" head)"
-    origbase="$(pr_info "$tip" base)"
+    origbase="$(map_get "$bottom" stack_orig_tip_base)"
+    [ -n "$origbase" ] || origbase="$(pr_info "$tip" base)"
     [ -n "$tipsha" ] || { echo "  merge halted: tip #$tip head unknown — cache stale"; return 1; }
   fi
 
@@ -1952,7 +1956,18 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
     map_set "$bottom" stack_orig_tip_base "$origbase"
     map_set "$bottom" stack_merge_style_used tip
     map_set "$bottom" stack_phase merging
-    curb="$origbase"
+    if [ "$phase" = "merge_refused" ]; then
+      # the retarget preceded the refusal, so the live base no longer matches origbase — re-read
+      # it like any other resume instead of trusting the captured pre-retarget value
+      curb="$(pr_live_base "$tip")"
+      if [ -z "$curb" ]; then
+        [ "$mode" = "watch" ] && return 2
+        echo "  merge: could not read #$tip base — re-run 'pr-agent stack --apply' to retry"
+        return 2
+      fi
+    else
+      curb="$origbase"
+    fi
   else
     curb="$(pr_live_base "$tip")"
     if [ -z "$curb" ]; then
