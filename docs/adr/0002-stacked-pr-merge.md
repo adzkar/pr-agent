@@ -373,3 +373,35 @@ the default configuration are none: nothing happens until the user runs
 clears the `stack_*` keys along with existing sync/session state.
 `watch_loop`'s startup lock sweep cleans orphaned `locks/stack-*` after
 crashed watchers.
+
+## Rollout and verification summary
+
+Landed as four stacked implementation layers, each with its own harness:
+
+1. **Chain detection + report** (`tests/stack-detect.sh`) — union-find
+   detection over cache fixtures, readiness gate precedence, containment
+   against scratch git repos, key stability, report goldens, ineligible
+   structure classification.
+2. **Restack engine** (`tests/stack-restack.sh`) — local scratch repos
+   and bare remotes only: happy-path rebase with worktree repair,
+   idempotent rerun, drifted-chain replay, `main-sync` merge-commit
+   preservation, rebase-conflict → merge fallback, hard-error vs
+   conflict separation (incl. missing identity), merge-conflict halt
+   with untouched remotes, atomic lease rejection with zero partial
+   updates, repair safety for dirty/diverged/main-checkout trees,
+   backoff and reset, deferral on agents/locks.
+3. **Merge execution** (`tests/stack-merge.sh`) — stubbed-`gh` shim with
+   a call log: tip-merge happy path (exactly one retarget,
+   `--match-head-commit` pinning, never squash), auto-merge fallbacks,
+   capability gate, approval regression halt, in-flight resume across
+   retargeting, cascade strays with deduplicated comment, sequential
+   order, settings resolution.
+4. **Watcher automation** (`tests/stack-watch.sh`) — extracted-function
+   scan gating: off-by-default, readiness/scope/pause enforcement,
+   idle/lock deferral, blocked-key skip, synchronous sorted lock
+   acquisition with rollback, `sync_scan` in-flight exclusion.
+
+All harnesses pass on macOS Bash 3.2 alongside the pre-existing suite
+(`smoke`, `review_verdict`, `author_match`, `title_wrap`,
+`display-settings`, `status_*`, `upgrade`, `release`, `update-check`).
+`bash -n` clean; shellcheck clean where available.
