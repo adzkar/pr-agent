@@ -1191,7 +1191,7 @@ chain_gate() { # chain-id [pre-restack|pre-merge] -> per-member readiness rows: 
   members="$(chain_members "$id")"
   [ -n "$members" ] || return 0
   scope=" $(targets) "
-  paused=" $(jq -r '.prs | to_entries[]? | select((.value.paused // "") == "1") | .key' "$MAP_FILE" 2>/dev/null || true) "
+  paused=" $(jq -r '.prs | to_entries[]? | select((.value.paused // "") == "1") | .key' "$MAP_FILE" 2>/dev/null | tr '\n' ' ' || true) "
   chain_rows | awk -v us="$us" -v mode="$mode" -v members="$members" -v scope="$scope" -v paused="$paused" '
     BEGIN { nm = split(members, mn, " ") }
     {

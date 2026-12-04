@@ -217,6 +217,12 @@ check "draft beats changes-requested"   "draft"        "$(printf '%s\n' "$gout" 
 check "empty review -> no approval"     "no approval"  "$(printf '%s\n' "$gout" | awk -v us="$us" '{ split($0,f,us); if (f[1]==11) print f[2] }')"
 check "paused beats review/mergeable"   "paused"       "$(printf '%s\n' "$gout" | awk -v us="$us" '{ split($0,f,us); if (f[1]==12) print f[2] }')"
 
+echo '{"prs":{"12":{"paused":"1"},"99":{"paused":"1"}}}' >"$D/map.json"
+rc=0; gout2="$("$T/run.sh" "$D" chain_gate 10)" || rc=$?
+check "multiple paused PRs do not abort the gate" "0" "$rc"
+check "multiple paused PRs keep member verdicts" "paused" \
+  "$(printf '%s\n' "$gout2" | awk -v us="$us" '{ split($0,f,us); if (f[1]==12) print f[2] }')"
+
 D="$T/gate2"; mkstate "$D" main "10 12"
 {
   prj 10 feat/a main h10 OPEN false APPROVED CONFLICTING pass false alice
