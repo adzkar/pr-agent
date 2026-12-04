@@ -190,13 +190,20 @@ by mode. Across the display keys `0` is consistently the permissive/off
 choice — `TABLE_ROWS` and `TITLE_LINES` uncapped, `TITLE_W` auto,
 `ACTIVITY_LINES` hidden. A one-off env never touches the file; e.g.
 `PR_AGENT_TITLE_LINES=0 pr-agent status` shows full titles for that
-invocation only:
+invocation only.
+
+`PR_AGENT_MODEL` is passed as `--model` on every Devin invocation,
+including resumes, so saving it later also applies to the next run of a
+session created before the pin. Leaving it empty preserves the Devin CLI's
+own resolution. Identifiers are passed verbatim — short aliases can float,
+and reasoning suffixes such as `-high` are part of the identifier.
 
 | Var | Default | Meaning |
 | --- | --- | --- |
 | `PR_AGENT_INTERVAL` | `120` | Poll seconds |
 | `PR_AGENT_MODE` | `dangerous` | `devin --permission-mode` |
 | `PR_AGENT_SANDBOX` | `0` | Pass `--sandbox` to devin |
+| `PR_AGENT_MODEL` | — | Pass `--model` verbatim to every devin invocation; empty passes no flag |
 | `PR_AGENT_AUTHOR` | anyone but you | Comma list; only react to these logins |
 | `PR_AGENT_PR_AUTHOR` | `@me` | Comma list; in `all` mode only watch PRs by these authors (`@me` = your login, `@all` = everyone). Explicit targets (`on N…`) are unaffected |
 | `PR_AGENT_BOTS` | — | Comma list of `[bot]` logins to react to (e.g. your review bot), or `none` to explicitly disable bot feedback — usually set per repo via `pr-agent init` |

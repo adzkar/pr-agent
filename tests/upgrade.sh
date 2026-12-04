@@ -107,6 +107,7 @@ check_in "saved cap honored"        "$O" 'TABLE_ROWS        2 (saved)'
 check_in "saved title cap"          "$O" 'TITLE_LINES       5 (saved)'
 check_in "saved pinned width"       "$O" 'TITLE_W           40 (saved)'
 check_in "saved non-display key"    "$O" 'PERM_MODE         normal (saved)'
+check "legacy config: model default" "1" "$(printf '%s\n' "$O" | awk '$1 == "MODEL" && $2 == "(default)" {n++} END{print n+0}')"
 check_in "inert marker on non-display key" "$O" 'INTERVAL          45 (saved)'
 check_in "usage footer intact"      "$O" "(saved by 'pr-agent on'"
 case "$O" in *'ignored invalid input'*) echo "  FAIL unexpected invalid-input note"; fail=1 ;; esac
