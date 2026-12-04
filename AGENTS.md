@@ -1,7 +1,7 @@
 # pr-agent — agent rules
 
 > Read this before editing. The whole tool is **one file**: `pr-agent`
-> (~3300 lines of bash). The canonical docs are `README.md` (usage) and
+> (~4000 lines of bash). The canonical docs are `README.md` (usage) and
 > `docs/ARCHITECTURE.md` (code map + flows) — read the architecture doc
 > before touching anything past line 100.
 
@@ -33,6 +33,7 @@
 | `tests/status_nav.sh` | Extracted-function fixtures for the `-w` machinery — the `status_key` byte→key decoder (CSI/SS3, partial sequences, unknown-final requeue), `key_nav` clamps, `status_anchor` re-anchoring across rebuilds/evictions/resizes, `status_meta` geometry + record anchors |
 | `tests/status_model.sh` | Scratch-state + real-sqlite fixtures for the session-model adapter — exact sid+worktree match, selected-model/router truthfulness (`adaptive` stays `adaptive`), switch/reset refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, missing/corrupt/old-schema/`sqlite3`-less sources degrade to `unknown`, read-only acquisition |
 | `tests/status_pty.sh` + `tests/status_pty.py` | Real-PTY end-to-end for `status -w` — seeded scratch state (ten wrap-length records, one CJK) + stubbed `gh`/`mktemp`; two-axis navigation and bounds, frame physically bounded at every size, compact safe state, alt-screen/cursor/termios restoration on `q`, SIGINT, SIGTERM, and input EOF, `NO_COLOR`, garbage input, garbage `-w` intervals, `TERM=dumb` capability loss, legacy saved caps honored under `-w`, redirected-stdio single-snapshot checks, quit during persistent gather failure, mid-gather-SIGINT tempfile cleanup, worker bound-out keeps the stale snapshot, sustained key bursts can't postpone the refresh deadline, a hung model probe can't stall records, tempfile-leak asserts, and the "navigation never gathers" bound |
+| `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/upgrade.sh` | Upgrade-survival fixtures — a headerless pre-v2 config resolves saved/inert-marked values and stays byte-identical through `config`/`status`, old map/seen/log/session state survives gather + layout, a simulated older watcher's writes coexist (only the allowed blocked-flag maintenance differs), and a real `v0.3.0` binary rolled back onto post-upgrade state keeps working |
 | `AGENTS.md` | This file |
 
@@ -98,6 +99,7 @@ tests/status_grid.sh                   # grid geometry + projection fixtures (ha
 tests/status_nav.sh                    # -w decoder/nav-clamp/anchor fixtures (extracted functions)
 tests/status_model.sh                  # sessions-index model adapter fixtures (real sqlite3)
 tests/status_pty.sh                    # real-PTY interactive run: nav, bounds, lifecycle, NO_COLOR
+tests/stack-detect.sh                  # stacked-chain detection/gate/containment/report fixtures (stubbed gh)
 tests/upgrade.sh                       # legacy config/state/watcher/rollback survival (stubbed gh)
 ./tests/release.sh                     # release + update scenarios (run when `release` or `cmd_update` changes)
 ./tests/update-check.sh                # update-check edge cases (run when the check changes)
@@ -218,6 +220,12 @@ the intent.
   per-codepoint — `wrap` pins `local LC_ALL=en_US.UTF-8` so its own
   index/length math always matches `wcs[]`. Any function that mixes bash
   string ops with cell_ops codepoint indexing needs the same pin.
+- **Never pass newline-joined strings into `awk -v`.** BSD awk rejects
+  newline-containing `-v` assignments outright (`newline in string`, rc 2),
+  so a two-row `jq -r` result can kill the caller under `set -e` when the
+  assignment is inside `$( )`. Normalize list output before the awk invocation
+  (`| tr '\n' ' '` for space-delimited lists) or pass data through a file.
+  Reference implementation: `chain_gate`; fixtures: `tests/stack-detect.sh`.
 - **`save_config` pins only `env`/`saved`-provenance keys.** `pr-agent on`
   snapshots `CFG_*` for the detached watcher, but a key still at its resolver
   `default` (or `mode-default`) stays unwritten — writing it would pin the
