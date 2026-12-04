@@ -20,11 +20,11 @@ trap 'rm -rf "$T"' EXIT
 us=$'\x1f'
 
 # --- extraction: the detection functions + the deps they call ----------------------
-sed -n '/^chain_rows()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
+sed -n '/^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
         /^chain_row_field()/,/^}/p;/^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p
         /^chain_gate_verdict()/,/^}/p;/^chain_containment()/,/^}/p;/^stack_key()/,/^}/p
-        /^targets()/,/^}/p;/^me()/,/^}/p;/^repo_dir()/,/^}/p;/^default_base()/,/^}/p
-        /^base_sha()/,/^}/p;/^map_init()/,/^}/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
+        /^targets()/,/^}/p;/^me()/p;/^repo_dir()/p;/^default_base()/,/^}/p
+        /^base_sha()/,/^}/p;/^map_init()/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
   pr-agent >"$T/funcs.sh"
 for f in chain_rows find_chains chain_members chain_gate chain_containment stack_key; do
   check "extracted $f" "1" "$(grep -c "^$f()" "$T/funcs.sh")"

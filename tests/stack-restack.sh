@@ -51,17 +51,20 @@ mkstate() { # dir repodir targets -> state dir scaffolding for test/chain
 }
 
 mkgh() { # dir -> stubbed gh answering pr list from GH_STUB_LIST, recording comments
-  mkdir -p "$1"
-  cat >"$1/gh" <<STUB
+  local w="$1"
+  mkdir -p "$w/pstate"
+  cat >"$w/gh" <<STUB
 #!/usr/bin/env bash
 case "\$1/\$2" in
   pr/list) printf '%s\n' "\${GH_STUB_LIST:-}" ;;
   pr/comment) echo "comment" >>"$T/comments.log" ;;
-  pr/view) echo '{"number":10,"state":"OPEN"}' ;;
+  pr/view) cat "$w/pstate/\$3" 2>/dev/null || echo OPEN ;;
+  pr/merge) echo MERGED >"$w/pstate/10"; echo MERGED >"$w/pstate/11" ;;
+  api/*|api) printf 'true\ttrue\n' ;;
 esac
 exit 0
 STUB
-  chmod +x "$1/gh"
+  chmod +x "$w/gh"
 }
 
 fix2() { # repodir file -> 2-member chain fixture rows with live origin shas
@@ -302,9 +305,9 @@ echo "stack-restack: atomic lease — a moved remote branch rejects the whole ba
 sed -n '/^restack_worktree()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_plan()/,/^}/p
         /^restack_rebase_chain()/,/^}/p;/^restack_merge_chain()/,/^}/p;/^restack_push()/,/^}/p
         /^restack_repair_worktrees()/,/^}/p;/^worktree_holding()/,/^}/p
-        /^chain_rows()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p;/^chain_member_rows()/,/^}/p
-        /^targets()/,/^}/p;/^me()/,/^}/p;/^repo_dir()/,/^}/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
-        /^map_init()/,/^}/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
+        /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p;/^chain_member_rows()/,/^}/p
+        /^targets()/,/^}/p;/^me()/p;/^repo_dir()/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
+        /^map_init()/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
   pr-agent >"$T/funcs.sh"
 cat >"$T/run.sh" <<EOF
 #!/usr/bin/env bash
