@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Fixtures for the sessions-index adapter behind status_model_lookup (#42).
+# Fixtures for status_model_lookup's pin/live-default/sessions-evidence chain.
 # Drives _gather against a scratch state dir + stubbed gh with a real sqlite
-# sessions index and asserts: exact session-id + worktree matching, selected
-# model/router truthfulness ('adaptive' stays 'adaptive'), model-switch and
-# session-reset refresh, canonicalized worktree dirs, the repo-dir fallback,
-# cross-repo isolation, safe unknowns for missing/corrupt/old-schema sources,
-# and that acquisition is read-only.
+# sessions index and an isolated HOME. Asserts: exact session-id + worktree
+# fallback matching, selected-model/router truthfulness ('adaptive' stays
+# 'adaptive'), live CLI-default precedence and drift refresh, pin authority
+# (including probe-seam skip + header extras), model-switch/session-reset
+# refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, safe
+# unknowns for missing/corrupt/old-schema sources, and read-only acquisition.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,7 +32,9 @@ WT_A="$(mktemp -d /tmp/pr-agent-mdl-wtA.XXXXXX)"
 WT_B="$(mktemp -d /tmp/pr-agent-mdl-wtB.XXXXXX)"
 WT_C="$(mktemp -d /tmp/pr-agent-mdl-wtC.XXXXXX)"
 WT_LREAL="$(mktemp -d /tmp/pr-agent-mdl-wtLR.XXXXXX)"
-trap 'rm -rf "$PR_AGENT_STATE_DIR" "$G" "$R" "$WT_A" "$WT_B" "$WT_C" "$WT_LREAL"' EXIT
+H="$(mktemp -d /tmp/pr-agent-mdl-home.XXXXXX)"
+export HOME="$H"   # hermetic: the live Devin default comes only from configs written below
+trap 'rm -rf "$PR_AGENT_STATE_DIR" "$G" "$R" "$WT_A" "$WT_B" "$WT_C" "$WT_LREAL" "$H"' EXIT
 
 # stub gh — `pr list` prints $GH_STUB_LIST; everything else stays quiet
 cat >"$G/gh" <<'STUB'
@@ -42,6 +45,8 @@ STUB
 chmod +x "$G/gh"
 export PATH="$G:$PATH"
 unset PR_AGENT_MODEL_LOOKUP   # these fixtures exercise the real adapter, not the probe seam
+unset PR_AGENT_MODEL          # nor an ambient pin — pin cases pass it explicitly below
+export PR_AGENT_MODEL_TIMEOUT=60   # these fixtures test correctness, not the refresh bound
 
 # WT_LINK exercises the pwd -P rescue: the map holds the symlinked spelling
 # while the sessions index records the canonical dir
@@ -137,6 +142,76 @@ check "old schema -> unknown"     ""                  "$(mdl 2)"
 mkdir -p "$G/bad" && printf '#!/usr/bin/env bash\nexit 1\n' >"$G/bad/sqlite3" && chmod +x "$G/bad/sqlite3"
 PR_AGENT_SESSIONS_DB="$DB" PATH="$G/bad:$G:$PATH" ./pr-agent _gather 0 >"$SNAP"
 check "failing sqlite3 -> unknown" ""                 "$(mdl 2)"
+
+echo "status_model: the live Devin CLI default answers before sessions evidence"
+
+mkdir -p "$H/.config/devin"
+printf '%s\n' '{"agent":{"model":"cli-default"}}' >"$H/.config/devin/config.json"
+SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+check "cli default reported"        "cli-default"       "$(mdl 2)"
+check "cli default covers foreign row" "cli-default"    "$(mdl 4)"
+check "cli default covers empty evidence" "cli-default" "$(mdl 5)"
+check "cli default covers repo fallback" "cli-default"  "$(mdl 7)"
+check "cli default cache line"      "2 cli-default"     "$(awk '$1 == 2' "$D/status_models")"
+
+printf '%s\n' '{"agent":{"model":"adaptive"}}' >"$H/.config/devin/config.json"
+SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+check "live default drift refresh"  "adaptive"          "$(mdl 2)"
+check "router default stays adaptive" "adaptive"        "$(mdl 3)"
+
+PR_AGENT_DEVIN_CONFIG="$G/no-such-devin-config" ./pr-agent _gather 0 >"$SNAP"
+check "explicit missing config override falls back" "swe-2-max" "$(mdl 2)"
+
+echo "status_model: unreadable CLI config falls back to sessions evidence"
+
+printf '%s\n' 'this is not json' >"$H/.config/devin/config.json"
+SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+check "malformed config falls back" "swe-2-max"         "$(mdl 2)"
+check "malformed keeps router evidence" "adaptive"      "$(mdl 3)"
+printf '%s\n' '{}' >"$H/.config/devin/config.json"
+SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+check "missing key falls back"      "swe-2-max"         "$(mdl 2)"
+check "missing key keeps repo evidence" "gpt-6-luna-medium" "$(mdl 7)"
+
+jq -n '{agent:{model:"weird\u001fmodel"}}' >"$H/.config/devin/config.json"
+SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+check "config control bytes stripped" "weirdmodel"      "$(mdl 2)"
+jq -n '{agent:{model:"line1\nline2"}}' >"$H/.config/devin/config.json"
+SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+check "config newline truncated like sqlite evidence" "line1" "$(mdl 2)"
+
+printf '%s\n' '{"agent":{"model":"cli-default"}}' >"$H/.config/devin/config.json"
+chmod 000 "$H/.config/devin/config.json"
+SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+chmod 600 "$H/.config/devin/config.json"
+check "unreadable config falls back" "swe-2-max"        "$(mdl 2)"
+
+echo "status_model: a MODEL pin is authoritative and skips evidence probes"
+
+printf '%s\n' '# pr-agent config v2' 'CFG_MODEL=saved-pin' >"$D/config"
+SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+check "saved pin reported"          "saved-pin"         "$(mdl 2)"
+check "saved pin reaches header"    "true" "$(jq -r '.cfg.extras | contains("· model saved-pin")' "$SNAP")"
+
+cat >"$G/probe" <<EOF
+#!/usr/bin/env bash
+echo called >>"$G/probe.called"
+printf 'probe-model\n'
+EOF
+chmod +x "$G/probe"
+rm -f "$G/probe.called"
+SNAP="$(mktemp)"
+PR_AGENT_MODEL=pin-x PR_AGENT_MODEL_LOOKUP="$G/probe" PR_AGENT_SESSIONS_DB="$G/no-such-pin.db" ./pr-agent _gather 0 >"$SNAP"
+check "env pin beats saved pin"     "pin-x"             "$(mdl 2)"
+check "pin covers reset session"    "pin-x"             "$(mdl 8)"
+check "pin skips the probe seam"    ""                  "$(cat "$G/probe.called" 2>/dev/null)"
+check "pin returned with no db"     "pin-x"             "$(mdl 2)"
+check "pin reaches header extras"   "true" "$(jq -r '.cfg.extras | contains("· model pin-x")' "$SNAP")"
+check "pin cache line"              "2 pin-x"           "$(awk '$1 == 2' "$D/status_models")"
+check "unmapped snapshot model empty" ""                "$(mdl 1)"
+FRAME="$(./pr-agent _layout "$SNAP" 160)"
+check_in "pinned model renders"        "$FRAME" "pin-x"
+check_in "unmapped record keeps em dash" "$FRAME" "—"
 
 echo
 if [ "$fail" -eq 0 ]; then echo "status_model: all checks passed"; else echo "status_model: FAILURES"; exit 1; fi

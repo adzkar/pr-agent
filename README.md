@@ -145,14 +145,19 @@ recent activity  (full log: pr-agent logs · agent transcript: pr-agent logs N)
   `PR_AGENT_ACTIVITY_LINES`.
 - **recent activity** tails the deduplicated event log; the last line is a
   contextual "what now" hint with the command to run.
-- `MODEL` is the model selected for each PR's agent session, read from the
-  Devin CLI's sessions index — a router choice like `adaptive` is shown as
-  `adaptive`, `unknown` means a session is mapped but has no readable
-  evidence, and `—` means no session exists. Evidence refreshes on a bounded
-  background pass (`PR_AGENT_MODEL_TIMEOUT`, default 10s); when it lapses the
-  last observed value stays — the column never guesses. `LAST RUN` and
-  `SESSION` are optional: they join the grid only when they fully fit in the
-  spare width after the core columns.
+- `MODEL` shows a pinned `PR_AGENT_MODEL`/`CFG_MODEL` verbatim for every
+  mapped session when one is configured (and the header echoes
+  `· model <pin>`); rows without a mapped session id still show `—`.
+  Without a pin, print-mode sessions follow the Devin CLI's current default,
+  so the column reads `agent.model` offline from
+  `~/.config/devin/config.json`. If that config is missing or unreadable it
+  falls back to per-session evidence from the Devin sessions index —
+  `unknown` means a session is mapped but no source has readable evidence.
+  Router choices like `adaptive` stay `adaptive`; the column never infers a
+  concrete model. Evidence refreshes on a bounded background pass
+  (`PR_AGENT_MODEL_TIMEOUT`, default 10s); when it lapses the last observed
+  value stays. `LAST RUN` and `SESSION` are optional: they join the grid only
+  when they fully fit in the spare width after the core columns.
 - On a very small terminal (under ~30 columns or 8 rows) the dashboard
   degrades to a compact safe state instead of a clipped grid.
 - In `-w`, `↑`/`↓` or `k`/`j` and `←`/`→` or `h`/`l` scroll each axis,
@@ -196,7 +201,12 @@ invocation only.
 including resumes, so saving it later also applies to the next run of a
 session created before the pin. Leaving it empty preserves the Devin CLI's
 own resolution. Identifiers are passed verbatim — short aliases can float,
-and reasoning suffixes such as `-high` are part of the identifier.
+and reasoning suffixes such as `-high` are part of the identifier. Unpinned
+sessions inherit Devin's own resolution chain, including an exported
+`DEVIN_MODEL`; an explicit `PR_AGENT_MODEL` pin wins because it is passed as
+the CLI flag. Because process environment is not stable evidence later, the
+unpinned status display reads the CLI config file rather than trying to
+reconstruct a watcher's inherited `DEVIN_MODEL`.
 
 | Var | Default | Meaning |
 | --- | --- | --- |
@@ -231,7 +241,8 @@ and reasoning suffixes such as `-high` are part of the identifier.
 | `PR_AGENT_GATHER_TIMEOUT` | `60` | Seconds a `status -w` background refresh may run before it's killed and the dashboard keeps the last snapshot (marked stale) |
 | `PR_AGENT_PENDING_TIMEOUT` | `15` | Seconds each PR's pending-feedback fetch may take inside a status gather |
 | `PR_AGENT_MODEL_TIMEOUT` | `10` | Seconds the whole session-model refresh may take inside a status gather |
-| `PR_AGENT_SESSIONS_DB` | `$XDG_DATA_HOME/devin/cli/sessions.db` | Devin sessions index the status `MODEL` column reads (read-only) |
+| `PR_AGENT_DEVIN_CONFIG` | `~/.config/devin/config.json` | Devin CLI config the status `MODEL` column reads for the live unpinned default (read-only) |
+| `PR_AGENT_SESSIONS_DB` | `$XDG_DATA_HOME/devin/cli/sessions.db` | Devin sessions index used as fallback `MODEL` evidence when the CLI config is unreadable (read-only) |
 | `PR_AGENT_UPDATE_CHECK` | `1` | Check for newer releases in the background; notice appears on a later run (`0` disables the check and any pending notice) |
 | `PR_AGENT_UPDATE_CHECK_EVERY` | `86400` | Seconds between release checks |
 | `PR_AGENT_REPO` | — | `owner/name` to act on when not inside the repo |

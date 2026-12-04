@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # PTY fixtures for `status -w` — drives the tool on a real pty via
 # tests/status_pty.py: key navigation, bounds, terminal sizes, resize,
-# NO_COLOR, termios restoration, garbage input, and the instrumented bound
-# that navigation/resize never re-gathers. Also covers the non-tty `status -w`
+# NO_COLOR, termios restoration, garbage input, a MODEL pin in the first
+# loading frame, and the instrumented bound that navigation/resize never
+# re-gathers. Also covers the non-tty `status -w`
 # fallback (one readable snapshot, no cursor-control bytes).
 # Run from anywhere: tests/status_pty.sh  (needs python3)
 set -euo pipefail
@@ -78,7 +79,11 @@ printf '%s\n' "$f"
 EOF
 chmod +x "$T/bin/mktemp"
 
+mkdir -p "$T/home"
+export HOME="$T/home"   # hermetic: no developer Devin config leaks into model evidence
+export PR_AGENT_SESSIONS_DB="$T/no-sessions.db"   # hermetic: no live sessions-index probes
 export PR_AGENT_STATE_DIR="$STATE" PR_AGENT_REPO='test/pty' PR_AGENT_UPDATE_CHECK=0
+unset PR_AGENT_MODEL          # no ambient pin leaks into model evidence
 export PATH="$T/bin:$PATH"
 
 pass=0; fail=0

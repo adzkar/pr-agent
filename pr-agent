@@ -56,7 +56,8 @@
 #   PR_AGENT_SANDBOX      1 = pass --sandbox to devin (default 0)
 #   PR_AGENT_MODEL        devin --model for every agent invocation (default empty:
 #                         pass no flag). The pin applies to every later run,
-#                         including resumes of pre-existing sessions
+#                         including resumes of pre-existing sessions, and is
+#                         authoritative in the status MODEL column
 #   PR_AGENT_AUTHOR       Comma list; only react to these logins (default: anyone but you)
 #   PR_AGENT_BOTS         Comma list of [bot] logins to react to — or 'none' to
 #                         explicitly disable bot feedback (default: unset);
@@ -3778,6 +3779,27 @@ refresh_status_pending() { # ttl -> recount unprocessed feedback per open PR unl
   if [ "$full" -eq 1 ]; then date +%s >"$STATUS_PENDING_TS" 2>/dev/null || true; fi
 }
 
+devin_config_path() { # -> the Devin CLI config path read for model resolution
+  echo "${PR_AGENT_DEVIN_CONFIG:-$HOME/.config/devin/config.json}"
+}
+
+devin_default_model() { # -> DEVIN_CFG_MODEL: the Devin CLI's configured default
+                        # model ('' = unreadable), read offline and memoized in the
+                        # caller's process. status_models_collect hoists one read
+                        # out of the per-row loop and refresh_status_models supplies
+                        # the outer bound/cache, so a malformed or missing config
+                        # degrades to sessions-index evidence.
+  local cfg="$(devin_config_path)"
+  if [ -z "${DEVIN_CFG_PROBED:-}" ]; then
+    DEVIN_CFG_PROBED=1
+    DEVIN_CFG_MODEL=''
+    if [ -f "$cfg" ]; then
+      DEVIN_CFG_MODEL="$(jq -r '.agent.model // empty | strings' "$cfg" 2>/dev/null | head -1 | tr -d '[:cntrl:]' || true)"
+    fi
+  fi
+  return 0
+}
+
 sessions_db_path() { # -> the Devin CLI sessions index the MODEL column reads
   echo "${PR_AGENT_SESSIONS_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/devin/cli/sessions.db}"
 }
@@ -3796,37 +3818,44 @@ sessions_db_ok() { # -> 0 when the sessions index is usable: sqlite3 present, th
   [ "$SESSIONS_DB_OK" = 0 ]
 }
 
-status_model_lookup() { # pr session_id -> observed model label ('' = unknown).
-                        # PR_AGENT_MODEL_LOOKUP names an external probe command
-                        # (test seam). The default source is the Devin CLI's own
-                        # sessions index: sessions.model is the session's
-                        # *selected* model or router ('adaptive' stays 'adaptive' —
-                        # never a guessed concrete LLM), matched on the exact
-                        # mapped session id AND its worktree (repo dir when none
-                        # is recorded) so a foreign session can't cross-associate.
-                        # refresh_status_models bounds the whole phase, so a hung
-                        # or failed source keeps prior evidence and can't stall
-                        # records.
+status_model_lookup() { # pr session_id [pre-read devin default] -> observed model label ('' = unknown).
+                        # A non-empty MODEL pin is authoritative and short-circuits
+                        # every evidence probe. Otherwise PR_AGENT_MODEL_LOOKUP names
+                        # an external probe command (test seam), then the Devin CLI's
+                        # live configured default answers for print-mode sessions.
+                        # The sessions index is fallback evidence when that config is
+                        # unreadable: sessions.model is creation-time state, matched on
+                        # the exact mapped session id AND its worktree (repo dir when
+                        # none is recorded) so a foreign session can't cross-associate.
+                        # refresh_status_models bounds the whole phase, so a hung or
+                        # failed source keeps prior evidence and can't stall records.
+  if [ -n "$MODEL" ]; then printf '%s\n' "$MODEL"; return 0; fi
   local probe="${PR_AGENT_MODEL_LOOKUP:-}"
   if [ -n "$probe" ]; then "$probe" "$1" "${2:-}" 2>/dev/null || true; return 0; fi
-  local mdl='' ctx ctx_real
-  if [ -n "${2:-}" ] && sessions_db_ok; then
+  local mdl ctx ctx_real
+  if [ "$#" -ge 3 ]; then mdl="$3"; else devin_default_model; mdl="$DEVIN_CFG_MODEL"; fi
+  if [ -z "$mdl" ] && [ -n "${2:-}" ] && sessions_db_ok; then
     ctx="$(map_get "$1" worktree)"; [ -n "$ctx" ] || ctx="$(repo_dir)"
     ctx_real="$(cd "$ctx" 2>/dev/null && pwd -P || true)"; ctx_real="${ctx_real:-$ctx}"
     mdl="$(sqlite3 -readonly "$(sessions_db_path)" \
       "SELECT model FROM sessions WHERE id='${2//\'/''}' AND working_directory IN ('${ctx//\'/''}','${ctx_real//\'/''}') LIMIT 1" \
       2>/dev/null | head -1 | tr -d '[:cntrl:]' || true)"
   fi
-  [ -n "$mdl" ] || mdl="$(map_get "$1" model)"   # db miss → map evidence
+  [ -n "$mdl" ] || mdl="$(map_get "$1" model)"   # source miss → map evidence
   printf '%s\n' "$mdl"
 }
 
-status_models_collect() { # -> "pr model" lines for every record carrying a session_id
-  local num sid mdl
+status_models_collect() { # -> "pr model" lines for every record carrying a session_id.
+                          # MODEL short-circuits lookup before the probe/db evidence;
+                          # pinned rows still publish through this same bounded cache shape
+  local num sid mdl cli_default=''
+  if [ -z "$MODEL" ] && [ -z "${PR_AGENT_MODEL_LOOKUP:-}" ]; then
+    devin_default_model; cli_default="$DEVIN_CFG_MODEL"   # one config read per collect, not per row
+  fi
   for num in $(status_prs); do
     sid="$(map_get "$num" session_id)"
     [ -n "$sid" ] || continue
-    mdl="$(status_model_lookup "$num" "$sid")"
+    mdl="$(status_model_lookup "$num" "$sid" "$cli_default")"
     [ -n "$mdl" ] && echo "$num $mdl"
   done
   return 0    # an empty list is success — the last loop's [ -n ] isn't the result
@@ -3892,7 +3921,7 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   refresh_blocked_flags
 
   local now running=0 pid='' launchd=0 cyc=0 last_cycle=0 t watch_lbl reacts extras=''
-  local gh_err=0 upd num recs act info pending marker apid started agent astarted skip lrun
+  local gh_err=0 upd num recs act info pending marker apid started agent astarted skip lrun sid
   now="$(date +%s)"
   if is_running; then running=1; pid="$(cat "$PID_FILE" 2>/dev/null)"; fi
   [ -f "$LAUNCHD_PLIST" ] && launchd=1
@@ -3902,6 +3931,7 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   if [ "$t" = "all" ] || [ -z "$t" ]; then watch_lbl="$(scope_label)"; else watch_lbl="$(hash_list "$t")"; fi
   if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$EBOTS" ] && reacts+=" + $EBOTS"; fi
   [ "$SANDBOX" = "1" ] && extras+=" · sandbox"
+  [ -n "$MODEL" ] && extras+=" · model $MODEL"
   [ "$CI_TRIGGER" = "1" ] && extras+=" · CI"
   [ "$CONFLICT_TRIGGER" = "1" ] && extras+=" · conflicts"
   [ "$MAIN_SYNC" = "1" ] && extras+=" · main-sync"
@@ -3918,8 +3948,15 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   for num in $(status_prs); do
     info="$(pr_info "$num")"; [ -n "$info" ] || info='{}'
     pending="$(awk -v n="$num" '$1 == n { print $2 }' "$STATUS_PENDING" 2>/dev/null || true)"
-    model="$(sed -n "s/^$num //p" "$STATUS_MODELS" 2>/dev/null | head -1 || true)"
-    [ -n "$model" ] || model="$(map_get "$num" model)"   # cache miss → map evidence
+    sid="$(map_get "$num" session_id)"
+    if [ -n "$MODEL" ] && [ -n "$sid" ]; then
+      model="$MODEL"   # the pin is authoritative even when no cache has published yet
+    elif [ -n "$MODEL" ]; then
+      model=''   # no mapped session — layout's em-dash case
+    else
+      model="$(sed -n "s/^$num //p" "$STATUS_MODELS" 2>/dev/null | head -1 || true)"
+      [ -n "$model" ] || model="$(map_get "$num" model)"   # cache miss → map evidence
+    fi
     agent='' astarted=0
     marker="$STATE_DIR/running/$num"
     if [ -f "$marker" ]; then
@@ -3935,7 +3972,7 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
       --arg worktree_blocked "$(map_get "$num" worktree_blocked)" \
       --arg sync_blocked "$(map_get "$num" sync_blocked)" --arg sync_pending "$(map_get "$num" sync_pending)" \
       --arg skip "$skip" --arg agent "$agent" --arg agent_started "$astarted" \
-      --arg session_id "$(map_get "$num" session_id)" --arg last_run "$lrun" \
+      --arg session_id "$sid" --arg last_run "$lrun" \
       --arg model "$model" \
       '{n:$n,
         state: (if ($info.state // "") == "" then "OPEN" else $info.state end),
@@ -3990,6 +4027,7 @@ status_skeleton() { # -> the "loading" snapshot: live watcher/cfg reads, empty
   if [ "$t" = "all" ] || [ -z "$t" ]; then watch_lbl="$(scope_label)"; else watch_lbl="$(hash_list "$t")"; fi
   if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$EBOTS" ] && reacts+=" + $EBOTS"; fi
   [ "$SANDBOX" = "1" ] && extras+=" · sandbox"
+  [ -n "$MODEL" ] && extras+=" · model $MODEL"
   [ "$CI_TRIGGER" = "1" ] && extras+=" · CI"
   [ "$CONFLICT_TRIGGER" = "1" ] && extras+=" · conflicts"
   [ "$MAIN_SYNC" = "1" ] && extras+=" · main-sync"
