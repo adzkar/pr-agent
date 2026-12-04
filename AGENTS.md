@@ -120,6 +120,8 @@ the intent.
   Userland is BSD: `date -j -f`, `stat -f`, `sed -E` — do not "port" to GNU.
 - `set -euo pipefail` is on. Every `$( )` substitution must be failure-safe —
   append `|| true` / `|| echo` where a nonzero exit is survivable.
+- Write unit separators as the escape `$'\x1f'`; never embed a literal control
+  byte in source. Do not substitute tab IFS — it collapses empty fields.
 - Functions are small and carry a one-line `# args -> result` contract comment.
   Section banners look like `# --- name --------`; keep new code inside the
   right banner (see the code map in `docs/ARCHITECTURE.md`).
