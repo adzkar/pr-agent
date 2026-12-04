@@ -21,8 +21,9 @@ us=$'\x1f'
 
 # --- extraction: the detection functions + the deps they call ----------------------
 sed -n '/^chain_rows()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
-        /^chain_row_field()/,/^}/p;/^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p
+        /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p
         /^chain_gate_verdict()/,/^}/p;/^chain_containment()/,/^}/p;/^stack_key()/,/^}/p
+        /^stack_print_chain()/,/^}/p
         /^targets()/,/^}/p;/^me()/,/^}/p;/^repo_dir()/,/^}/p;/^default_base()/,/^}/p
         /^base_sha()/,/^}/p;/^map_init()/,/^}/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
   pr-agent >"$T/funcs.sh"
@@ -78,6 +79,27 @@ D="$T/fx-two"; mkstate "$D" main "10 11 20 21 30 31"
 check "two independent chains, sorted by bottom id" \
   "$(printf "10${us}10 11${us}\n20${us}20 21${us}")" "$("$T/run.sh" "$D" find_chains)"
 
+D="$T/fx-poison"; mkstate "$D" main "10 11 20 30 40"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 20 feat/x main h20 OPEN false APPROVED MERGEABLE pass false alice
+  prj 30 feat/y feat/x h30 OPEN false APPROVED MERGEABLE pass false alice
+  prj 40 feat/z feat/x h40 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+check "default-base siblings do not absorb unrelated chains" \
+  "$(printf "10${us}10 11${us}\n20${us}20 30 40${us}forked at feat/x")" "$("$T/run.sh" "$D" find_chains)"
+
+D="$T/fx-poison-dup"; mkstate "$D" main "10 11 20 21"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 20 feat/x main h20 OPEN false APPROVED MERGEABLE pass false alice
+  prj 21 feat/x main h21 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+check "duplicate default-bottom heads do not absorb unrelated chains" \
+  "$(printf "10${us}10 11${us}\n20${us}20 21${us}duplicate head feat/x")" "$("$T/run.sh" "$D" find_chains)"
+
 D="$T/fx-fork"; mkstate "$D" main "10 30 40"
 {
   prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
@@ -102,6 +124,35 @@ D="$T/fx-cycle"; mkstate "$D" main "10 11 12 15"
   prj 15 feat/x main h15 OPEN false APPROVED MERGEABLE pass false alice
 } >"$D/prs.jsonl"
 check "pure cycle reported cyclic" "10${us}10 11 12${us}cyclic" "$("$T/run.sh" "$D" find_chains)"
+
+D="$T/fx-db-cycle"; mkstate "$D" main "10 11 12 13"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 12 feat/c feat/b h12 OPEN false APPROVED MERGEABLE pass false alice
+  prj 13 main feat/c h13 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+check "cycle through the default base reported cyclic" \
+  "10${us}10 11 12 13${us}cyclic" "$("$T/run.sh" "$D" find_chains)"
+
+D="$T/fx-db-cycle-neighbors"; mkstate "$D" main "10 11 20 21 22 23"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 20 feat/x main h20 OPEN false APPROVED MERGEABLE pass false alice
+  prj 21 feat/y feat/x h21 OPEN false APPROVED MERGEABLE pass false alice
+  prj 22 feat/z feat/y h22 OPEN false APPROVED MERGEABLE pass false alice
+  prj 23 main feat/z h23 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+check "default-base cycle does not swallow a neighbor chain" \
+  "$(printf "10${us}10 11${us}\n20${us}20 21 22 23${us}cyclic")" "$("$T/run.sh" "$D" find_chains)"
+
+D="$T/fx-db-head-single"; mkstate "$D" main "10 20"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 20 main feat/x h20 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+check "lone default-head PR is not a cycle" "" "$("$T/run.sh" "$D" find_chains)"
 
 D="$T/fx-broken"; mkstate "$D" main "10 11 12 13 14 16"
 {
@@ -167,6 +218,12 @@ check "draft beats changes-requested"   "draft"        "$(printf '%s\n' "$gout" 
 check "empty review -> no approval"     "no approval"  "$(printf '%s\n' "$gout" | awk -v us="$us" '{ split($0,f,us); if (f[1]==11) print f[2] }')"
 check "paused beats review/mergeable"   "paused"       "$(printf '%s\n' "$gout" | awk -v us="$us" '{ split($0,f,us); if (f[1]==12) print f[2] }')"
 
+echo '{"prs":{"12":{"paused":"1"},"99":{"paused":"1"}}}' >"$D/map.json"
+rc=0; gout2="$("$T/run.sh" "$D" chain_gate 10)" || rc=$?
+check "multiple paused PRs do not abort the gate" "0" "$rc"
+check "multiple paused PRs keep member verdicts" "paused" \
+  "$(printf '%s\n' "$gout2" | awk -v us="$us" '{ split($0,f,us); if (f[1]==12) print f[2] }')"
+
 D="$T/gate2"; mkstate "$D" main "10 12"
 {
   prj 10 feat/a main h10 OPEN false APPROVED CONFLICTING pass false alice
@@ -209,6 +266,36 @@ check "all-mode scope: member by other author out of scope" \
 check "all-mode scope: @all admits every member" \
   "$(printf "10${us}ok\n11${us}ok")" \
   "$(PR_AUTHOR_FILTER=@all "$T/run.sh" "$D" chain_gate 10)"
+
+echo "stack-detect: member table cache drift"
+
+D="$T/drift"; mkstate "$D" main "10 11 19"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 19 feat/c feat/b h19 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+cat >"$T/drift.sh" <<'EOF2'
+#!/usr/bin/env bash
+set -euo pipefail
+STATE_DIR="$1"
+PRS_CACHE="$STATE_DIR/prs.jsonl"
+PRS_EXTRA="$STATE_DIR/prs_extra.jsonl"
+MAP_FILE="$STATE_DIR/map.json"
+PR_AUTHOR_FILTER="${PR_AUTHOR_FILTER:-@me}"
+. "$2"
+chain_member_rows() { # test double: the middle member vanished after detection
+  local us=$'\x1f'
+  printf '10%sfeat/a%smain%sh10%spass\n' "$us" "$us" "$us" "$us"
+  printf '19%sfeat/c%sfeat/b%sh19%spass\n' "$us" "$us" "$us" "$us"
+}
+stack_print_chain 10 "10 11 19" "orphaned base feat/z" ""
+EOF2
+chmod +x "$T/drift.sh"
+out="$("$T/drift.sh" "$D" "$T/funcs.sh")"
+check_in "missing middle member renders as unknown" "$out" "#11 ?"
+check "missing middle member does not inherit the tip branch" "0" \
+  "$(printf '%s\n' "$out" | grep -cF '#11 feat/c' || true)"
 
 echo "stack-detect: containment against a scratch git repo"
 
@@ -267,6 +354,11 @@ check "stale detail"                  "unknown — stale cache / concurrent push
 echo "stack-detect: chain key stability"
 
 wcache
+git -C "$RB" update-ref -d refs/heads/feat/c
+rc=0; cout="$("$T/run.sh" "$D" chain_containment 10)" || rc=$?
+check "deleted member ref is indeterminate" "2" "$rc"
+check "deleted member ref detail" "unknown — origin/feat/c unfetchable" "$cout"
+git -C "$R" push -q origin feat/c
 k1="$("$T/run.sh" "$D" stack_key 10)"
 check "key stable across calls" "$k1" "$("$T/run.sh" "$D" stack_key 10)"
 check "key is a sha256 hex"     "1"   "$(printf '%s' "$k1" | grep -cE '^[0-9a-f]{64}$')"
@@ -341,6 +433,8 @@ exp="chain #10 (3 members) — ready
   containment: holds
   merge style: tip (default) — run 'pr-agent stack --apply' to restack + merge"
 check "golden: ready chain report" "$exp" "$out"
+check "unknown chain id explained" \
+  "no chain #11 — chain ids are bottom PR numbers" "$(run_stack 11)"
 
 # not-ready: mid loses approval
 cat >"$FIX" <<EOF2

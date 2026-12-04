@@ -1,7 +1,7 @@
 # pr-agent — agent rules
 
 > Read this before editing. The whole tool is **one file**: `pr-agent`
-> (~3300 lines of bash). The canonical docs are `README.md` (usage) and
+> (~4000 lines of bash). The canonical docs are `README.md` (usage) and
 > `docs/ARCHITECTURE.md` (code map + flows) — read the architecture doc
 > before touching anything past line 100.
 
@@ -17,7 +17,7 @@
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |
 | `tests/` | `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — extracted-function harness for `maybe_update_check`/`pending_update_version` |
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle (local git only) |
-| `tests/stack-detect.sh` | Offline cache-row fixtures for stacked-chain detection, readiness gates, containment, keys, and `stack` reporting |
+| `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
@@ -84,7 +84,7 @@ bash -n pr-agent                       # syntax
 bash -n release                        # syntax
 shellcheck pr-agent release 2>/dev/null || true # lint if available
 tests/smoke.sh                         # worktree-blocked lifecycle in a scratch repo (no gh)
-tests/stack-detect.sh                  # stacked-chain detection/readiness/containment fixtures (no gh)
+tests/stack-detect.sh                  # stacked-chain detection/gate/containment/report fixtures (stubbed gh)
 tests/stack-restack.sh                 # restack engine fixtures (scratch git remotes, stubbed gh, python3 interrupt fixture)
 tests/devin-preflight.sh               # need_devin fail-closed fixtures (stubbed gh/launchctl/nohup)
 tests/init-parser.sh                   # reviewer-bot input parser fixtures (no gh)
@@ -222,6 +222,12 @@ the intent.
   per-codepoint — `wrap` pins `local LC_ALL=en_US.UTF-8` so its own
   index/length math always matches `wcs[]`. Any function that mixes bash
   string ops with cell_ops codepoint indexing needs the same pin.
+- **Never pass newline-joined strings into `awk -v`.** BSD awk rejects
+  newline-containing `-v` assignments outright (`newline in string`, rc 2),
+  so a two-row `jq -r` result can kill the caller under `set -e` when the
+  assignment is inside `$( )`. Normalize list output before the awk invocation
+  (`| tr '\n' ' '` for space-delimited lists) or pass data through a file.
+  Reference implementation: `chain_gate`; fixtures: `tests/stack-detect.sh`.
 - **`save_config` pins only `env`/`saved`-provenance keys.** `pr-agent on`
   snapshots `CFG_*` for the detached watcher, but a key still at its resolver
   `default` (or `mode-default`) stays unwritten — writing it would pin the
