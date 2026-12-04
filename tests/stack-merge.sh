@@ -48,7 +48,7 @@ git -C "$R" push -q origin main feat/a feat/b feat/c
 
 mkworld() { # name -> isolated state+shim world; prints the world dir
   local w="$T/$1"
-  mkdir -p "$w/state/repos/test__chain" "$w/gh" "$w/pstate"
+  mkdir -p "$w/state/repos/test__chain" "$w/gh" "$w/pstate" "$w/autoarmed"
   local sd="$w/state/repos/test__chain"
   echo "test/chain" >"$sd/repo"
   echo alice >"$sd/me"
@@ -62,7 +62,9 @@ W="@W@"
 echo "$*" >>"$W/calls.log"
 case "$1/$2" in
   pr/list)
-    if [ -f "$W/list_b.jsonl" ]; then
+    if [ -f "$W/current.jsonl" ]; then
+      cat "$W/current.jsonl"
+    elif [ -f "$W/list_b.jsonl" ]; then
       c=$(( $(cat "$W/listcount" 2>/dev/null || echo 0) + 1 ))
       echo "$c" >"$W/listcount"
       if [ "$c" -le 1 ]; then cat "$W/list_a.jsonl"; else cat "$W/list_b.jsonl"; fi
@@ -70,10 +72,15 @@ case "$1/$2" in
       printf '%s\n' "${GH_STUB_LIST:-}"
     fi ;;
   pr/view)
-    cat "$W/pstate/$3" 2>/dev/null || echo OPEN ;;
+    case "$*" in
+      *autoMergeRequest*) [ -f "$W/autoarmed/$3" ] && echo true || echo false ;;
+      *) cat "$W/pstate/$3" 2>/dev/null || echo OPEN ;;
+    esac ;;
   pr/edit)
     echo "edit $*" >>"$W/mutations.log"
-    exit "${GH_SHIM_EDIT_FAIL:-0}" ;;
+    [ "${GH_SHIM_EDIT_FAIL:-0}" = "1" ] && exit 1
+    [ -f "$W/postedit.jsonl" ] && cp "$W/postedit.jsonl" "$W/current.jsonl"
+    exit 0 ;;
   pr/merge)
     echo "merge $*" >>"$W/mutations.log"
     case "$*" in
@@ -223,6 +230,95 @@ check "merge_blocked recorded"         "merge_blocked" "$(python3 -c "import jso
 check "stray comment posted"           "1"   "$(countf comment "$W9/comments.log")"
 out="$(run_apply "$W9" "$FIX9")"
 check "stray comment deduplicated"     "1"   "$(countf comment "$W9/comments.log")"
+
+echo "stack-merge: counted merge refusals block at MAX_FAILS"
+
+W11="$(mkworld w11)"
+FIX11="$T/fix11.jsonl"; fix3 "$FIX11"
+cp "$FIX11" "$W11/current.jsonl"
+cp "$FIX11" "$W11/postedit.jsonl"
+sed -i '' 's/"base":"feat\/b"/"base":"main"/' "$W11/postedit.jsonl"
+seed "$W11" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+out="$(GH_SHIM_MERGE_FAIL=1 PR_AGENT_MAX_FAILS=1 run_apply "$W11" "$FIX11")"
+check_in "refusal bound output"        "$out" "merge blocked: #19 reached 1 counted refusals"
+check "merge_refused recorded"         "merge_refused" "$(python3 -c "import json;print(json.load(open('$W11/state/repos/test__chain/map.json'))['prs']['10'].get('stack_phase',''))")"
+check "refusal comment posted"         "1"   "$(countf comment "$W11/comments.log")"
+out="$(GH_SHIM_MERGE_FAIL=1 PR_AGENT_MAX_FAILS=1 run_apply "$W11" "$FIX11")"
+check_in "merge-refused chain remains resumable" "$out" "merge blocked: #19"
+check "refusal comment deduplicated"   "1"   "$(countf comment "$W11/comments.log")"
+env PR_AGENT_STATE_DIR="$W11/state" PR_AGENT_REPO=test/chain PR_AGENT_UPDATE_CHECK=0 \
+    PATH="$W11/gh:$PATH" ./pr-agent reset 10 >/dev/null 2>&1 || true
+check "reset clears merge-refusal count" "" "$(python3 -c "import json;print(json.load(open('$W11/state/repos/test__chain/map.json'))['prs']['10'].get('stack_merge_fails',''))")"
+check "reset clears merge-refused phase" "" "$(python3 -c "import json;print(json.load(open('$W11/state/repos/test__chain/map.json'))['prs']['10'].get('stack_phase',''))")"
+
+echo "stack-merge: refusal backoff is keyed across runs"
+
+W16="$(mkworld w16)"
+FIX16="$T/fix16.jsonl"; fix3 "$FIX16"
+TISHA16="$(jq -r 'select(.number == 19) | .head' "$FIX16" | head -1)"
+seed "$W16" "{\"prs\":{\"10\":{\"stack_phase\":\"restacked\",\"stack_key\":\"k\",\"stack_restacked_key\":\"k\",\"stack_merge_fail_key\":\"tip:19:$TISHA16\",\"stack_merge_fails\":\"1\"}}}"
+out="$(GH_SHIM_MERGE_FAIL=1 PR_AGENT_MAX_FAILS=2 run_apply "$W16" "$FIX16")"
+check_in "second keyed refusal blocks" "$out" "merge blocked: #19 reached 2 counted refusals"
+check "keyed refusal count persisted"  "2"   "$(python3 -c "import json;print(json.load(open('$W16/state/repos/test__chain/map.json'))['prs']['10'].get('stack_merge_fails',''))")"
+
+echo "stack-merge: pending checks do not consume the refusal budget"
+
+W12="$(mkworld w12)"
+FIX12="$T/fix12.jsonl"; fix3 "$FIX12"
+sed -i '' 's/"ci":"pass"/"ci":"pending"/g' "$FIX12"
+seed "$W12" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+( sleep 3; flip "$W12" 10 11 19 ) &
+out="$(GH_SHIM_MERGE_FAIL=1 PR_AGENT_MAX_FAILS=1 run_apply "$W12" "$FIX12")"
+check_not_in "pending ci not blocked"  "$out" "merge blocked:"
+check "pending ci records no refusal count" "" "$(python3 -c "import json;print(json.load(open('$W12/state/repos/test__chain/map.json'))['prs']['10'].get('stack_merge_fails',''))")"
+check_in "pending ci run still completes" "$out" "chain #10 complete"
+
+echo "stack-merge: unknown mergeability does not consume the refusal budget"
+
+W17="$(mkworld w17)"
+FIX17="$T/fix17.jsonl"; fix3 "$FIX17"
+sed -i '' 's/"mergeable":"MERGEABLE"/"mergeable":"UNKNOWN"/g' "$FIX17"
+seed "$W17" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+( sleep 3; flip "$W17" 10 11 19 ) &
+out="$(GH_SHIM_MERGE_FAIL=1 PR_AGENT_MAX_FAILS=1 run_apply "$W17" "$FIX17")"
+check_not_in "unknown mergeability not blocked" "$out" "merge blocked:"
+check "unknown mergeability records no refusal count" "" "$(python3 -c "import json;print(json.load(open('$W17/state/repos/test__chain/map.json'))['prs']['10'].get('stack_merge_fails',''))")"
+check_in "unknown mergeability run still completes" "$out" "chain #10 complete"
+
+echo "stack-merge: armed auto-merge does not consume the refusal budget"
+
+W14="$(mkworld w14)"
+FIX14="$T/fix14.jsonl"; fix3 "$FIX14"
+touch "$W14/autoarmed/19"
+seed "$W14" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+( sleep 3; flip "$W14" 10 11 19 ) &
+out="$(GH_SHIM_MERGE_FAIL=1 PR_AGENT_MAX_FAILS=1 run_apply "$W14" "$FIX14")"
+check_not_in "armed auto-merge not blocked" "$out" "merge blocked:"
+check "armed auto-merge records no refusal count" "" "$(python3 -c "import json;print(json.load(open('$W14/state/repos/test__chain/map.json'))['prs']['10'].get('stack_merge_fails',''))")"
+check_in "armed auto-merge run still completes" "$out" "chain #10 complete"
+
+echo "stack-merge: sequential refreshes ci after a retarget refusal"
+
+W15="$(mkworld w15)"
+FIX15="$T/fix15.jsonl"; fix3 "$FIX15"
+cp "$FIX15" "$W15/list_a.jsonl"
+cp "$FIX15" "$W15/list_b.jsonl"
+sed -i '' 's/"ci":"pass"/"ci":"pending"/g' "$W15/list_b.jsonl"
+seed "$W15" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+( sleep 3; flip "$W15" 10 11 19 ) &
+out="$(GH_SHIM_MERGE_FAIL=1 PR_AGENT_MAX_FAILS=1 PR_AGENT_STACK_STYLE=sequential run_apply "$W15" "$FIX15")"
+check_not_in "sequential pending ci not blocked" "$out" "merge blocked:"
+check "sequential pending ci records no refusal count" "" "$(python3 -c "import json;print(json.load(open('$W15/state/repos/test__chain/map.json'))['prs']['10'].get('stack_merge_fails',''))")"
+check_in "sequential pending ci run still completes" "$out" "chain #10 complete"
+
+echo "stack-merge: sequential refusals use the same bound"
+
+W13="$(mkworld w13)"
+FIX13="$T/fix13.jsonl"; fix3 "$FIX13"
+seed "$W13" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+out="$(GH_SHIM_MERGE_FAIL=1 PR_AGENT_MAX_FAILS=1 PR_AGENT_STACK_STYLE=sequential run_apply "$W13" "$FIX13")"
+check_in "sequential refusal bound output" "$out" "merge blocked: #10 reached 1 counted refusals"
+check "sequential merge_refused recorded"  "merge_refused" "$(python3 -c "import json;print(json.load(open('$W13/state/repos/test__chain/map.json'))['prs']['10'].get('stack_phase',''))")"
 
 echo "stack-merge: sequential style merges bottom-up"
 

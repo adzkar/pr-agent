@@ -1102,6 +1102,15 @@ chain_inflight() { # -> rows: bottom \x1f members for chains in merging|verifyin
          | "\(.key)\u001f\(.value.stack_members)"' "$MAP_FILE" 2>/dev/null || true
 }
 
+chain_frozen() { # -> rows: bottom \x1f members for active or manually parked chains whose topology must stay frozen (read-only map scan)
+  [ -f "$MAP_FILE" ] || return 0
+  jq -r '(.prs // {}) | to_entries[]
+         | select((.value.stack_phase // "") == "merging" or (.value.stack_phase // "") == "verifying"
+                  or (.value.stack_phase // "") == "merge_blocked" or (.value.stack_phase // "") == "merge_refused")
+         | select((.value.stack_members // "") != "")
+         | "\(.key)\u001f\(.value.stack_members)"' "$MAP_FILE" 2>/dev/null || true
+}
+
 chain_merge_blocked_members() { # -> space-separated strays recorded on merge_blocked chains (read-only map scan)
   [ -f "$MAP_FILE" ] || return 0
   jq -r '(.prs // {}) | to_entries[]
@@ -1115,18 +1124,18 @@ find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-n
   # branch). A component with neither is a single path or a single cycle — so clean
   # components emit path records (chains/orphans) and everything else one record per component.
   local db us; db="$(default_base)"; us=$'\x1f'
-  local inflight_members='' ifb ifm
+  local frozen_members='' ifb ifm
   while IFS="$us" read -r ifb ifm; do
-    [ -n "$ifb" ] && inflight_members+="$ifm "
-  done < <(chain_inflight)
+    [ -n "$ifb" ] && frozen_members+="$ifm "
+  done < <(chain_frozen)
   {
-  chain_rows | awk -v us="$us" -v db="$db" -v inflight="$inflight_members" '
+  chain_rows | awk -v us="$us" -v db="$db" -v frozen="$frozen_members" '
     function uf_find(x) { while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x] } return x }
     function uf_union(a, b) { ra = uf_find(a); rb = uf_find(b); if (ra != rb) uf[rb] = ra }
     function emit(id, members, reason) { printf "%s%s%s%s%s\n", id, us, members, us, reason }
     {
       split($0, f, us)
-      if (index(" " inflight, " " f[1] " ")) next   # in-flight member — topology frozen until merged
+      if (index(" " frozen, " " f[1] " ")) next   # frozen-chain member — topology held until merged or manually resolved
       if (f[5] != "OPEN") next          # closed/merged PRs break linkage
       if (f[10] == "true") next         # cross-repo PRs break linkage
       n++
@@ -1213,7 +1222,7 @@ find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-n
     }'
   while IFS="$us" read -r ifb ifm; do
     [ -n "$ifb" ] && printf '%s%s%s%s\n' "$ifb" "$us" "$ifm" "$us"
-  done < <(chain_inflight)
+  done < <(chain_frozen)
   } | sort -n
 }
 
@@ -1756,6 +1765,55 @@ pr_live_state() { # pr -> state from a fresh gh pr view (MERGED/OPEN/CLOSED), em
   gh pr view "$1" --repo "$(repo)" --json state -q .state 2>/dev/null || true
 }
 
+pr_auto_merge_armed() { # pr -> 0 when GitHub reports an auto-merge request on the PR
+  [ "$(gh pr view "$1" --repo "$(repo)" --json autoMergeRequest -q '.autoMergeRequest != null' 2>/dev/null || true)" = "true" ]
+}
+
+merge_refusal_countable() { # pr [refresh] -> 0 when a merge refusal is not explained by pending checks or armed auto-merge
+  if [ "${2:-}" = "refresh" ]; then refresh_prs 0 >/dev/null 2>&1 || return 1; fi
+  local ci mg; ci="$(pr_info "$1" ci)"; mg="$(pr_info "$1" mergeable)"
+  [ -n "$ci" ] || return 1          # stale/missing cache evidence stays neutral
+  [ "$ci" = "pending" ] && return 1 # checks-in-progress are the intended retry case
+  [ "$ci" = "fail" ] && return 0    # failed checks need a head change — an armed auto-merge can't land them
+  [ "$mg" = "UNKNOWN" ] && return 1 # GitHub is still computing post-retarget mergeability
+  pr_auto_merge_armed "$1" && return 1
+  return 0
+}
+
+stack_merge_fail_count() { # bottom key -> register one merge refusal for this key, print the new count
+  local bottom="$1" key="$2" n
+  if [ "$(map_get "$bottom" stack_merge_fail_key)" = "$key" ]; then
+    n=$(( $(map_num "$bottom" stack_merge_fails) + 1 ))
+  else n=1; fi
+  map_set "$bottom" stack_merge_fail_key "$key"
+  map_set "$bottom" stack_merge_fails "$n"
+  printf '%s\n' "$n"
+}
+
+stack_merge_clear_refusals() { # bottom -> clear merge-refusal backoff state after accepted progress
+  local bottom="$1"
+  map_del "$bottom" stack_merge_fail_key; map_del "$bottom" stack_merge_fails
+  map_del "$bottom" stack_merge_commented_key
+}
+
+merge_refusal_backoff() { # bottom key label -> rc 0 still retryable, 1 after marking the chain merge_refused
+  local bottom="$1" key="$2" label="$3" n body
+  n="$(stack_merge_fail_count "$bottom" "$key")"
+  if [ "$n" -lt "$MAX_FAILS" ]; then
+    echo "  merge: $label refused ($n/$MAX_FAILS) — will retry"
+    return 0
+  fi
+  map_set "$bottom" stack_phase merge_refused
+  echo "  merge blocked: $label reached $MAX_FAILS counted refusals — manual resolution needed, then re-run 'pr-agent stack --apply'"
+  if [ "$(map_get "$bottom" stack_merge_commented_key)" != "$key" ]; then
+    body="Stacked merge blocked: merging \`$label\` reached $MAX_FAILS counted refusals. Automation stopped retrying to avoid spinning on a permanent protection/head-pin refusal. Resolve the refusal, then re-run \`pr-agent stack --apply\` — the resume re-pins the current head."
+    gh pr comment "$bottom" --repo "$(repo)" --body "$body" >>"$LOG_FILE" 2>&1 || true
+    map_set "$bottom" stack_merge_commented_key "$key"
+  fi
+  notify "chain #$bottom" "Merge refused ${MAX_FAILS}x — needs you"
+  return 1
+}
+
 merge_try_tip() { # tip sha -> rc 0 armed-or-merged, 1 retry-later, 2 hard refusal
   # auto-merge first when the repo allows it — GitHub owns the post-restack CI wait (D8);
   # a clean-status rejection (or any --auto failure) falls straight back to a direct merge attempt.
@@ -1837,11 +1895,15 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
 
   local trc=0
   merge_try_tip "$tip" "$tipsha" || trc=$?
+  if [ "$trc" -eq 0 ]; then stack_merge_clear_refusals "$bottom"; fi
   if [ "$trc" -eq 2 ]; then
     echo "  merge halted: merge refused for #$tip"
     return 1
   fi
   if [ "$trc" -eq 1 ]; then
+    if merge_refusal_countable "$tip" refresh; then
+      merge_refusal_backoff "$bottom" "tip:$tip:$tipsha" "#$tip" || return 1
+    fi
     if [ "$mode" = "watch" ]; then
       return 2   # retry next cycle — never sleep-poll inside the watcher
     fi
@@ -1880,6 +1942,7 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
   [ -n "$members" ] || members="$(chain_members "$id")"
   map_set "$bottom" stack_members "$members"
   map_set "$bottom" stack_merge_style_used sequential
+  map_set "$bottom" stack_phase merging   # persist before the first retarget/merge attempt — watch rc-2 resumes in-flight
   for m in $members; do
     ms="$(pr_live_state "$m")"
     [ "$ms" = "MERGED" ] && continue
@@ -1901,15 +1964,15 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
     fi
     rc=0
     merge_try_tip "$m" "$cursha" || rc=$?
+    if [ "$rc" -eq 0 ]; then stack_merge_clear_refusals "$bottom"; fi
     if [ "$rc" -ne 0 ]; then
+      if merge_refusal_countable "$m" refresh; then
+        merge_refusal_backoff "$bottom" "seq:$m:$cursha" "#$m" || return 1
+      fi
       [ "$mode" = "watch" ] && return 2
       echo "  merge: waiting for #$m …"
     fi
-    if [ "$mode" = "watch" ]; then
-      map_set "$bottom" stack_phase merging
-      return 2
-    fi
-    map_set "$bottom" stack_phase merging
+    if [ "$mode" = "watch" ]; then return 2; fi
     local deadline=$(( $(date +%s) + 600 )) st
     while [ "$(date +%s)" -lt "$deadline" ]; do
       st="$(pr_live_state "$m")"
@@ -1958,6 +2021,7 @@ merge_verify_cascade() { # chain-id mode -> verify persisted members reached MER
     map_set "$bottom" stack_phase merged
     map_set "$bottom" stack_merged_at "$(date +%s)"
     map_del "$bottom" stack_verify_started_at
+    stack_merge_clear_refusals "$bottom"
     local nmem=0 m2
     for m2 in $members; do nmem=$(( nmem + 1 )); done
     echo "  cascade: all $nmem members merged into $(default_base)"
@@ -2141,7 +2205,7 @@ stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bou
       case " $halted_members " in *" $m "*) intersects=1; break ;; esac
     done
     [ -z "$intersects" ] || continue
-    [ "$(map_get "$id" stack_phase)" = "merge_blocked" ] && continue
+    case "$(map_get "$id" stack_phase)" in merge_blocked|merge_refused) continue ;; esac
     # backoff: blocked keys skip automatic execution — manual --apply is the retry path
     key="$(stack_key "$id" 2>/dev/null || true)"
     if [ -n "$key" ] && [ "$key" = "$(map_get "$id" stack_blocked_key)" ]; then continue; fi
@@ -4907,6 +4971,7 @@ case "${1:-}" in
              map_del "$1" sync_done_key; map_del "$1" sync_fail_key; map_set "$1" sync_fails 0; map_del "$1" sync_unblock
              map_del "$1" stack_key; map_del "$1" stack_restacked_key; map_del "$1" stack_fail_key; map_del "$1" stack_fails
              map_del "$1" stack_blocked_key; map_del "$1" stack_commented_key; map_del "$1" stack_rebase_failed_key
+             map_del "$1" stack_merge_fail_key; map_del "$1" stack_merge_fails; map_del "$1" stack_merge_commented_key
              map_del "$1" stack_repair_blocked; map_del "$1" stack_phase
              map_del "$1" worktree_blocked; map_del "$1" blocked_logged
              echo "PR #$1: session forgotten — the next round starts a fresh agent session" ;;

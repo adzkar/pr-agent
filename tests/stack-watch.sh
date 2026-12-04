@@ -17,7 +17,7 @@ trap 'rm -rf "$T"' EXIT
 
 # --- extraction ------------------------------------------------------------------------
 
-sed -n '/^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
+sed -n '/^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
         /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p;/^chain_gate_verdict()/,/^}/p;/^stack_key()/,/^}/p
         /^chain_idle()/,/^}/p;/^stack_acquire_locks()/,/^}/p;/^stack_release_pr_locks()/,/^}/p
         /^stack_scan()/,/^}/p;/^scan_sync_candidates()/,/^}/p;/^sync_scan()/,/^}/p
@@ -152,6 +152,13 @@ SD8B="$(mkh s8b)"
 echo '{"prs":{"10":{"stack_phase":"merge_blocked","stack_members":"10 11"}}}' >"$SD8B/map.json"
 out="$(runscan "$SD8B" STACK_MERGE=auto)"
 check "merge-blocked chain not forked" "" "$out"
+
+echo "stack-watch: merge-refused chains stay manual"
+
+SD8D="$(mkh s8d)"
+echo '{"prs":{"10":{"stack_phase":"merge_refused","stack_members":"10 11"}}}' >"$SD8D/map.json"
+out="$(runscan "$SD8D" STACK_MERGE=auto)"
+check "merge-refused chain not forked" "" "$out"
 
 echo "stack-watch: merge-blocked strays stay manual under a shifted bottom"
 

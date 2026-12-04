@@ -129,7 +129,10 @@ Caveats worth knowing:
   revoke mergeability under strict CODEOWNERS rules. The halt output names the exact unwind
   command (`gh pr edit <tip> --base <original-base>`).
 - **Backoff:** a chain whose restack fails repeatedly blocks on its chain key and needs a manual
-  `--apply` once fixed — automation never loops rewrites against protection/CI pathology.
+  `--apply` once fixed. Merge refusals use the same `MAX_FAILS` budget: pending checks, unknown
+  post-retarget mergeability, and an armed auto-merge don't consume it, but a permanent
+  protection/head-pin refusal leaves the chain in `merge_refused` and automation parked until a
+  manual `--apply` — no silent retry spin.
 - In the watcher, chains defer while any member has an agent running or a lock held, and a ready
   chain wins over `main-sync` on its bottom PR — no wasted sync sessions.
 
