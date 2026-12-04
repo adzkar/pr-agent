@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Real-PTY fixtures for `pr-agent init` — see tests/init_pty.py. Builds the
-# scratch git repo + stubbed gh (two detected candidates) and hands over.
+# scratch git repo + stubbed gh/devin (two detected candidates; `bogus` is a
+# definitive unknown model) and hands over.
 # Run from anywhere: tests/init-pty.sh  (needs python3)
 set -euo pipefail
 
@@ -36,8 +37,20 @@ exit 0
 STUB
 chmod +x "$T/bin/gh"
 
-# on preflights devin and spawns nohup — both stubbed silent-success
-for b in devin nohup launchctl; do
+# devin probes reject the fixed id 'bogus' with the CLI's definitive signature;
+# every other probe exits cleanly. on preflights devin and spawns nohup — both stubbed
+cat >"$T/bin/devin" <<'STUB'
+#!/usr/bin/env bash
+model=''
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then model="${2:-}"; shift 2; continue; fi
+  shift
+done
+if [ "$model" = "bogus" ]; then echo "Error: Unknown model: 'bogus'" >&2; exit 101; fi
+exit 0
+STUB
+chmod +x "$T/bin/devin"
+for b in nohup launchctl; do
   printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/$b"; chmod +x "$T/bin/$b"
 done
 

@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Fixtures for 'pr-agent init' end-to-end — scratch state, stubbed gh/launchctl/nohup,
-# temp HOME. Covers the noninteractive behavior matrix: positional arguments, the
-# none sentinel, replacement, env-override and watcher warnings, suffixless/404-only
-# warn-only checks, repo resolution, and config-only writes. Interactive/PTY
-# behavior lives in tests/init-pty.sh.
+# Fixtures for 'pr-agent init' end-to-end — scratch state, stubbed gh/devin/
+# launchctl/nohup, temp HOME. Covers the noninteractive behavior matrix:
+# positional arguments, the none sentinel, scriptable --model/env model pins,
+# inherit deletion, invalid-input zero-write ordering, unverifiable-probe
+# fail-open acceptance, replacement, env-override and watcher warnings,
+# suffixless/404-only warn-only checks, repo resolution, and config-only writes.
+# Interactive/PTY behavior lives in tests/init-pty.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export PR_AGENT_UPDATE_CHECK=0
+unset PR_AGENT_REPO PR_AGENT_BOTS PR_AGENT_MODEL PR_AGENT_AUTHOR DEVIN_BIN DEVIN_MODEL PR_AGENT_DEVIN_CONFIG
 
 fail=0
 check() { # name want got -> report
@@ -45,9 +48,27 @@ exit 0
 STUB
 chmod +x "$G/gh"
 
-for b in launchctl nohup devin; do
+for b in launchctl nohup; do
   printf '#!/usr/bin/env bash\nexit 0\n' >"$G/$b"; chmod +x "$G/$b"
 done
+# devin probe stub: panic-style 101 without a signature means "accepted";
+# DEVIN_STUB_UNKNOWN/HANG are space-separated model ids for the decision matrix
+cat >"$G/devin" <<'STUB'
+#!/usr/bin/env bash
+model=''
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--model" ]; then model="${2:-}"; shift 2; continue; fi
+  shift
+done
+case " ${DEVIN_STUB_UNKNOWN:-} " in
+  *" $model "*) echo "Error: Unknown model: '$model'" >&2; exit 1 ;;
+esac
+case " ${DEVIN_STUB_HANG:-} " in
+  *" $model "*) exec sleep 30 ;;
+esac
+exit 101
+STUB
+chmod +x "$G/devin"
 export PATH="$G:$PATH" GH_STUB_LOG
 
 git -C "$R" init -q
@@ -62,10 +83,16 @@ reset_state() {
   rm -f "$GH_STUB_LOG"
 }
 
-run_init() { # args... -> rc/out/err with fresh state, from inside the scratch repo
+run_init() { # args... -> rc/out/err with fresh state, noninteractive stdin, from inside the scratch repo
   reset_state
   rc=0
-  out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" "$P" init "$@" 2>&1)" || rc=$?
+  out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" "$P" init "$@" </dev/null 2>&1)" || rc=$?
+}
+
+run_init_env() { # env-assignments/command args... -> same, for PR_AGENT_MODEL matrix entries
+  reset_state
+  rc=0
+  out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" "$@" </dev/null 2>&1)" || rc=$?
 }
 
 echo "init: positional arguments save CFG_BOTS, nothing else"
@@ -93,6 +120,95 @@ run_init 'not a login!!'
 check "invalid login dies" 1 "$rc"
 if [ -e "$D/config" ]; then echo " FAIL config written for invalid input"; fail=1
 else echo "  ok   invalid input writes nothing"; fi
+
+echo "init: scriptable model pin paths"
+
+run_init --model swe-2-1-max
+check "model flag rc" 0 "$rc"
+rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_MODEL"' _ "$D/config" 2>/dev/null)"
+check "model flag saves CFG_MODEL" 'swe-2-1-max' "$rt"
+rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_BOTS"' _ "$D/config" 2>/dev/null)"
+check "model-only init writes no bots key" '' "$rt"
+bad=''
+for f in targets pid map.json repo repo_dir me base; do [ -e "$D/$f" ] && bad+="$f "; done
+check "model-only init writes config only" "" "$bad"
+
+run_init --model=swe
+check "equals flag rc" 0 "$rc"
+rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_MODEL"' _ "$D/config" 2>/dev/null)"
+check "equals flag saves short id verbatim" 'swe' "$rt"
+
+run_init 'averrooes[bot]' --model combined-pin
+check "combined bots and model rc" 0 "$rc"
+rt="$(bash -c '. "$1" 2>/dev/null; printf "%s|%s" "$CFG_BOTS" "$CFG_MODEL"' _ "$D/config" 2>/dev/null)"
+check "combined bots and model both save" 'averrooes[bot]|combined-pin' "$rt"
+
+run_init_env PR_AGENT_MODEL=opus "$P" init
+check "env model fallback rc" 0 "$rc"
+rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_MODEL"' _ "$D/config" 2>/dev/null)"
+check "env model fallback saves" 'opus' "$rt"
+
+run_init_env PR_AGENT_MODEL=env-model "$P" init --model flag-model
+check "flag beats env rc" 0 "$rc"
+rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_MODEL"' _ "$D/config" 2>/dev/null)"
+check "flag beats env" 'flag-model' "$rt"
+case "$out" in *"overrides repo config while set"*) echo "  ok   differing env model post-write warning" ;; *) echo " FAIL no differing env post-write warning: $out"; fail=1 ;; esac
+
+run_init_env DEVIN_BIN=definitely-not-a-real-devin-binary "$P" init --model swe
+check "unverifiable probe still saves rc" 0 "$rc"
+case "$out" in *"couldn't verify"*|*"could not verify"*) echo "  ok   unverifiable probe note" ;; *) echo " FAIL no unverifiable note: $out"; fail=1 ;; esac
+rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_MODEL"' _ "$D/config" 2>/dev/null)"
+check "unverifiable probe accepted" 'swe' "$rt"
+
+run_init 'averrooes[bot]' --model 'bad model!!'
+check "invalid model with valid bots dies" 1 "$rc"
+if [ -e "$D/config" ]; then echo " FAIL partial config written for invalid model"; fail=1
+else echo "  ok   invalid combined input writes zero keys"; fi
+
+run_init_env DEVIN_STUB_UNKNOWN=bogus "$P" init --model bogus
+check "devin-unknown model dies" 1 "$rc"
+case "$out" in *"Unknown model"*|*"unknown"*) echo "  ok   probe rejection explains the model" ;; *) echo " FAIL no rejection message: $out"; fail=1 ;; esac
+if [ -e "$D/config" ]; then echo " FAIL config written for devin-unknown model"; fail=1
+else echo "  ok   devin-unknown writes nothing"; fi
+
+echo "init: inherit deletes the pin and warns about the runtime keyword"
+
+reset_state
+mkdir -p "$D"
+printf '# pr-agent config v2\nCFG_BOTS=none\nCFG_MODEL=old-pin\n' >"$D/config"
+rc=0
+out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" "$P" init --model inherit </dev/null 2>&1)" || rc=$?
+check "inherit flag rc" 0 "$rc"
+check "inherit strips CFG_MODEL" "0" "$(grep -c '^CFG_MODEL=' "$D/config" 2>/dev/null || true)"
+check "inherit preserves CFG_BOTS" "1" "$(grep -c '^CFG_BOTS=none$' "$D/config" 2>/dev/null || true)"
+
+reset_state
+mkdir -p "$D"
+printf '# pr-agent config v2\nCFG_MODEL=old-pin\n' >"$D/config"
+rc=0
+out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" PR_AGENT_MODEL=inherit "$P" init </dev/null 2>&1)" || rc=$?
+check "ambient inherit deletion rc" 0 "$rc"
+check "ambient inherit strips CFG_MODEL" "0" "$(grep -c '^CFG_MODEL=' "$D/config" 2>/dev/null || true)"
+case "$out" in *"unset"*) echo "  ok   ambient inherit warns to unset" ;; *) echo " FAIL no ambient-inherit warning: $out"; fail=1 ;; esac
+
+reset_state
+mkdir -p "$D"
+printf '# pr-agent config v2\nCFG_MODEL=old-pin\n' >"$D/config"
+rc=0
+out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" PR_AGENT_MODEL=env-model "$P" init --model inherit </dev/null 2>&1)" || rc=$?
+check "flag inherit with ambient env rc" 0 "$rc"
+check "flag inherit strips CFG_MODEL" "0" "$(grep -c '^CFG_MODEL=' "$D/config" 2>/dev/null || true)"
+case "$out" in *"overrides repo config while set"*) echo "  ok   flag inherit ambient-env warning" ;; *) echo " FAIL no flag-inherit ambient-env warning: $out"; fail=1 ;; esac
+
+reset_state
+mkdir -p "$D"
+printf '# pr-agent config v2\nCFG_MODEL=old-pin\n' >"$D/config"
+rc=0
+out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" PR_AGENT_MODEL=new-pin "$P" init </dev/null 2>&1)" || rc=$?
+check "differing env model still saves rc" 0 "$rc"
+case "$out" in *"overrides the saved value"*) echo "  ok   env model override warning" ;; *) echo " FAIL no env model warning: $out"; fail=1 ;; esac
+rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_MODEL"' _ "$D/config" 2>/dev/null)"
+check "env model write lands" 'new-pin' "$rt"
 
 echo "init: noninteractive without args dies with instructions"
 

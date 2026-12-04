@@ -1,7 +1,7 @@
 # pr-agent — agent rules
 
 > Read this before editing. The whole tool is **one file**: `pr-agent`
-> (~4500 lines of bash). The canonical docs are `README.md` (usage) and
+> (~5250 lines of bash). The canonical docs are `README.md` (usage) and
 > `docs/ARCHITECTURE.md` (code map + flows) — read the architecture doc
 > before touching anything past line 100.
 
@@ -22,10 +22,11 @@
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
+| `tests/model-init.sh` | Extracted-function fixtures for model-pin init primitives — `normalize_model_input` grammar/`inherit` canonicalization, `del_config_value` targeted deletion, and `probe_model_candidate`'s bounded decision table/scratch cwd/temp reaping with stubbed `devin` (bash only) |
 | `tests/init-detect.sh` | Extracted-function fixtures for `detect_reviewer_bots` — stubbed-`gh` GraphQL payloads: typename-based bot identification + `[bot]` synthesis, user/null exclusion, state filtering, grouping/ordering/cap, failure + timeout survival |
-| `tests/init-command.sh` | Scratch-state + stubbed-`gh` end-to-end for `pr-agent init` — positional/none/invalid inputs, noninteractive die, replacement/env/watcher warnings, suffixless + 404-only warn-only checks, repo resolution, config-only writes |
-| `tests/init-pty.sh` + `tests/init_pty.py` | Real-PTY interactive fixtures for `pr-agent init` and the `on` prompt — candidate selection, mixed/manual input, typo re-prompting, blank/quit/Ctrl-C/EOF aborts with zero writes and no temp leaks, parent-owned TMPDIR staging of the candidates file, candidate-observed existence-check skip (the master must be drained while reaping — macOS pty session leaders cannot exit with unread output queued) |
-| `tests/init-on.sh` | Scratch-state + stubbed-`gh`/`devin`/`nohup` fixtures for the `cmd_on` bots gate — noninteractive fail-closed, AUTHOR_FILTER/env/saved/`none` bypasses, empty-`CFG_BOTS` fallthrough, validation/devin-preflight ordering, env migration pinning |
+| `tests/init-command.sh` | Scratch-state + stubbed-`gh`/`devin` end-to-end for `pr-agent init` — positional/none/invalid inputs, scriptable `--model`/env pins, `inherit` deletion, invalid-input zero-write ordering, unverifiable-probe fail-open acceptance, noninteractive die, replacement/env/watcher warnings, suffixless + 404-only warn-only checks, repo resolution, config-only writes |
+| `tests/init-pty.sh` + `tests/init_pty.py` | Real-PTY interactive fixtures for `pr-agent init` and the `on` prompt — candidate selection, mixed/manual input, typo re-prompting, optional model valid/invalid/unknown/skip/inherit answers, blank/quit/Ctrl-C/EOF aborts, collect-then-write zero-write guarantees and no temp leaks, model-only flag/env paths that never prompt even on a tty, parent-owned TMPDIR staging, first-run `on` in-process model sync, candidate-observed existence-check skip (the master must be drained while reaping — macOS pty session leaders cannot exit with unread output queued) |
+| `tests/init-on.sh` | Scratch-state + stubbed-`gh`/`devin`/`nohup` fixtures for the `cmd_on` bots gate — noninteractive fail-closed, AUTHOR_FILTER/env/saved/`none` bypasses, empty-`CFG_BOTS` fallthrough, validation/devin-preflight ordering, env migration pinning including `PR_AGENT_MODEL` |
 | `tests/review_verdict.sh` | Fixture checks for the `PR_JQ` `.review` verdict derivation (jq only) |
 | `tests/author_match.sh` | Extracted-function fixtures for case-insensitive author/login matching (jq only) |
 | `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
@@ -92,6 +93,7 @@ tests/stack-restack.sh                 # restack engine fixtures (scratch git re
 tests/devin-preflight.sh               # need_devin fail-closed fixtures (stubbed gh/launchctl/nohup)
 tests/init-parser.sh                   # reviewer-bot input parser fixtures (no gh)
 tests/init-config.sh                   # targeted config-writer fixtures (no gh)
+tests/model-init.sh                    # model init parser/deletion/probe fixtures (no gh)
 tests/init-detect.sh                   # GraphQL detection fixtures (stubbed gh)
 tests/init-command.sh                  # pr-agent init end-to-end (stubbed gh, temp HOME)
 tests/init-pty.sh                      # real-PTY interactive init fixtures (needs python3)
