@@ -1277,7 +1277,23 @@ chain_gate_verdict() { # gate-output member -> the member's verdict field from c
   printf '%s\n' "$1" | awk -v us="$us" -v id="$2" '{ split($0, f, us); if (f[1] == id) print f[2] }'
 }
 
-restack_worktree() { # bottom -> create a per-run detached scratch worktree beside the repo, print its path (caller traps removal)
+RST_WT='' RST_LOCKS=()   # restack_run's live scratch worktree + acquired lock dirs — globals because EXIT traps can't see locals
+
+restack_release_locks() { # -> rmdir every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
+  local m
+  if [ "${#RST_LOCKS[@]}" -gt 0 ]; then
+    for m in "${RST_LOCKS[@]}"; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
+  fi
+  RST_LOCKS=()
+}
+
+restack_trap_cleanup() { # EXIT trap for restack_run — remove the scratch worktree and release locks still recorded as ours
+  restack_cleanup "$RST_WT"
+  restack_release_locks
+  return 0
+}
+
+restack_worktree() { # bottom -> create a per-run detached scratch worktree beside the repo, print its path (caller owns removal)
   local rd parent base wt
   rd="$(repo_dir)"
   [ -n "$rd" ] || return 1
@@ -1475,7 +1491,7 @@ restack_fail_count() { # bottom key -> register one failure for this key, print 
   printf '%s\n' "$n"
 }
 
-restack_run() { # chain-id -> acquire ordered locks, run restack_run_locked, release unconditionally
+restack_run() { # chain-id -> acquire ordered locks, run restack_run_locked, release unconditionally (normally or via the EXIT trap)
   # rc 0 restacked (or already current); 2 deferred (locks held / agents live / stale — retry next
   # time, not a failure); 1 hard failure (counted toward backoff); 3 merge-conflict halt (blocked).
   local id="$1" bottom="$1" members m rc=0 sorted
@@ -1494,28 +1510,34 @@ restack_run() { # chain-id -> acquire ordered locks, run restack_run_locked, rel
     fi
   done
 
+  # bash does not run EXIT traps on fatal-signal deaths — convert INT/TERM to ordinary exits so
+  # restack_trap_cleanup can drop the scratch worktree and every lock recorded in RST_LOCKS.
+  trap restack_trap_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
   # acquire locks in ascending PR order, rolling back partial acquisitions on contention
-  local -a acquired
   sorted="$(printf '%s\n' $members | sort -n | tr '\n' ' ')"
+  RST_LOCKS=()
   if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
     echo "  restack deferred: another restack is in flight"
     return 2
   fi
-  acquired=("stack-$bottom")
-  local contention=''
+  RST_LOCKS=("stack-$bottom")
+  local contention='' busy=''
   for m in $sorted; do
-    if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then acquired+=("$m")
-    else contention=1; break; fi
+    if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then RST_LOCKS+=("$m")
+    else contention=1; busy="$m"; break; fi
   done
   if [ -n "$contention" ]; then
-    for m in ${acquired[@]+"${acquired[@]}"}; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
-    echo "  restack deferred: PR #$m is busy"
+    restack_release_locks
+    echo "  restack deferred: PR #$busy is busy"
     return 2
   fi
 
   restack_run_locked "$id" || rc=$?
 
-  for m in ${acquired[@]+"${acquired[@]}"}; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
+  restack_release_locks
 
   # failure bookkeeping: deferrals are neutral; hard failures count per key toward the blocked key
   if [ "$rc" -eq 1 ]; then
@@ -1560,11 +1582,12 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
     return 1
   fi
 
-  wt="$(restack_worktree "$bottom")"
+  wt="$(restack_worktree "$bottom" || true)"
   if [ -z "$wt" ]; then
     echo "  restack failed: could not create scratch worktree"
     return 1
   fi
+  RST_WT="$wt"   # publish to the EXIT trap only after the stdout capture completes in this shell
 
   # committer identity is probed upfront: a missing identity fails mid-rebase with rebase state
   # left behind, which the plumbing check would misread as a conflict — fail fast instead.

@@ -396,6 +396,100 @@ rmdir "$S10/repos/test__chain/locks/10"
 out="$(run_apply "$S10" "$G10" "$FIX10" || true)"
 check_in "proceeds once clear"         "$out" "restack complete"
 
+echo "stack-restack: lock-acquisition contention reports the contended member"
+
+D13="$T/contend"; mkrepo "$D13"
+git -C "$D13/repo" checkout -q main; echo z >"$D13/repo/z"; git -C "$D13/repo" add z; git -C "$D13/repo" commit -qm z1
+git -C "$D13/repo" push -q origin main
+S13="$T/cstate"; mkstate "$S13" "$(cd "$D13/repo" && pwd -P)" "10 11"
+G13="$T/cgh"; mkgh "$G13"
+FIX13="$T/cfix.jsonl"; fix2 "$D13/repo" "$FIX13"
+real_mkdir="$(command -v mkdir)"
+cat >"$G13/mkdir" <<EOF
+#!/usr/bin/env bash
+if [ "\$#" -eq 1 ] && [ "\$1" = "$S13/repos/test__chain/locks/11" ]; then exit 1; fi
+exec "$real_mkdir" "\$@"
+EOF
+chmod +x "$G13/mkdir"
+out="$(run_apply "$S13" "$G13" "$FIX13" || true)"
+check_in "contention reports the contended member" "$out" "restack deferred: PR #11 is busy"
+check "contention does not misreport released member" "0" "$(printf '%s' "$out" | grep -c 'PR #10 is busy')"
+check "contention does not misreport the restack lock" "0" "$(printf '%s' "$out" | grep -c 'PR #stack-10 is busy')"
+check "partial contention acquisitions rolled back" "0" "$(ls "$S13/repos/test__chain/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo "stack-restack: interrupt mid-cascade cleans scratch worktree and locks"
+
+D14="$T/interrupt"; mkrepo "$D14"
+git -C "$D14/repo" checkout -q main; echo z >"$D14/repo/z"; git -C "$D14/repo" add z; git -C "$D14/repo" commit -qm z1
+git -C "$D14/repo" push -q origin main
+S14="$T/istate"; mkstate "$S14" "$(cd "$D14/repo" && pwd -P)" "10 11"
+G14="$T/igh"; mkgh "$G14"
+FIX14="$T/ifix.jsonl"; fix2 "$D14/repo" "$FIX14"
+real_git="$(command -v git)"
+cat >"$G14/git" <<EOF
+#!/usr/bin/env bash
+is_rebase=0
+for a in "\$@"; do [ "\$a" = rebase ] && is_rebase=1; done
+if [ "\$is_rebase" = 1 ] && [ ! -f "$T/rebase-entered" ]; then
+  echo entered >"$T/rebase-entered"
+  sleep 30
+fi
+exec "$real_git" "\$@"
+EOF
+chmod +x "$G14/git"
+cat >"$T/run_interrupt.py" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+
+state, ghdir, fixfile, marker, outfile, rcfile = sys.argv[1:7]
+env = os.environ.copy()
+env.update({
+    "PR_AGENT_STATE_DIR": state,
+    "PR_AGENT_REPO": "test/chain",
+    "PR_AGENT_UPDATE_CHECK": "0",
+    "GH_STUB_LIST": open(fixfile).read(),
+    "PATH": ghdir + os.pathsep + env.get("PATH", ""),
+})
+with open(outfile, "wb") as outf:
+    proc = subprocess.Popen(
+        ["./pr-agent", "stack", "--apply"],
+        cwd=os.getcwd(), env=env, stdin=subprocess.DEVNULL,
+        stdout=outf, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    deadline = time.time() + 8
+    while time.time() < deadline and not os.path.exists(marker):
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass
+    try:
+        rc = proc.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        open(rcfile, "w").write("timeout")
+        raise SystemExit(2)
+open(rcfile, "w").write(str(rc))
+raise SystemExit(0 if os.path.exists(marker) else 3)
+PY
+python3 "$T/run_interrupt.py" "$S14" "$G14" "$FIX14" "$T/rebase-entered" "$T/int.out" "$T/int.rc" || true
+intrc="$(cat "$T/int.rc" 2>/dev/null || echo missing)"
+check "interrupt fixture reached rebase" "1" "$([ -f "$T/rebase-entered" ] && echo 1 || echo 0)"
+check "interrupted apply exits through INT conversion" "130" "$intrc"
+check "interrupt removes the scratch dir" "0" "$(ls -d "$D14"/*restack* 2>/dev/null | wc -l | tr -d ' ')"
+check "interrupt unregisters the scratch worktree" "0" "$(git -C "$D14/repo" worktree list | grep -c -- '-restack-' || true)"
+check "interrupt releases member and stack locks" "0" "$(ls "$S14/repos/test__chain/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
 echo "stack-restack: not-ready and out-of-scope chains are refused"
 
 D11="$T/scope"; mkrepo "$D11"
