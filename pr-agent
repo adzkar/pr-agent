@@ -2175,7 +2175,9 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
 
   # step 2: pre-merge verification — before any merge action, never before the restack itself
   if [ "$(map_get "$bottom" stack_phase)" != "merging" ] && [ "$(map_get "$bottom" stack_phase)" != "verifying" ]; then
-    if [ "$mode" = "manual" ]; then refresh_prs 0 >/dev/null 2>&1 || true; fi
+    # a just-finished restack may have rewritten the remote heads — the merge pin must come
+    # from a post-restack cache in watch mode too, not only in manual runs
+    refresh_prs 0 >/dev/null 2>&1 || true
     local gate m gv bad=''
     gate="$(chain_gate "$bottom" pre-merge)"
     for m in $(chain_members "$bottom"); do
