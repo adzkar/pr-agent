@@ -1289,6 +1289,7 @@ restack_release_locks() { # -> rmdir every lock recorded in RST_LOCKS, then clea
 }
 
 restack_trap_cleanup() { # EXIT trap for restack_run — remove the scratch worktree and release locks still recorded as ours
+  trap '' INT TERM 2>/dev/null || true   # cleanup runs to completion — a second signal can't re-enter or strand locks
   restack_cleanup "$RST_WT"
   restack_release_locks
   return 0
@@ -1308,10 +1309,13 @@ restack_worktree() { # bottom -> create a per-run detached scratch worktree besi
 }
 
 restack_cleanup() { # wt -> abort any in-progress rebase/merge and remove the scratch worktree
-  [ -n "${1:-}" ] && [ -d "$1" ] || return 0
-  git -C "$1" rebase --abort >/dev/null 2>&1 || true
-  git -C "$1" merge --abort >/dev/null 2>&1 || true
-  git -C "$(repo_dir)" worktree remove --force "$1" >/dev/null 2>&1 || rm -rf "$1" 2>/dev/null || true
+  if [ -n "${1:-}" ] && [ -d "$1" ]; then
+    git -C "$1" rebase --abort >/dev/null 2>&1 || true
+    git -C "$1" merge --abort >/dev/null 2>&1 || true
+    git -C "$(repo_dir)" worktree remove --force "$1" >/dev/null 2>&1 || rm -rf "$1" 2>/dev/null || true
+  fi
+  if [ -n "${1:-}" ] && [ "${RST_WT:-}" = "$1" ] && [ ! -d "$1" ]; then RST_WT=''; fi
+  return 0
 }
 
 restack_plan() { # chain-id -> plan rows: branch \x1f orig-sha \x1f parent-orig-sha \x1f cutoff-sha \x1f d0 ; rc 0 ok / 2 stale cache / 1 error

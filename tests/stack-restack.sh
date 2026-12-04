@@ -323,6 +323,13 @@ sed -n '/^restack_worktree()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_plan()/
         /^targets()/,/^}/p;/^me()/,/^}/p;/^repo_dir()/,/^}/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
         /^map_init()/,/^}/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
   pr-agent >"$T/funcs.sh"
+cat >>"$T/funcs.sh" <<'EOF'
+restack_cleanup_probe() { # wt -> clean wt with RST_WT published, print the post-cleanup global
+  RST_WT="$1"
+  restack_cleanup "$1"
+  printf '%s' "$RST_WT"
+}
+EOF
 cat >"$T/run.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -364,7 +371,8 @@ check "remote feat/b unmoved by failed batch" "$pre_b7" "$(git -C "$D7/repo" rev
 rc7m=0; "$T/run.sh" "$sd7" restack_push "$wt7" merge "$rows7" >/dev/null 2>&1 || rc7m=$?
 check "merge-mode push never forces non-ff"  "1" "$rc7m"
 check "merge-mode rejection also unmoved"    "$pre_a7" "$(git -C "$D7/repo" rev-parse origin/feat/a)"
-"$T/run.sh" "$sd7" restack_cleanup "$wt7"
+cleared7="$("$T/run.sh" "$sd7" restack_cleanup_probe "$wt7")"
+check "cleanup clears the published scratch global" "" "$cleared7"
 check "cleanup removes the scratch dir" "0" "$([ -d "$wt7" ] && echo 1 || echo 0)"
 check "cleanup unregisters the worktree" "0" "$(git -C "$D7/repo" worktree list | grep -c -- '-restack-' || true)"
 
@@ -458,11 +466,19 @@ FIX14="$T/ifix.jsonl"; fix2 "$D14/repo" "$FIX14"
 real_git="$(command -v git)"
 cat >"$G14/git" <<EOF
 #!/usr/bin/env bash
-is_rebase=0
-for a in "\$@"; do [ "\$a" = rebase ] && is_rebase=1; done
+is_rebase=0 is_worktree_remove=0 prev=''
+for a in "\$@"; do
+  [ "\$a" = rebase ] && is_rebase=1
+  [ "\$prev" = worktree ] && [ "\$a" = remove ] && is_worktree_remove=1
+  prev="\$a"
+done
 if [ "\$is_rebase" = 1 ] && [ ! -f "$T/rebase-entered" ]; then
   echo entered >"$T/rebase-entered"
   sleep 30
+fi
+if [ "\$is_worktree_remove" = 1 ] && [ ! -f "$T/cleanup-entered" ]; then
+  echo entered >"$T/cleanup-entered"
+  sleep 3
 fi
 exec "$real_git" "\$@"
 EOF
@@ -475,6 +491,8 @@ import sys
 import time
 
 state, ghdir, fixfile, marker, outfile, rcfile = sys.argv[1:7]
+cleanup_marker = sys.argv[7] if len(sys.argv) > 7 else ""
+second_sent = sys.argv[8] if len(sys.argv) > 8 else ""
 env = os.environ.copy()
 env.update({
     "PR_AGENT_STATE_DIR": state,
@@ -499,6 +517,20 @@ with open(outfile, "wb") as outf:
             os.killpg(proc.pid, signal.SIGINT)
         except ProcessLookupError:
             pass
+    if cleanup_marker:
+        deadline = time.time() + 4
+        while time.time() < deadline and not os.path.exists(cleanup_marker):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        if proc.poll() is None and os.path.exists(cleanup_marker):
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+                if second_sent:
+                    with open(second_sent, "w") as sent:
+                        sent.write("sent")
+            except ProcessLookupError:
+                pass
     try:
         rc = proc.wait(timeout=8)
     except subprocess.TimeoutExpired:
@@ -512,9 +544,11 @@ with open(outfile, "wb") as outf:
 open(rcfile, "w").write(str(rc))
 raise SystemExit(0 if os.path.exists(marker) else 3)
 PY
-python3 "$T/run_interrupt.py" "$S14" "$G14" "$FIX14" "$T/rebase-entered" "$T/int.out" "$T/int.rc" || true
+python3 "$T/run_interrupt.py" "$S14" "$G14" "$FIX14" "$T/rebase-entered" "$T/int.out" "$T/int.rc" "$T/cleanup-entered" "$T/second-int-sent" || true
 intrc="$(cat "$T/int.rc" 2>/dev/null || echo missing)"
 check "interrupt fixture reached rebase" "1" "$([ -f "$T/rebase-entered" ] && echo 1 || echo 0)"
+check "interrupt cleanup reached worktree removal" "1" "$([ -f "$T/cleanup-entered" ] && echo 1 || echo 0)"
+check "second interrupt sent during cleanup" "1" "$([ -f "$T/second-int-sent" ] && echo 1 || echo 0)"
 check "interrupted apply exits through INT conversion" "130" "$intrc"
 check "interrupt removes the scratch dir" "0" "$(ls -d "$D14"/*restack* 2>/dev/null | wc -l | tr -d ' ')"
 check "interrupt unregisters the scratch worktree" "0" "$(git -C "$D14/repo" worktree list | grep -c -- '-restack-' || true)"
