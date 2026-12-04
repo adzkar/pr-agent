@@ -362,6 +362,30 @@ seed "$W18" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_rest
 out="$(GH_SHIM_MERGE_FAIL=1 run_apply "$W18" "$FIX18")"
 check_in "refreshed caps hard-refuse halts immediately" "$out" "merge refused for #19"
 
+echo "stack-merge: tip merged by hand before first apply skips the retarget mutation"
+
+W19="$(mkworld w19)"
+FIX19="$T/fix19.jsonl"; fix3 "$FIX19"
+seed "$W19" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+flip "$W19" 19   # the user merged the tip by hand since the gate ran
+( sleep 3; flip "$W19" 10 11 ) &
+out="$(run_apply "$W19" "$FIX19")"
+check "no edit mutation for hand-merged tip" "0" "$(countf '^edit' "$W19/mutations.log")"
+check_in "hand-merged tip goes straight to verify" "$out" "merged — verifying cascade"
+check_in "hand-merged cascade completes"           "$out" "chain #10 complete"
+
+echo "stack-merge: tip closed by hand halts truthfully with no mutation and nothing persisted"
+
+W20="$(mkworld w20)"
+FIX20="$T/fix20.jsonl"; fix3 "$FIX20"
+seed "$W20" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+echo CLOSED >"$W20/pstate/19"
+out="$(run_apply "$W20" "$FIX20")"
+check_in "truthful closed halt"      "$out" "#19 was closed without merging"
+check_not_in "no false retarget diagnosis" "$out" "could not retarget"
+check "no edit mutation for closed tip"    "0" "$(countf '^edit' "$W20/mutations.log")"
+check "closed tip persists nothing"        "restacked" "$(python3 -c "import json;print(json.load(open('$W20/state/repos/test__chain/map.json'))['prs']['10'].get('stack_phase',''))")"
+
 jobs -p 2>/dev/null | while read -r j; do kill "$j" 2>/dev/null || true; done
 
 echo

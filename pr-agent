@@ -1763,7 +1763,7 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
   # Retargeting is exactly one edit — the tip only. In-flight state is persisted BEFORE the edit so
   # a crash mid-flight still resumes from stack_members. --match-head-commit pins the reviewed sha.
   local id="$1" mode="$2" bottom="$1"
-  local members='' tip tipsha origbase base phase
+  local members='' tip tipsha origbase base phase firstentry=1
   base="$(default_base)"
   phase="$(map_get "$bottom" stack_phase)"
   case "$phase" in
@@ -1772,38 +1772,35 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
   esac
   [ -n "$members" ] || members="$(chain_members "$id")"
 
-  if [ "$phase" != "merging" ] && [ "$phase" != "verifying" ]; then
-    # first entry: capture the live tip sha + base, persist, then retarget
-    tip="$(printf '%s' "$members" | awk '{print $NF}')"
-    tipsha="$(pr_info "$tip" head)"
-    origbase="$(pr_info "$tip" base)"
-    [ -n "$tipsha" ] || { echo "  merge halted: tip #$tip head unknown — cache stale"; return 1; }
-    map_set "$bottom" stack_members "$members"
-    map_set "$bottom" stack_tip_pr "$tip"
-    map_set "$bottom" stack_tip_sha "$tipsha"
-    map_set "$bottom" stack_orig_tip_base "$origbase"
-    map_set "$bottom" stack_merge_style_used tip
-    map_set "$bottom" stack_phase merging
-    if [ "$origbase" != "$base" ]; then
-      if ! gh pr edit "$tip" --repo "$(repo)" --base "$base" >/dev/null 2>&1; then
-        echo "  merge halted: could not retarget #$tip to $base"
-        return 1
-      fi
-      echo "  merge: retargeted #$tip → $base"
-    else
-      echo "  merge: tip #$tip already targets $base"
-    fi
-  else
+  if [ "$phase" = "merging" ] || [ "$phase" = "verifying" ]; then
+    firstentry=''
     tip="$(map_get "$bottom" stack_tip_pr)"
     [ -n "$tip" ] || tip="$(printf '%s' "$members" | awk '{print $NF}')"
     tipsha="$(map_get "$bottom" stack_tip_sha)"
     origbase="$(map_get "$bottom" stack_orig_tip_base)"
+  else
+    # first entry: capture the live tip sha + base — nothing is persisted or mutated yet
+    tip="$(printf '%s' "$members" | awk '{print $NF}')"
+    tipsha="$(pr_info "$tip" head)"
+    origbase="$(pr_info "$tip" base)"
+    [ -n "$tipsha" ] || { echo "  merge halted: tip #$tip head unknown — cache stale"; return 1; }
   fi
 
-  # check live tip state before any further mutation — on resume it may already have landed
+  # live-state check before ANY mutation — a tip merged or closed by hand since the pre-merge
+  # gate ran must surface truthfully; retargeting it would fail the edit and misreport the halt
+  # as a retarget error. On first entry nothing is persisted yet either, so a closed tip simply
+  # rediscovers as a broken chain on the next report.
   local mstate
   mstate="$(pr_live_state "$tip")"
   if [ "$mstate" = "MERGED" ]; then
+    if [ -n "$firstentry" ]; then
+      # verification reconstructs the chain from stack_members — persist before transitioning
+      map_set "$bottom" stack_members "$members"
+      map_set "$bottom" stack_tip_pr "$tip"
+      map_set "$bottom" stack_tip_sha "$tipsha"
+      map_set "$bottom" stack_orig_tip_base "$origbase"
+      map_set "$bottom" stack_merge_style_used tip
+    fi
     map_set "$bottom" stack_phase verifying
     map_set "$bottom" stack_verify_started_at "$(date +%s)"
     echo "  merge: #$tip merged — verifying cascade"
@@ -1819,23 +1816,34 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
     return 2
   fi
 
-  # on resume, confirm the tip actually targets the default base — a failed gh pr edit on the
-  # prior run leaves stack_phase=merging with the tip still pointing at its intermediate base
-  if [ "$phase" = "merging" ] || [ "$phase" = "verifying" ]; then
-    local curbase
-    curbase="$(pr_live_base "$tip")"
-    if [ -z "$curbase" ]; then
+  # the tip is confirmed OPEN — persist the in-flight topology, then perform the single retarget.
+  # First entry uses the captured base; resume re-reads the live base because a failed gh pr edit
+  # on the prior run leaves stack_phase=merging with the tip still on its intermediate base.
+  local curb
+  if [ -n "$firstentry" ]; then
+    map_set "$bottom" stack_members "$members"
+    map_set "$bottom" stack_tip_pr "$tip"
+    map_set "$bottom" stack_tip_sha "$tipsha"
+    map_set "$bottom" stack_orig_tip_base "$origbase"
+    map_set "$bottom" stack_merge_style_used tip
+    map_set "$bottom" stack_phase merging
+    curb="$origbase"
+  else
+    curb="$(pr_live_base "$tip")"
+    if [ -z "$curb" ]; then
       [ "$mode" = "watch" ] && return 2
       echo "  merge: could not read #$tip base — re-run 'pr-agent stack --apply' to retry"
       return 2
     fi
-    if [ "$curbase" != "$base" ]; then
-      if ! gh pr edit "$tip" --repo "$(repo)" --base "$base" >/dev/null 2>&1; then
-        echo "  merge halted: could not retarget #$tip to $base"
-        return 1
-      fi
-      echo "  merge: retargeted #$tip → $base"
+  fi
+  if [ "$curb" != "$base" ]; then
+    if ! gh pr edit "$tip" --repo "$(repo)" --base "$base" >/dev/null 2>&1; then
+      echo "  merge halted: could not retarget #$tip to $base"
+      return 1
     fi
+    echo "  merge: retargeted #$tip → $base"
+  elif [ -n "$firstentry" ]; then
+    echo "  merge: tip #$tip already targets $base"
   fi
 
   # mergeability regression after retargeting (CODEOWNERS/expanded diff) — halt with the unwind recipe
