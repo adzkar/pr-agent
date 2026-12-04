@@ -195,7 +195,7 @@ check_not_in "no auto attempt"         "$out" "auto-merge armed"
 check_in "direct merge used"           "$out" "direct merge accepted"
 check "zero auto calls"                "0"   "$(countf -- '--auto' "$W3/mutations.log")"
 
-echo "stack-merge: capability gate halts before any mutation"
+echo "stack-merge: capability gate parks before any mutation"
 
 W4="$(mkworld w4)"
 FIX4="$T/fix4.jsonl"; fix3 "$FIX4"
@@ -205,6 +205,12 @@ seed "$W4" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_resta
 out="$(run_apply "$W4" "$FIX4")"
 check_in "capability halt message"     "$out" "doesn't allow merge-commit merges"
 check "zero mutation calls"            "0"   "$(countf . "$W4/mutations.log")"
+check "gate park records merge_refused" "merge_refused" "$(python3 -c "import json;print(json.load(open('$W4/state/repos/test__chain/map.json'))['prs']['10'].get('stack_phase',''))")"
+check "gate park persists members"     "10 11 19" "$(python3 -c "import json;print(json.load(open('$W4/state/repos/test__chain/map.json'))['prs']['10'].get('stack_members',''))")"
+check "capability comment posted"      "1"   "$(countf comment "$W4/comments.log")"
+out="$(run_apply "$W4" "$FIX4")"
+check "capability comment deduplicated" "1"  "$(countf comment "$W4/comments.log")"
+check "re-run still zero mutations"    "0"   "$(countf . "$W4/mutations.log")"
 
 echo "stack-merge: approval regression halts before any merge call"
 
@@ -474,7 +480,18 @@ printf 'true\tfalse\n' >"$W18/caps"
 printf 'false\tfalse\n' >"$W18/caps_after_fail"
 seed "$W18" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
 out="$(GH_SHIM_MERGE_FAIL=1 run_apply "$W18" "$FIX18")"
-check_in "refreshed caps hard-refuse halts immediately" "$out" "merge refused for #19"
+check_in "refreshed caps hard-refuse parks immediately" "$out" "doesn't allow merge-commit merges"
+check "mid-flow hard refusal records merge_refused" "merge_refused" "$(python3 -c "import json;print(json.load(open('$W18/state/repos/test__chain/map.json'))['prs']['10'].get('stack_phase',''))")"
+check_not_in "hard refusal is not counted as transient" "$out" "counted refusals"
+
+echo "stack-merge: a stale negative capability cache never blocks a resume"
+
+# the park run caches amc=false; once the admin enables merge commits the resume must re-probe
+# fresh rather than re-parking off the stale cache for the rest of the TTL hour
+printf 'true\ttrue\n' >"$W18/caps"
+( sleep 3; flip "$W18" 10 11 19 ) &
+out="$(run_apply "$W18" "$FIX18")"
+check_in "resume after enabling merge commits completes" "$out" "chain #10 complete"
 
 echo "stack-merge: tip merged by hand before first apply skips the retarget mutation"
 

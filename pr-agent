@@ -1828,10 +1828,38 @@ merge_refusal_backoff() { # bottom key label -> rc 0 still retryable, 1 after ma
   return 1
 }
 
+merge_commits_allowed() { # -> 0 unless merge-commit merging is confirmed disallowed; a cached negative re-probes once so a stale cache never hard-refuses
+  local caps amc
+  caps="$(repo_merge_caps 2>/dev/null || true)"
+  amc="$(printf '%s' "$caps" | awk '{print $1}')"
+  if [ "$amc" = "false" ]; then
+    caps="$(repo_merge_caps refresh 2>/dev/null || true)"
+    amc="$(printf '%s' "$caps" | awk '{print $1}')"
+  fi
+  [ "$amc" != "false" ]   # an unreadable probe stays neutral — the merge attempt itself re-probes
+}
+
+merge_park_hard() { # bottom label -> park as merge_refused on a permanent capability refusal; one deduped comment + notify; rc 1
+  # Permanent refusals need no backoff counter: merge-commit capability is deterministic until the
+  # repo settings change, so the chain parks on the first confirmed refusal instead of spinning.
+  local bottom="$1" label="$2" body
+  map_set "$bottom" stack_phase merge_refused
+  echo "  merge blocked: $label — this repo doesn't allow merge-commit merges; stacked automation can't run here (squash/rebase merging breaks the cascade)"
+  echo "  enable merge-commit merging or resolve the chain manually, then re-run 'pr-agent stack --apply'"
+  if [ "$(map_get "$bottom" stack_merge_commented_key)" != "hard" ]; then
+    body="Stacked merge blocked: this repository doesn't allow merge-commit merges, and squash/rebase merging breaks the stacked cascade. Enable merge-commit merging in the repository settings or resolve the chain manually, then re-run \`pr-agent stack --apply\`."
+    gh pr comment "$bottom" --repo "$(repo)" --body "$body" >>"$LOG_FILE" 2>&1 || true
+    map_set "$bottom" stack_merge_commented_key hard
+  fi
+  notify "chain #$bottom" "Merge impossible in this repo — needs you"
+  return 1
+}
+
 merge_try_tip() { # tip sha -> rc 0 armed-or-merged, 1 retry-later, 2 hard refusal (merge commits disallowed)
   # auto-merge first when the repo allows it — GitHub owns the post-restack CI wait (D8);
   # a clean-status rejection (or any --auto failure) falls straight back to a direct merge attempt.
   local tip="$1" sha="$2" caps amc aam
+  merge_commits_allowed || return 2
   caps="$(repo_merge_caps)" || caps=''
   amc="$(printf '%s' "$caps" | awk '{print $1}')"
   aam="$(printf '%s' "$caps" | awk '{print $2}')"
@@ -1957,7 +1985,8 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
   merge_try_tip "$tip" "$tipsha" || trc=$?
   if [ "$trc" -eq 0 ]; then stack_merge_clear_refusals "$bottom"; fi
   if [ "$trc" -eq 2 ]; then
-    echo "  merge halted: merge refused for #$tip"
+    # permanent refusal — park instead of leaving phase=merging to re-fork every watch cycle
+    merge_park_hard "$bottom" "#$tip"
     return 1
   fi
   if [ "$trc" -eq 1 ]; then
@@ -1989,7 +2018,7 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
     if [ "$trc" -eq 1 ]; then
       trc=0; merge_try_tip "$tip" "$tipsha" >/dev/null 2>&1 || trc=$?
       if [ "$trc" -eq 2 ]; then
-        echo "  merge halted: merge refused for #$tip"
+        merge_park_hard "$bottom" "#$tip"
         return 1
       fi
     fi
@@ -2044,7 +2073,7 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
     merge_try_tip "$m" "$cursha" || rc=$?
     if [ "$rc" -eq 0 ]; then stack_merge_clear_refusals "$bottom"; fi
     if [ "$rc" -eq 2 ]; then
-      echo "  merge halted: merge refused for #$m"
+      merge_park_hard "$bottom" "#$m"
       return 1
     fi
     if [ "$rc" -ne 0 ]; then
@@ -2066,7 +2095,7 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
       if [ "$rc" -ne 0 ]; then
         rc=0; merge_try_tip "$m" "$cursha" >/dev/null 2>&1 || rc=$?
         if [ "$rc" -eq 2 ]; then
-          echo "  merge halted: merge refused for #$m"
+          merge_park_hard "$bottom" "#$m"
           return 1
         fi
       fi
@@ -2212,11 +2241,11 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
       echo "  merge halted: containment no longer holds — concurrent push?"
       return 1
     fi
-    local caps amc
-    caps="$(repo_merge_caps)" || caps=''
-    amc="$(printf '%s' "$caps" | awk '{print $1}')"
-    if [ "$amc" = "false" ]; then
-      echo "  merge halted: this repo doesn't allow merge-commit merges; stacked automation can't run here (squash/rebase merging breaks the cascade)"
+    if ! merge_commits_allowed; then
+      # permanent refusal surfaces before any mutation — persist the topology so the park freezes
+      # the chain out of rediscovery instead of re-forking this same halt every watch cycle
+      map_set "$bottom" stack_members "$(chain_members "$bottom")"
+      merge_park_hard "$bottom" "chain #$bottom"
       return 1
     fi
   fi
