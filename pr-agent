@@ -1078,10 +1078,10 @@ chain_rows() { # -> \x1f rows from the prs cache: number, branch, base, head, st
          | join("\u001f")' "$PRS_CACHE" 2>/dev/null || true
 }
 
-chain_inflight() { # -> rows: bottom \x1f members for chains in merging|verifying phase (read-only map scan)
+chain_inflight() { # -> rows: bottom \x1f members for chains in merging|verifying|merge_blocked phase (read-only map scan)
   [ -f "$MAP_FILE" ] || return 0
   jq -r '(.prs // {}) | to_entries[]
-         | select((.value.stack_phase // "") == "merging" or (.value.stack_phase // "") == "verifying")
+         | select((.value.stack_phase // "") == "merging" or (.value.stack_phase // "") == "verifying" or (.value.stack_phase // "") == "merge_blocked")
          | select((.value.stack_members // "") != "")
          | "\(.key)\u001f\(.value.stack_members)"' "$MAP_FILE" 2>/dev/null || true
 }
@@ -1711,12 +1711,15 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
   return 0
 }
 
-repo_merge_caps() { # [refresh] -> "allow_merge_commit allow_auto_merge" from one gh api call, cached in $STATE_DIR/merge_caps (re-probed on demand)
-  if [ "${1:-}" != "refresh" ] && [ -f "$STATE_DIR/merge_caps" ]; then cat "$STATE_DIR/merge_caps"; return 0; fi
+repo_merge_caps() { # [refresh] -> "allow_merge_commit allow_auto_merge" from one gh api call, cached in $STATE_DIR/merge_caps (1h TTL; re-probed on demand)
+  local f="$STATE_DIR/merge_caps"
+  if [ "${1:-}" != "refresh" ] && [ -f "$f" ] && [ $(( $(date +%s) - $(stat -f %m "$f") )) -lt 3600 ]; then
+    cat "$f"; return 0
+  fi
   local caps
   caps="$(gh api "repos/$(repo)" --jq '[.allow_merge_commit, .allow_auto_merge] | @tsv' 2>/dev/null || true)"
   [ -n "$caps" ] || return 1
-  printf '%s\n' "$caps" >"$STATE_DIR/merge_caps"
+  printf '%s\n' "$caps" >"$f"
   printf '%s\n' "$caps"
 }
 
@@ -1724,44 +1727,54 @@ pr_live_state() { # pr -> state from a fresh gh pr view (MERGED/OPEN/CLOSED), em
   gh pr view "$1" --repo "$(repo)" --json state -q .state 2>/dev/null || true
 }
 
-merge_try_tip() { # tip sha -> rc 0 armed-or-merged, 1 retry-later, 2 hard refusal
+pr_live_base() { # pr -> baseRefName from a fresh gh pr view, empty on error
+  gh pr view "$1" --repo "$(repo)" --json baseRefName -q .baseRefName 2>/dev/null || true
+}
+
+merge_try_tip() { # tip sha -> rc 0 armed-or-merged, 1 retry-later, 2 hard refusal (merge commits disallowed)
   # auto-merge first when the repo allows it — GitHub owns the post-restack CI wait (D8);
   # a clean-status rejection (or any --auto failure) falls straight back to a direct merge attempt.
   local tip="$1" sha="$2" caps amc aam
   caps="$(repo_merge_caps)" || caps=''
   amc="$(printf '%s' "$caps" | awk '{print $1}')"
   aam="$(printf '%s' "$caps" | awk '{print $2}')"
+  [ "$amc" = "false" ] && return 2
   if [ "$aam" = "true" ]; then
     if gh pr merge "$tip" --repo "$(repo)" --match-head-commit "$sha" --auto --merge >/dev/null 2>&1; then
       echo "  merge: auto-merge armed — waiting for checks …"
       return 0
     fi
-    repo_merge_caps refresh >/dev/null 2>&1 || true   # an errored merge attempt re-probes capabilities
+    caps="$(repo_merge_caps refresh 2>/dev/null || true)"   # an errored merge attempt re-probes capabilities
+    amc="$(printf '%s' "$caps" | awk '{print $1}')"
+    [ "$amc" = "false" ] && return 2
     echo "  merge: auto-merge unavailable — trying direct merge"
   fi
   if gh pr merge "$tip" --repo "$(repo)" --match-head-commit "$sha" --merge >/dev/null 2>&1; then
     echo "  merge: direct merge accepted"
     return 0
   fi
-  repo_merge_caps refresh >/dev/null 2>&1 || true   # an errored merge attempt re-probes capabilities
+  caps="$(repo_merge_caps refresh 2>/dev/null || true)"     # an errored merge attempt re-probes capabilities
+  amc="$(printf '%s' "$caps" | awk '{print $1}')"
+  [ "$amc" = "false" ] && return 2
   return 1
 }
 
 merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 done-or-progressing, 1 halt, 2 retry-later
   # Retargeting is exactly one edit — the tip only. In-flight state is persisted BEFORE the edit so
   # a crash mid-flight still resumes from stack_members. --match-head-commit pins the reviewed sha.
-  local id="$1" mode="$2" bottom="$1" us=$'\x1f'
-  local members tip tipsha origbase base phase
-  members="$(map_get "$bottom" stack_members)"
-  if [ -z "$members" ]; then members="$(chain_members "$id")"; fi
-  tip="$(printf '%s' "$members" | awk '{print $NF}')"
-  tipsha="$(map_get "$bottom" stack_tip_sha)"
-  origbase="$(map_get "$bottom" stack_orig_tip_base)"
+  local id="$1" mode="$2" bottom="$1"
+  local members='' tip tipsha origbase base phase
   base="$(default_base)"
   phase="$(map_get "$bottom" stack_phase)"
+  case "$phase" in
+    merging|verifying|merge_blocked)
+      members="$(map_get "$bottom" stack_members)" ;;
+  esac
+  [ -n "$members" ] || members="$(chain_members "$id")"
 
   if [ "$phase" != "merging" ] && [ "$phase" != "verifying" ]; then
     # first entry: capture the live tip sha + base, persist, then retarget
+    tip="$(printf '%s' "$members" | awk '{print $NF}')"
     tipsha="$(pr_info "$tip" head)"
     origbase="$(pr_info "$tip" base)"
     [ -n "$tipsha" ] || { echo "  merge halted: tip #$tip head unknown — cache stale"; return 1; }
@@ -1783,9 +1796,11 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
   else
     tip="$(map_get "$bottom" stack_tip_pr)"
     [ -n "$tip" ] || tip="$(printf '%s' "$members" | awk '{print $NF}')"
+    tipsha="$(map_get "$bottom" stack_tip_sha)"
+    origbase="$(map_get "$bottom" stack_orig_tip_base)"
   fi
 
-  # mergeability regression after retargeting (CODEOWNERS/expanded diff) — halt with the unwind recipe
+  # check live tip state before any further mutation — on resume it may already have landed
   local mstate
   mstate="$(pr_live_state "$tip")"
   if [ "$mstate" = "MERGED" ]; then
@@ -1794,6 +1809,36 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
     echo "  merge: #$tip merged — verifying cascade"
     return 0
   fi
+  if [ "$mstate" = "CLOSED" ]; then
+    echo "  merge halted: #$tip was closed without merging"
+    return 1
+  fi
+  if [ -z "$mstate" ]; then
+    [ "$mode" = "watch" ] && return 2
+    echo "  merge: could not read #$tip state — re-run 'pr-agent stack --apply' to retry"
+    return 2
+  fi
+
+  # on resume, confirm the tip actually targets the default base — a failed gh pr edit on the
+  # prior run leaves stack_phase=merging with the tip still pointing at its intermediate base
+  if [ "$phase" = "merging" ] || [ "$phase" = "verifying" ]; then
+    local curbase
+    curbase="$(pr_live_base "$tip")"
+    if [ -z "$curbase" ]; then
+      [ "$mode" = "watch" ] && return 2
+      echo "  merge: could not read #$tip base — re-run 'pr-agent stack --apply' to retry"
+      return 2
+    fi
+    if [ "$curbase" != "$base" ]; then
+      if ! gh pr edit "$tip" --repo "$(repo)" --base "$base" >/dev/null 2>&1; then
+        echo "  merge halted: could not retarget #$tip to $base"
+        return 1
+      fi
+      echo "  merge: retargeted #$tip → $base"
+    fi
+  fi
+
+  # mergeability regression after retargeting (CODEOWNERS/expanded diff) — halt with the unwind recipe
   refresh_prs 0 >/dev/null 2>&1 || true
   local tipmergeable
   tipmergeable="$(pr_info "$tip" mergeable)"
@@ -1833,7 +1878,11 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
       return 1
     fi
     if [ "$trc" -eq 1 ]; then
-      merge_try_tip "$tip" "$tipsha" >/dev/null 2>&1 && trc=0
+      trc=0; merge_try_tip "$tip" "$tipsha" >/dev/null 2>&1 || trc=$?
+      if [ "$trc" -eq 2 ]; then
+        echo "  merge halted: merge refused for #$tip"
+        return 1
+      fi
     fi
     sleep 5
   done
@@ -1842,24 +1891,39 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
 }
 
 merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge driver; rc like merge_tip
-  local id="$1" mode="$2" bottom="$1" base m ms cur cursha rc=0
+  local id="$1" mode="$2" bottom="$1" base m ms cursha curb rc=0 phase
   base="$(default_base)"
-  local members; members="$(map_get "$bottom" stack_members)"
+  phase="$(map_get "$bottom" stack_phase)"
+  local members=''
+  case "$phase" in
+    merging|verifying|merge_blocked)
+      members="$(map_get "$bottom" stack_members)" ;;
+  esac
   [ -n "$members" ] || members="$(chain_members "$id")"
   map_set "$bottom" stack_members "$members"
   map_set "$bottom" stack_merge_style_used sequential
+  map_set "$bottom" stack_phase merging
   for m in $members; do
     ms="$(pr_live_state "$m")"
     [ "$ms" = "MERGED" ] && continue
+    if [ -z "$ms" ]; then
+      [ "$mode" = "watch" ] && return 2
+      echo "  merge: could not read #$m state — re-run 'pr-agent stack --apply' to retry"
+      return 2
+    fi
     if [ "$ms" != "OPEN" ]; then
       echo "  merge halted: member #$m is $ms — chain diverged"
       return 1
     fi
-    cur="$m"
     cursha="$(pr_info "$m" head)"
     [ -n "$cursha" ] || { echo "  merge halted: member #$m head unknown — cache stale"; return 1; }
-    local curb
-    curb="$(pr_info "$m" base)"
+    curb="$(pr_live_base "$m")"
+    [ -n "$curb" ] || curb="$(pr_info "$m" base)"
+    if [ -z "$curb" ]; then
+      [ "$mode" = "watch" ] && return 2
+      echo "  merge: could not read #$m base — re-run 'pr-agent stack --apply' to retry"
+      return 2
+    fi
     if [ "$curb" != "$base" ]; then
       if ! gh pr edit "$m" --repo "$(repo)" --base "$base" >/dev/null 2>&1; then
         echo "  merge halted: could not retarget #$m to $base"
@@ -1869,15 +1933,17 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
     fi
     rc=0
     merge_try_tip "$m" "$cursha" || rc=$?
+    if [ "$rc" -eq 2 ]; then
+      echo "  merge halted: merge refused for #$m"
+      return 1
+    fi
     if [ "$rc" -ne 0 ]; then
       [ "$mode" = "watch" ] && return 2
       echo "  merge: waiting for #$m …"
     fi
     if [ "$mode" = "watch" ]; then
-      map_set "$bottom" stack_phase merging
       return 2
     fi
-    map_set "$bottom" stack_phase merging
     local deadline=$(( $(date +%s) + 600 )) st
     while [ "$(date +%s)" -lt "$deadline" ]; do
       st="$(pr_live_state "$m")"
@@ -1886,12 +1952,22 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
         echo "  merge halted: #$m closed without merging"
         return 1
       fi
-      if [ "$rc" -ne 0 ]; then merge_try_tip "$m" "$cursha" >/dev/null 2>&1 && rc=0; fi
+      if [ "$rc" -ne 0 ]; then
+        rc=0; merge_try_tip "$m" "$cursha" >/dev/null 2>&1 || rc=$?
+        if [ "$rc" -eq 2 ]; then
+          echo "  merge halted: merge refused for #$m"
+          return 1
+        fi
+      fi
       sleep 5
     done
     st="$(pr_live_state "$m")"
     if [ "$st" != "MERGED" ]; then
-      echo "  merge: timed out on #$m — if the repo requires up-to-date branches, sequential style can't proceed"
+      if [ -z "$st" ]; then
+        echo "  merge: timed out reading #$m state — re-run 'pr-agent stack --apply' to resume"
+      else
+        echo "  merge: timed out on #$m — if the repo requires up-to-date branches, sequential style can't proceed"
+      fi
       return 2
     fi
     echo "  merge: #$m merged"
@@ -1901,26 +1977,32 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
   return 0
 }
 
-merge_verify_cascade() { # chain-id mode -> verify persisted members reached MERGED; rc 0 all merged, 1 strays (merge_blocked), 2 still waiting
-  local id="$1" mode="$2" bottom="$1" members m st allm=1 strays='' started now elapsed
-  members="$(map_get "$bottom" stack_members)"
+merge_verify_cascade() { # chain-id mode -> verify persisted members reached MERGED; rc 0 all merged, 1 strays (merge_blocked), 2 still waiting/indeterminate
+  local id="$1" mode="$2" bottom="$1" phase members='' m st allm=1 strays='' unknown='' started now elapsed
+  phase="$(map_get "$bottom" stack_phase)"
+  case "$phase" in
+    merging|verifying|merge_blocked)
+      members="$(map_get "$bottom" stack_members)" ;;
+  esac
   [ -n "$members" ] || members="$(chain_members "$id")"
   started="$(map_num "$bottom" stack_verify_started_at)"
   now="$(date +%s)"; elapsed=$(( now - started ))
   local deadline=120
-  [ "$mode" = "manual" ] && deadline=120
   while :; do
-    allm=1; strays=''
+    allm=1; strays=''; unknown=''
     for m in $members; do
       st="$(pr_live_state "$m")"
-      if [ "$st" != "MERGED" ]; then allm=0; strays+="$m "; fi
+      if [ -z "$st" ]; then
+        allm=0; unknown+="$m "
+      elif [ "$st" != "MERGED" ]; then
+        allm=0; strays+="$m "
+      fi
     done
     [ "$allm" -eq 1 ] && break
     [ "$mode" = "watch" ] && break          # one check per cycle — never sleep in the watcher
     [ "$elapsed" -ge "$deadline" ] && break
     sleep 5
     now="$(date +%s)"; elapsed=$(( now - started ))
-    [ "$mode" = "manual" ] && [ "$elapsed" -ge "$deadline" ] && break
   done
   if [ "$allm" -eq 1 ]; then
     map_set "$bottom" stack_phase merged
@@ -1933,8 +2015,15 @@ merge_verify_cascade() { # chain-id mode -> verify persisted members reached MER
     notify "chain #$bottom" "All $nmem members merged into $(default_base)"
     return 0
   fi
+  if [ -z "$strays" ]; then
+    # every non-MERGED member was a gh read failure, not a confirmed open stray — never record
+    # merge_blocked or post a containment warning on an outage
+    [ "$mode" = "watch" ] && return 2
+    echo "  cascade verification inconclusive: could not read state for member(s): ${unknown% } — re-run 'pr-agent stack --apply' to retry"
+    return 2
+  fi
   # still open at the bound — surface loudly with the diagnosis; never auto-close or force
-  if [ "$mode" = "watch" ] && [ "$elapsed" -lt 120 ]; then
+  if [ "$mode" = "watch" ] && [ "$elapsed" -lt "$deadline" ]; then
     return 2   # within the watch cascade window — check again next cycle
   fi
   echo "  cascade incomplete: member(s) still open: $strays"
@@ -1942,7 +2031,9 @@ merge_verify_cascade() { # chain-id mode -> verify persisted members reached MER
   map_set "$bottom" stack_phase merge_blocked
   map_set "$bottom" stack_strays "$strays"
   if [ "$(map_get "$bottom" stack_commented_key)" != "$(map_get "$bottom" stack_key)" ]; then
-    gh pr comment "$bottom" --repo "$(repo)"       --body "Stacked merge incomplete: member(s) $strays are still open after the merge landed. Their heads may not be contained in the destination — each needs a manual merge or close decision. Re-run \`pr-agent stack --apply\` after resolving."       >>"$LOG_FILE" 2>&1 || true
+    gh pr comment "$bottom" --repo "$(repo)" \
+      --body "Stacked merge incomplete: member(s) $strays are still open after the merge landed. Their heads may not be contained in the destination — each needs a manual merge or close decision. Re-run \`pr-agent stack --apply\` after resolving." \
+      >>"$LOG_FILE" 2>&1 || true
     map_set "$bottom" stack_commented_key "$(map_get "$bottom" stack_key)"
   fi
   notify "chain #$bottom" "Merge blocked — needs you"
@@ -1968,15 +2059,15 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
     return "$vrc"
   fi
 
-  # step 1: restack unless already converged or mid-flight
+  # step 1: restack unless already converged for the current key or mid-flight
   case "$phase" in
     merging|verifying) ;;
-    restacked) ;;
     *)
-      rrc=0
-      restack_run "$bottom" || rrc=$?
-      if [ "$rrc" -ne 0 ]; then return "$rrc"; fi
-      ;;
+      if [ "$phase" != "restacked" ] || [ "$(map_get "$bottom" stack_restacked_key)" != "$(stack_key "$bottom")" ]; then
+        rrc=0
+        restack_run "$bottom" || rrc=$?
+        if [ "$rrc" -ne 0 ]; then return "$rrc"; fi
+      fi ;;
   esac
 
   # step 2: pre-merge verification — before any merge action, never before the restack itself
@@ -2080,14 +2171,16 @@ stack_print_chain() { # id members reason verbose -> print one chain's report bl
     detail="$(chain_containment "$id" || true)"
     echo "  containment: $detail"
     if [ "$ready" = "1" ]; then
-      echo "  merge style: tip (default) — run 'pr-agent stack --apply' to restack + merge"
+      local style_note=''
+      [ "$SRC_STACK_STYLE" = "default" ] && style_note=' (default)'
+      echo "  merge style: ${STACK_STYLE}${style_note} — run 'pr-agent stack --apply' to restack + merge"
     fi
     if [ -n "$verbose" ]; then echo "  key: $(stack_key "$id")"; fi
   fi
   echo
 }
 
-cmd_stack() { # [--apply [chain-id]] [-v] -> report stacked chains + readiness (restack/merge execution lands in later milestones)
+cmd_stack() { # [--apply [chain-id]] [-v] -> report stacked chains + readiness, or restack + merge with --apply
   need_repo
   local apply='' target='' verbose='' a
   for a in "$@"; do
@@ -2117,7 +2210,7 @@ cmd_stack() { # [--apply [chain-id]] [-v] -> report stacked chains + readiness (
     return 0
   fi
 
-  # --apply: restack every ready in-scope chain (or the targeted one); merge execution lands in #61
+  # --apply: restack + merge every ready in-scope chain (or the targeted one)
   local any=0 anyready=0 foundtarget=0 failrc=0 rrc=0 v nmem
   while IFS= read -r line; do
     [ -n "$line" ] || continue
@@ -4783,6 +4876,9 @@ case "${1:-}" in
              map_del "$1" stack_key; map_del "$1" stack_restacked_key; map_del "$1" stack_fail_key; map_del "$1" stack_fails
              map_del "$1" stack_blocked_key; map_del "$1" stack_commented_key; map_del "$1" stack_rebase_failed_key
              map_del "$1" stack_repair_blocked; map_del "$1" stack_phase
+             map_del "$1" stack_members; map_del "$1" stack_tip_pr; map_del "$1" stack_tip_sha
+             map_del "$1" stack_orig_tip_base; map_del "$1" stack_merge_style_used
+             map_del "$1" stack_verify_started_at; map_del "$1" stack_merged_at; map_del "$1" stack_strays
              map_del "$1" worktree_blocked; map_del "$1" blocked_logged
              echo "PR #$1: session forgotten — the next round starts a fresh agent session" ;;
   reset-rounds) shift; need_real_pr "${1:-}"

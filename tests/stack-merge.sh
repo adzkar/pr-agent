@@ -48,7 +48,7 @@ git -C "$R" push -q origin main feat/a feat/b feat/c
 
 mkworld() { # name -> isolated state+shim world; prints the world dir
   local w="$T/$1"
-  mkdir -p "$w/state/repos/test__chain" "$w/gh" "$w/pstate"
+  mkdir -p "$w/state/repos/test__chain" "$w/gh" "$w/pstate" "$w/pbase"
   local sd="$w/state/repos/test__chain"
   echo "test/chain" >"$sd/repo"
   echo alice >"$sd/me"
@@ -70,17 +70,42 @@ case "$1/$2" in
       printf '%s\n' "${GH_STUB_LIST:-}"
     fi ;;
   pr/view)
-    cat "$W/pstate/$3" 2>/dev/null || echo OPEN ;;
+    case "$*" in
+      *baseRefName*)
+        [ "${GH_SHIM_VIEW_FAIL:-0}" = "1" ] && exit 1
+        cat "$W/pbase/$3" 2>/dev/null || echo main ;;
+      *)
+        [ "${GH_SHIM_VIEW_FAIL:-0}" = "1" ] && exit 1
+        if [ -f "$W/pstate/$3.fail" ]; then exit 1
+        elif [ -f "$W/pstate/$3" ]; then cat "$W/pstate/$3"
+        else echo OPEN; fi ;;
+    esac ;;
   pr/edit)
     echo "edit $*" >>"$W/mutations.log"
-    exit "${GH_SHIM_EDIT_FAIL:-0}" ;;
+    [ "${GH_SHIM_EDIT_FAIL:-0}" != "0" ] && exit "${GH_SHIM_EDIT_FAIL}"
+    prev=''
+    for arg in "$@"; do
+      if [ "$prev" = "--base" ]; then echo "$arg" >"$W/pbase/$3"; fi
+      prev="$arg"
+    done
+    exit 0 ;;
   pr/merge)
     echo "merge $*" >>"$W/mutations.log"
+    if [ -f "$W/record_phase_on_merge" ]; then
+      python3 -c "import json;print(json.load(open('$W/state/repos/test__chain/map.json'))['prs'].get('10',{}).get('stack_phase',''))" >"$W/phase_at_merge" 2>/dev/null || true
+    fi
     case "$*" in
       *--auto*) [ "${GH_SHIM_AUTO_FAIL:-0}" = "1" ] && exit 1 ;;
     esac
-    [ "${GH_SHIM_MERGE_FAIL:-0}" = "1" ] && exit 1
+    if [ "${GH_SHIM_MERGE_FAIL:-0}" = "1" ]; then
+      [ -f "$W/caps_after_fail" ] && cp "$W/caps_after_fail" "$W/caps"
+      exit 1
+    fi
     echo MERGED >"$W/pstate/$3"
+    if [ "${GH_SHIM_KILL_AFTER_MERGE:-}" = "$3" ]; then
+      kill -TERM "$PPID" 2>/dev/null || true
+      exit 143
+    fi
     exit 0 ;;
   pr/comment) echo "comment" >>"$W/comments.log" ;;
   api/*|api) cat "$W/caps" 2>/dev/null || printf 'true\ttrue\n' ;;
@@ -91,6 +116,7 @@ STUB
   chmod +x "$w/gh/gh"
   printf 'true\ttrue\n' >"$w/caps"
   for n in 10 11 19; do echo OPEN >"$w/pstate/$n"; done
+  echo main >"$w/pbase/10"; echo feat/a >"$w/pbase/11"; echo feat/b >"$w/pbase/19"
   printf '%s' "$w"
 }
 
@@ -243,6 +269,98 @@ check_in "config shows sequential"     "$outcfg" "sequential"
 outcfg2="$(env PR_AGENT_STATE_DIR="$W10/state" PR_AGENT_REPO=test/chain PR_AGENT_UPDATE_CHECK=0 \
     PATH="$W10/gh:$PATH" PR_AGENT_STACK_STYLE=bogus ./pr-agent config 2>/dev/null | grep -i 'stack_style\|notes' || true)"
 check_in "invalid enum falls back to tip" "$outcfg2" "tip"
+
+echo "stack-merge: failed retarget resumes and re-retargets before merging"
+
+W11="$(mkworld w11)"
+FIX11="$T/fix11.jsonl"; fix3 "$FIX11"
+seed "$W11" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+out="$(GH_SHIM_EDIT_FAIL=1 run_apply "$W11" "$FIX11")"
+check_in "failed retarget halts"        "$out" "could not retarget #19 to main"
+check "zero merges after failed edit"   "0"   "$(countf '^merge' "$W11/mutations.log")"
+check "tip base still feat/b"           "feat/b" "$(cat "$W11/pbase/19")"
+( sleep 3; flip "$W11" 10 11 ) &
+out="$(run_apply "$W11" "$FIX11")"
+check_in "resume retargets tip"         "$out" "merge: retargeted #19 → main"
+check "tip base updated to main"        "main" "$(cat "$W11/pbase/19")"
+check_in "resume completes after retry" "$out" "chain #10 complete"
+
+echo "stack-merge: sequential persists merging before first merge and resumes after kill"
+
+W12="$(mkworld w12)"
+FIX12="$T/fix12.jsonl"; fix3 "$FIX12"
+seed "$W12" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+touch "$W12/record_phase_on_merge"
+out="$(PR_AGENT_STACK_STYLE=sequential GH_SHIM_KILL_AFTER_MERGE=10 run_apply "$W12" "$FIX12")"
+check "phase already merging at first merge" "merging" "$(cat "$W12/phase_at_merge" 2>/dev/null || true)"
+check "member 10 landed remotely"            "MERGED"  "$(cat "$W12/pstate/10")"
+# re-run with member 10 gone from open PR list (it already merged on GitHub)
+FIX12B="$T/fix12b.jsonl"
+grep -v '"number":10' "$FIX12" >"$FIX12B"
+out="$(PR_AGENT_STACK_STYLE=sequential run_apply "$W12" "$FIX12B")"
+check_not_in "not rediscovered as orphan" "$out" "orphaned"
+check_in "sequential resume finishes"     "$out" "chain #10 complete"
+
+echo "stack-merge: reset clears all stack_* keys and non-inflight ignores stale stack_members"
+
+W13="$(mkworld w13)"
+FIX13="$T/fix13.jsonl"; fix3 "$FIX13"
+seed "$W13" '{"prs":{"10":{"stack_phase":"merged","stack_members":"10 11","stack_tip_pr":"11","stack_tip_sha":"deadbeef","stack_orig_tip_base":"feat/a","stack_merge_style_used":"tip","stack_verify_started_at":"123","stack_merged_at":"456","stack_strays":"11"}}}'
+env PR_AGENT_STATE_DIR="$W13/state" PR_AGENT_REPO=test/chain PR_AGENT_UPDATE_CHECK=0 \
+    PATH="$W13/gh:$PATH" ./pr-agent reset 10 >/dev/null 2>&1
+left="$(python3 -c "import json;d=json.load(open('$W13/state/repos/test__chain/map.json'))['prs'].get('10',{});print(' '.join(sorted(k for k in d if k.startswith('stack_'))))")"
+check "reset cleared all stack_* keys" "" "$left"
+
+W14="$(mkworld w14)"
+FIX14="$T/fix14.jsonl"; fix3 "$FIX14"
+seed "$W14" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k","stack_members":"10 11","stack_tip_pr":"11"}}}'
+( sleep 3; flip "$W14" 10 11 ) &
+out="$(run_apply "$W14" "$FIX14")"
+check "stale stack_members ignored — tip 19 retargeted" "1" "$(countf 'edit pr edit 19 --repo test/chain --base main' "$W14/mutations.log")"
+check_in "full 3-member chain completed" "$out" "all 3 members merged into main"
+
+echo "stack-merge: gh failure treated as indeterminate, not stray or diverged"
+
+W15="$(mkworld w15)"
+FIX15="$T/fix15.jsonl"; fix3 "$FIX15"
+python3 - <<PY
+import json
+d={"prs":{"10":{"stack_phase":"verifying","stack_key":"k","stack_members":"10 11 19","stack_tip_pr":"19","stack_tip_sha":"$(git -C "$R" rev-parse origin/feat/c)","stack_orig_tip_base":"feat/b","stack_verify_started_at":"$(( $(date +%s) - 300 ))"}}}
+json.dump(d, open("$W15/state/repos/test__chain/map.json","w"))
+PY
+flip "$W15" 19
+touch "$W15/pstate/10.fail" "$W15/pstate/11.fail"
+out="$(run_apply "$W15" "$FIX15")"
+check_in "outage reported inconclusive" "$out" "verification inconclusive"
+check "phase remains verifying"         "verifying" "$(python3 -c "import json;print(json.load(open('$W15/state/repos/test__chain/map.json'))['prs']['10'].get('stack_phase',''))")"
+check "zero false stray comments"       "0"   "$(countf comment "$W15/comments.log")"
+
+W16="$(mkworld w16)"
+FIX16="$T/fix16.jsonl"; fix3 "$FIX16"
+seed "$W16" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+touch "$W16/pstate/10.fail"
+out="$(PR_AGENT_STACK_STYLE=sequential run_apply "$W16" "$FIX16")"
+check_not_in "outage not misreported as diverged" "$out" "chain diverged"
+check_in "outage notes unreadable state"          "$out" "could not read #10 state"
+
+echo "stack-merge: stack report reflects STACK_STYLE and refreshed caps hard-refuse"
+
+W17="$(mkworld w17)"
+FIX17="$T/fix17.jsonl"; fix3 "$FIX17"
+outrep_def="$(env PR_AGENT_STATE_DIR="$W17/state" PR_AGENT_REPO=test/chain PR_AGENT_UPDATE_CHECK=0 \
+    GH_STUB_LIST="$(cat "$FIX17")" PATH="$W17/gh:$PATH" ./pr-agent stack 2>&1 || true)"
+check_in "report shows default tip style" "$outrep_def" "merge style: tip (default)"
+outrep_seq="$(env PR_AGENT_STATE_DIR="$W17/state" PR_AGENT_REPO=test/chain PR_AGENT_UPDATE_CHECK=0 \
+    GH_STUB_LIST="$(cat "$FIX17")" PATH="$W17/gh:$PATH" PR_AGENT_STACK_STYLE=sequential ./pr-agent stack 2>&1 || true)"
+check_in "report shows sequential style"  "$outrep_seq" "merge style: sequential —"
+
+W18="$(mkworld w18)"
+FIX18="$T/fix18.jsonl"; fix3 "$FIX18"
+printf 'true\tfalse\n' >"$W18/caps"
+printf 'false\tfalse\n' >"$W18/caps_after_fail"
+seed "$W18" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+out="$(GH_SHIM_MERGE_FAIL=1 run_apply "$W18" "$FIX18")"
+check_in "refreshed caps hard-refuse halts immediately" "$out" "merge refused for #19"
 
 jobs -p 2>/dev/null | while read -r j; do kill "$j" 2>/dev/null || true; done
 
