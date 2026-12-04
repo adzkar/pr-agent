@@ -4889,6 +4889,8 @@ case "${1:-}" in
              map_del "$1" sync_done_key; map_del "$1" sync_fail_key; map_set "$1" sync_fails 0; map_del "$1" sync_unblock
              map_del "$1" stack_key; map_del "$1" stack_restacked_key; map_del "$1" stack_fail_key; map_del "$1" stack_fails
              map_del "$1" stack_blocked_key; map_del "$1" stack_commented_key; map_del "$1" stack_rebase_failed_key
+             map_del "$1" stack_members; map_del "$1" stack_tip_pr; map_del "$1" stack_tip_sha; map_del "$1" stack_orig_tip_base
+             map_del "$1" stack_merge_style_used; map_del "$1" stack_verify_started_at; map_del "$1" stack_merged_at; map_del "$1" stack_strays
              map_del "$1" stack_repair_blocked; map_del "$1" stack_phase
              map_del "$1" worktree_blocked; map_del "$1" blocked_logged
              echo "PR #$1: session forgotten — the next round starts a fresh agent session" ;;

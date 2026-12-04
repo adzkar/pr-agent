@@ -276,12 +276,25 @@ import json
 d=json.load(open('$S6/repos/test__chain/map.json'))['prs']['10']
 print(1 if d.get('stack_blocked_key') and d['stack_blocked_key']==d.get('stack_key') else 0)")"
 # reset clears the stack keys (dispatch-level; gh stub answers pr view)
+python3 - <<PY
+import json
+p="$S6/repos/test__chain/map.json"
+d=json.load(open(p))
+e=d["prs"]["10"]
+for k in ("stack_key", "stack_restacked_key", "stack_fail_key", "stack_fails",
+          "stack_blocked_key", "stack_commented_key", "stack_rebase_failed_key",
+          "stack_members", "stack_tip_pr", "stack_tip_sha", "stack_orig_tip_base",
+          "stack_merge_style_used", "stack_verify_started_at", "stack_merged_at",
+          "stack_strays", "stack_repair_blocked", "stack_phase"):
+    e[k]="x"
+json.dump(d, open(p, "w"))
+PY
 env PR_AGENT_STATE_DIR="$S6" PR_AGENT_REPO=test/chain PR_AGENT_UPDATE_CHECK=0 \
     GH_STUB_LIST="$(cat "$FIX6")" PATH="$G6:$PATH" ./pr-agent reset 10 >/dev/null 2>&1 || true
-check "reset clears blocked key" "0" "$(python3 -c "
+check "reset clears all stack keys" "0" "$(python3 -c "
 import json
 d=json.load(open('$S6/repos/test__chain/map.json'))['prs']['10']
-print(1 if 'stack_blocked_key' in d or 'stack_fails' in d or 'stack_key' in d else 0)")"
+print(1 if any(k.startswith('stack_') for k in d) else 0)")"
 
 echo "stack-restack: atomic lease — a moved remote branch rejects the whole batch"
 
