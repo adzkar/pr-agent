@@ -21,8 +21,9 @@ us=$'\x1f'
 
 # --- extraction: the detection functions + the deps they call ----------------------
 sed -n '/^chain_rows()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
-        /^chain_row_field()/,/^}/p;/^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p
+        /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p
         /^chain_gate_verdict()/,/^}/p;/^chain_containment()/,/^}/p;/^stack_key()/,/^}/p
+        /^stack_print_chain()/,/^}/p
         /^targets()/,/^}/p;/^me()/,/^}/p;/^repo_dir()/,/^}/p;/^default_base()/,/^}/p
         /^base_sha()/,/^}/p;/^map_init()/,/^}/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
   pr-agent >"$T/funcs.sh"
@@ -266,6 +267,36 @@ check "all-mode scope: @all admits every member" \
   "$(printf "10${us}ok\n11${us}ok")" \
   "$(PR_AUTHOR_FILTER=@all "$T/run.sh" "$D" chain_gate 10)"
 
+echo "stack-detect: member table cache drift"
+
+D="$T/drift"; mkstate "$D" main "10 11 19"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 19 feat/c feat/b h19 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+cat >"$T/drift.sh" <<'EOF2'
+#!/usr/bin/env bash
+set -euo pipefail
+STATE_DIR="$1"
+PRS_CACHE="$STATE_DIR/prs.jsonl"
+PRS_EXTRA="$STATE_DIR/prs_extra.jsonl"
+MAP_FILE="$STATE_DIR/map.json"
+PR_AUTHOR_FILTER="${PR_AUTHOR_FILTER:-@me}"
+. "$2"
+chain_member_rows() { # test double: the middle member vanished after detection
+  local us=$'\x1f'
+  printf '10%sfeat/a%smain%sh10%spass\n' "$us" "$us" "$us" "$us"
+  printf '19%sfeat/c%sfeat/b%sh19%spass\n' "$us" "$us" "$us" "$us"
+}
+stack_print_chain 10 "10 11 19" "orphaned base feat/z" ""
+EOF2
+chmod +x "$T/drift.sh"
+out="$("$T/drift.sh" "$D" "$T/funcs.sh")"
+check_in "missing middle member renders as unknown" "$out" "#11 ?"
+check "missing middle member does not inherit the tip branch" "0" \
+  "$(printf '%s\n' "$out" | grep -cF '#11 feat/c' || true)"
+
 echo "stack-detect: containment against a scratch git repo"
 
 R="$T/repo"; RB="$T/remote.git"
@@ -323,6 +354,11 @@ check "stale detail"                  "unknown — stale cache / concurrent push
 echo "stack-detect: chain key stability"
 
 wcache
+git -C "$RB" update-ref -d refs/heads/feat/c
+rc=0; cout="$("$T/run.sh" "$D" chain_containment 10)" || rc=$?
+check "deleted member ref is indeterminate" "2" "$rc"
+check "deleted member ref detail" "unknown — origin/feat/c unfetchable" "$cout"
+git -C "$R" push -q origin feat/c
 k1="$("$T/run.sh" "$D" stack_key 10)"
 check "key stable across calls" "$k1" "$("$T/run.sh" "$D" stack_key 10)"
 check "key is a sha256 hex"     "1"   "$(printf '%s' "$k1" | grep -cE '^[0-9a-f]{64}$')"
@@ -397,6 +433,8 @@ exp="chain #10 (3 members) — ready
   containment: holds
   merge style: tip (default) — run 'pr-agent stack --apply' to restack + merge"
 check "golden: ready chain report" "$exp" "$out"
+check "unknown chain id explained" \
+  "no chain #11 — chain ids are bottom PR numbers" "$(run_stack 11)"
 
 # not-ready: mid loses approval
 cat >"$FIX" <<EOF2
