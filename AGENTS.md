@@ -369,11 +369,13 @@ the intent.
   fire inside the function and *do* see locals.
 - **Lock dirs and scratch worktrees acquired by a foreground command need
   process-level cleanup.** Record acquisitions in globals as they happen
-  (`RST_LOCKS`/`RST_WT`), convert INT/TERM into ordinary exits, and let the
-  EXIT trap rmdir only recorded locks plus remove the scratch worktree — a
+  (`RST_LOCKS`/`RST_WT`), convert INT/TERM into ordinary exits, mask those
+  signals inside the EXIT trap so a repeated signal cannot re-enter, and let
+  the trap rmdir only recorded locks plus remove the scratch worktree — a
   path captured with `wt="$(helper)"` must be republished to the global in
-  the parent shell. Reference implementation: `restack_run`; fixtures:
-  `tests/stack-restack.sh` contention/interruption checks.
+  the parent shell and cleared after successful cleanup. Reference
+  implementation: `restack_run`; fixtures: `tests/stack-restack.sh`
+  contention/interruption checks.
 - **A feature toggle must gate the read side, not just the writer.**
   `UPDATE_CHECK` originally only stopped `maybe_update_check` from refreshing
   `latest_release`, so a recorded pending update kept nagging forever. Gate
