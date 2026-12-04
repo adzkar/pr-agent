@@ -109,7 +109,9 @@ chains end-to-end:
    `--match-head-commit` pinning the reviewed sha. Auto-merge is armed when the repo allows it,
    with an immediate direct-merge fallback. The cascade is then verified: every member must reach
    MERGED. **Requires the repo to allow merge-commit merges** — squash/rebase merging breaks the
-   cascade, and such repos halt with an explanation.
+   cascade, so a repo without it is a permanent refusal: the chain parks in `merge_refused` (one
+   explanatory comment, automation stopped) until the setting changes and a manual `--apply`
+   re-runs — a stale cached capability never blocks the resume, it is re-probed fresh.
 3. **Resume** — everything is keyed and persisted before mutation, so re-running `--apply`
    after a halt picks up where it stopped rather than restarting.
 
@@ -117,7 +119,7 @@ Configuration:
 
 | Key | Values | Meaning |
 | --- | --- | --- |
-| `PR_AGENT_STACK_MERGE` | `off` (default) / `auto` | `auto` lets the watcher execute fully-ready chains and advance in-flight ones every poll cycle — off means zero behavior change. |
+| `PR_AGENT_STACK_MERGE` | `off` (default) / `auto` | `auto` lets the watcher execute fully-ready chains and advance in-flight ones every poll cycle — off means no watcher automation (manual `--apply` still executes chains end-to-end, and chain-owned members stay excluded from main-sync either way; see the caveats). |
 | `PR_AGENT_STACK_STYLE` | `tip` (default) / `sequential` | `tip` retargets just the tip PR and lets GitHub's cascade absorb the chain. `sequential` retargets and merges members bottom-up; on repos with "require branches to be up-to-date" protection, sequential halts after the first merge (each merge advances the base, making the next member out-of-date) — tip style doesn't hit this. |
 
 Caveats worth knowing:
@@ -135,6 +137,15 @@ Caveats worth knowing:
   manual `--apply` — no silent retry spin.
 - In the watcher, chains defer while any member has an agent running or a lock held, and a ready
   chain wins over `main-sync` on its bottom PR — no wasted sync sessions.
+- **Chain members are excluded from `main-sync` while the chain owns them.** Any member of a
+  chain with persisted in-flight (`merging`/`verifying`) or parked (`merge_blocked`/
+  `merge_refused`) state is skipped by sync in every mode, including `STACK_MERGE=off` — the
+  merge legs of a manual `--apply` run without holding member locks, so this scan is what keeps
+  a concurrent watcher from merging `origin/<base>` into a member mid-cascade and breaking the
+  head pin. Skips are printed in `sync` report/apply output. Resume the chain with
+  `pr-agent stack --apply`; if the state is stranded (interrupted run you don't intend to
+  finish), `pr-agent reset <bottom-pr>` clears it and sync coverage resumes. If you never run
+  the stack commands, no such state exists and sync behavior is unchanged.
 
 ## The dashboard
 
