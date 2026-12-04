@@ -117,6 +117,48 @@ out="$(run_apply "$S" "$G" "$FIX" || true)"
 check_in "second run is a no-op" "$out" "already current — nothing to rewrite"
 check "no rewrite on rerun" "$before_b" "$(git -C "$D/repo" rev-parse origin/feat/b)"
 
+echo "stack-restack: the restacked key is stamped over post-rewrite heads"
+
+# a static fixture can't observe the recompute — the gh shim here serves rows computed live from
+# the remote refs, so the post-push refresh inside restack_run_locked sees the rewritten heads
+# exactly as real GitHub would. The stamped key must match sha256 over the post-rewrite state;
+# the pre-rewrite key (what the old stamping recorded) must not.
+DK="$T/keydyn"; mkrepo "$DK"
+git -C "$DK/repo" checkout -q main; echo zk >"$DK/repo/zk"; git -C "$DK/repo" add zk; git -C "$DK/repo" commit -qm zk1
+git -C "$DK/repo" push -q origin main
+SK="$T/keystate"; mkstate "$SK" "$(cd "$DK/repo" && pwd -P)" "10 11"
+GK="$T/keygh"; mkdir -p "$GK"
+cat >"$GK/gh" <<STUB
+#!/usr/bin/env bash
+case "\$1/\$2" in
+  pr/list)
+    ha="\$(git -C "$DK/repo" rev-parse origin/feat/a 2>/dev/null)"
+    hb="\$(git -C "$DK/repo" rev-parse origin/feat/b 2>/dev/null)"
+    printf '{"number":10,"title":"bottom","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/a","head":"%s","base":"main","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}\n' "\$ha"
+    printf '{"number":11,"title":"tip","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/b","head":"%s","base":"feat/a","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}\n' "\$hb"
+    ;;
+  pr/comment) echo "comment" >>"$T/comments.log" ;;
+  pr/view) echo OPEN ;;
+  api/*|api) printf 'false\tfalse\n' ;;
+esac
+exit 0
+STUB
+chmod +x "$GK/gh"
+pre_a="$(git -C "$DK/repo" rev-parse origin/feat/a)"
+pre_b="$(git -C "$DK/repo" rev-parse origin/feat/b)"
+FIXK="$T/keyfix.jsonl"; fix2 "$DK/repo" "$FIXK"
+out="$(run_apply "$SK" "$GK" "$FIXK" || true)"
+check_in "rewrite happened for the key test" "$out" "restack complete"
+main_sha="$(git -C "$DK/repo" rev-parse origin/main)"
+post_a="$(git -C "$DK/repo" rev-parse origin/feat/a)"
+post_b="$(git -C "$DK/repo" rev-parse origin/feat/b)"
+stamp="$(python3 -c "import json;print(json.load(open('$SK/repos/test__chain/map.json'))['prs']['10'].get('stack_restacked_key',''))")"
+postkey="$(printf '10:%s\n11:%s\nbase:%s\n' "$post_a" "$post_b" "$main_sha" | shasum -a 256 | awk '{print $1}')"
+prekey="$(printf '10:%s\n11:%s\nbase:%s\n' "$pre_a" "$pre_b" "$main_sha" | shasum -a 256 | awk '{print $1}')"
+check "restacked key matches the post-rewrite state" "$postkey" "$stamp"
+if [ "$prekey" != "$postkey" ] && [ "$stamp" != "$prekey" ]; then echo "  ok   pre-rewrite key not stamped"
+else echo "  FAIL pre-rewrite key stamped (pre=$prekey post=$postkey got=$stamp)"; fail=1; fi
+
 echo "stack-restack: drifted chain replays the tip onto the new middle"
 
 D2="$T/drift"

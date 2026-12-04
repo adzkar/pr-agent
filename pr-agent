@@ -1750,7 +1750,13 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
   restack_cleanup "$wt"
 
   map_set "$bottom" stack_key "$key"
-  map_set "$bottom" stack_restacked_key "$key"
+  # $key was computed over pre-rewrite heads, but the push just changed every rewritten head —
+  # stamping it here would miss the skip gate once (one idempotent no-op restack) before the
+  # no-op path re-stamps. Recompute over a post-push cache so the skip hits immediately; fall
+  # back to the pre-rewrite key when the refresh fails (the extra no-op cycle is harmless).
+  local postkey=''
+  if refresh_prs 0 >/dev/null 2>&1; then postkey="$(stack_key "$id" 2>/dev/null || true)"; fi
+  map_set "$bottom" stack_restacked_key "${postkey:-$key}"
   map_set "$bottom" stack_phase restacked
   map_del "$bottom" stack_fails; map_del "$bottom" stack_fail_key
   map_del "$bottom" stack_blocked_key; map_del "$bottom" stack_commented_key
