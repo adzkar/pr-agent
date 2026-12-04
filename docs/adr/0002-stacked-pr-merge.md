@@ -2,6 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-04
+- **Landed in:** unreleased at write time — the milestone PRs land after
+  `v0.4.0` (the current release); expected in the next minor release.
 - **Scope:** `pr-agent` (`stack` command, `STACK_MERGE`/`STACK_STYLE` settings, watch-loop integration)
 
 ## Context
