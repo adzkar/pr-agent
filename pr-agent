@@ -1089,8 +1089,8 @@ find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-n
       }
       for (b in bybase) {
         m = split(bybase[b], arr, " ")
-        for (j = 2; j <= m; j++) uf_union(arr[1], arr[j])       # siblings share a base
-        if (b in byhead) {                                      # parent <-> child linkage
+        if (b != db) for (j = 2; j <= m; j++) uf_union(arr[1], arr[j])   # non-default siblings are a fork
+        if (b != db && (b in byhead)) {                                  # parent <-> child linkage (the default base is external)
           pm = split(byhead[b], parr, " ")
           for (j = 1; j <= m; j++) for (k = 1; k <= pm; k++) uf_union(arr[j], parr[k])
         }
@@ -1109,12 +1109,17 @@ find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-n
       for (i = 1; i <= n; i++) {
         if (bs[i] != db || (i in visited)) continue   # `in` — reading visited[i] directly would autovivify the key in awk
         c = uf_find(i); if (c in creason) continue
-        mlen = 0; cur = i
+        mlen = 0; cur = i; cyclic = 0
         while (mlen <= n) {
-          mlen++; mem[mlen] = cur; visited[cur] = 1
+          if ((cur in inwalk) || (cur in visited)) { cyclic = 1; break }
+          mlen++; mem[mlen] = cur; inwalk[cur] = 1
+          if (br[cur] == db) { cyclic = 1; break }      # a default-branch head closes the walk through the bottom
           if ((cntbase[br[cur]] + 0) != 1) break        # 0 = tip; a fork is never in a clean comp
           split(bybase[br[cur]], carr, " "); cur = carr[1]
         }
+        for (j = 1; j <= mlen; j++) delete inwalk[mem[j]]
+        if (cyclic) { creason[c] = "cyclic"; continue }
+        for (j = 1; j <= mlen; j++) visited[mem[j]] = 1
         if (mlen >= 2) {
           members = ""
           for (j = 1; j <= mlen; j++) members = (j > 1 ? members " " : "") num[mem[j]]
@@ -1124,7 +1129,8 @@ find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-n
 
       # pass 2: tip-rooted downward walks in clean components -> orphaned linear segments
       for (i = 1; i <= n; i++) {
-        if ((i in visited) || (cntbase[br[i]] + 0) != 0) continue   # tips only: no children
+        istip = (br[i] == db || (cntbase[br[i]] + 0) == 0)   # the default base is external, not a child edge
+        if ((i in visited) || !istip) continue               # tips only: no children
         c = uf_find(i); if (c in creason) continue
         mlen = 0; cur = i; bottomed = 0; trunk = 0
         while (mlen <= n) {

@@ -78,6 +78,27 @@ D="$T/fx-two"; mkstate "$D" main "10 11 20 21 30 31"
 check "two independent chains, sorted by bottom id" \
   "$(printf "10${us}10 11${us}\n20${us}20 21${us}")" "$("$T/run.sh" "$D" find_chains)"
 
+D="$T/fx-poison"; mkstate "$D" main "10 11 20 30 40"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 20 feat/x main h20 OPEN false APPROVED MERGEABLE pass false alice
+  prj 30 feat/y feat/x h30 OPEN false APPROVED MERGEABLE pass false alice
+  prj 40 feat/z feat/x h40 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+check "default-base siblings do not absorb unrelated chains" \
+  "$(printf "10${us}10 11${us}\n20${us}20 30 40${us}forked at feat/x")" "$("$T/run.sh" "$D" find_chains)"
+
+D="$T/fx-poison-dup"; mkstate "$D" main "10 11 20 21"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 20 feat/x main h20 OPEN false APPROVED MERGEABLE pass false alice
+  prj 21 feat/x main h21 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+check "duplicate default-bottom heads do not absorb unrelated chains" \
+  "$(printf "10${us}10 11${us}\n20${us}20 21${us}duplicate head feat/x")" "$("$T/run.sh" "$D" find_chains)"
+
 D="$T/fx-fork"; mkstate "$D" main "10 30 40"
 {
   prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
@@ -102,6 +123,35 @@ D="$T/fx-cycle"; mkstate "$D" main "10 11 12 15"
   prj 15 feat/x main h15 OPEN false APPROVED MERGEABLE pass false alice
 } >"$D/prs.jsonl"
 check "pure cycle reported cyclic" "10${us}10 11 12${us}cyclic" "$("$T/run.sh" "$D" find_chains)"
+
+D="$T/fx-db-cycle"; mkstate "$D" main "10 11 12 13"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 12 feat/c feat/b h12 OPEN false APPROVED MERGEABLE pass false alice
+  prj 13 main feat/c h13 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+check "cycle through the default base reported cyclic" \
+  "10${us}10 11 12 13${us}cyclic" "$("$T/run.sh" "$D" find_chains)"
+
+D="$T/fx-db-cycle-neighbors"; mkstate "$D" main "10 11 20 21 22 23"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 20 feat/x main h20 OPEN false APPROVED MERGEABLE pass false alice
+  prj 21 feat/y feat/x h21 OPEN false APPROVED MERGEABLE pass false alice
+  prj 22 feat/z feat/y h22 OPEN false APPROVED MERGEABLE pass false alice
+  prj 23 main feat/z h23 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+check "default-base cycle does not swallow a neighbor chain" \
+  "$(printf "10${us}10 11${us}\n20${us}20 21 22 23${us}cyclic")" "$("$T/run.sh" "$D" find_chains)"
+
+D="$T/fx-db-head-single"; mkstate "$D" main "10 20"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 20 main feat/x h20 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+check "lone default-head PR is not a cycle" "" "$("$T/run.sh" "$D" find_chains)"
 
 D="$T/fx-broken"; mkstate "$D" main "10 11 12 13 14 16"
 {
