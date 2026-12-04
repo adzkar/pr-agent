@@ -1,6 +1,6 @@
 # Architecture
 
-`pr-agent` is a single bash script (~4000 lines). It polls GitHub for new PR
+`pr-agent` is a single bash script (~4500 lines). It polls GitHub for new PR
 feedback and hands each round to a **persistent Devin CLI session per PR**
 running inside that PR's dedicated git worktree — so the agent keeps context
 across review rounds and never touches your checkout.
@@ -25,15 +25,15 @@ Sections are delimited by `# --- name ---` banners, in file order:
 | formatting | 685–701 | `format_feedback` — jsonl → markdown prompt sections |
 | worktree | 702–792 | `ensure_worktree` (`<repo>-pr-<N>` next to the main checkout), `worktree_holding`/`still_blocked` (local-only `git worktree list` probes — `still_blocked` rc: 0 blocked / 1 confirmed free / 2 indeterminate), `setup_worktree` (copies `.env*`/`config.local.json`, reuses `node_modules` when manifests match else `bun install --frozen-lockfile`, husky prepare), `sync_worktree` |
 | main-sync | 793–1049 | Post-merge catch-up: `sync_scan` → `check_sync` merges base into PR branch **via the PR's agent session**, then `verify_synced` + `apply_unblock` (dep-gated draft unbanner/ready, `sync_unblock` state machine); rc 4 defers like a busy session — no `sync_fails`; `sync_scan watch` skips `worktree_blocked` PRs outright |
-| stacked-pr chains | 1050–1371 | `chain_rows` cache projection + `find_chains` — pure union-find detection of linear stacks, orphaned segments, forks, duplicate heads, and cycles (the default base is an external root: default-base siblings stay separate); `chain_gate` per-member readiness, `chain_containment` fresh-remote ancestry, `stack_key`, `cmd_stack` report |
-| agent | 1372–1473 | `build_prompt`, `devin_flags`, `session_ids`/`new_session_id` (diff `devin list` before/after), `run_agent` (resume `devin -r` else start new; `ensure_worktree` rc 4 → `worktree_blocked`) |
-| per-PR check | 1474–1549 | `check_pr` — the per-PR round; `skip_reason` |
-| watcher | 1550–1753 | `watch_loop` (re-cd's to `repo_dir` each cycle; re-probes `worktree_blocked` PRs via `still_blocked`), `pid_is_watcher`/`is_running`, `pr_sig`, `install_launchd` (launchd plist), `cmd_on`, `kill_agents`, `cmd_off` |
-| reviewer-bot init | 1754–2054 | First-time reviewer-bot initialization: `normalize_bots_input`/`save_config_value` (pure primitives — parser + targeted single-key atomic config writer), `effective_bots` (the `none` sentinel normalized away — defined in settings because `load_settings` runs first; consumers read `EBOTS`), `resolve_init_repo` (offline, never the `current` fallback), `detect_reviewer_bots` (one bounded GraphQL query — `__typename == "Bot"` because the API strips `[bot]` suffixes — never `gh pr list`), `prompt_reviewer_bots`/`select_reviewer_bots`/`warn_bots_entry` (suffixless + 404-only warn-only checks), `cmd_init` (writes only `config`) |
-| manual commands | 2055–2271 | `need_pr`/`need_real_pr`/`gh_err_not_pr` (every command acting on a user-supplied N — `on`/`add` targets included — resolves it through `need_real_pr`'s `gh pr view` first, `sync --apply` excepted (own resolution); `gh_err_not_pr` reads the stderr — only "Could not resolve to a PullRequest" marks a non-PR), `run`, `tell`/`_tell`, `attach`, `retry`, `peek`, `mark-seen`, `forget_pr`, `gc`, `sync`, `config`, `logs` (`version` is a dispatch one-liner) |
-| self-update | 2272–2393 | `ver_gt`, `latest_release_tag`, `cmd_update` — downloads release assets from `UPDATE_REPO`, verifies sha256, atomic-installs over the (symlink-resolved) install; `maybe_update_check`/`pending_update_version` — throttled background release check (OMZ-style), both gated on `UPDATE_CHECK` |
-| status rendering | 2394–3924 | `fmt_*`, `cell_ops` — one `LC_ALL=C` awk engine for display-cell ops (UTF-8 decode → wcwidth-style classes; ANSI escapes transparent): `len`/`max`/`ws`/`cut`/`trunc`/`proj`/`clip`/`pos` — backing `trunc`/`pad`/`vis_len`/`phys_lines`/`wrap` so `${#var}` is never used as a display width — `draw_*`, `status_prs`, `status_pending_count`/`refresh_status_pending` (pending counts without `seed_seen` — an absent marker gets `last_seen_ts` applied in memory), `refresh_blocked_flags` (lazy `still_blocked` re-probe — clears a freed flag even with the watcher off), `sessions_db_path`/`sessions_db_ok`/`status_model_lookup`/`refresh_status_models` — the MODEL column's source: the Devin sessions index (`sessions.db`), one schema-gated `sqlite3 -readonly` probe per process, exact session-id + worktree-dir match (`''` = unknown), bounded cache publish — `recent_event_groups`/`recent_events`, `status_gather` — emits the versioned JSON snapshot and is the *only* side-effecting stage (cache refresh + lock-protected blocked-flag maintenance); `review_cell`/`state_cell` (pure: read the record's snapshot fields; only side effect is the `H_*` hint buckets), `render_hint`, `status_layout` — pure paint: `status_table` builds the logical grid + scroll geometry (frozen `[0,gutter)` PR gutter, `ST_VREG`/`ST_MAXVOFF`/`ST_MAXHOFF`, per-record line anchors), `status_view` composes one frame — whole table (plain) or a two-axis `[hoff,voff)` window behind pinned rules (watch) — `status_meta` reports the geometry + anchors; `render_status` (gather → temp file → layout), `status_watch` — the interactive `-w` loop: alt-screen + cursor-hidden + `-icanon -echo` lifecycle with an `EXIT` restore trap plus a private `TMPDIR` (`WATCH_TMPD`) the trap `rm -rf`s — the snapshot, `.new`/`.done`, and every gather-internal tempfile can't leak on signal exits — signal traps only set flags (`WATCH_SIG`, `WATCH_RESIZE`) that the input loop drains through the ordinary quit/repaint paths, so nothing runs in trap context — `snapshot_valid`/`worker_kill`/`run_bounded` bound and gate the single background gather worker `status_watch` spawns inline (deadline-driven adoption, `.new`+`.done` transfer), `status_key`/`key_nav` (CSI/SS3 key decoder → `hoff`/`voff` mutation), `status_anchor`/`anchor_update` (re-anchor the same record line across rebuilds/resizes), `cell_ops clip` frame clip; `cmd_status` (interactive gate + non-interactive fallback), `usage` |
-| dispatch | 3925–end | `case "$1"` router (`usage` sits just above the banner) — inline cases: `add`/`rm`, `pause`/`resume`, `reset`, `reset-rounds`, `map`, `version`, `help`; `_loop`/`_check`/`_tell`/`_ensure`/`_blocked`/`_gather`/`_layout` are internal entries (`_gather` prints the status snapshot, `_layout` renders one — `tests/status_snapshot.sh` and `tests/status_grid.sh` drive both). `maybe_update_check` runs just before dispatch; the notice is skipped for internal/machine-readable commands (`_loop` logs it) |
+| stacked-pr chains | 1053–1878 | `chain_rows` cache projection + `find_chains` — pure union-find detection of linear stacks, orphaned segments, forks, duplicate heads, and cycles (the default base is an external root: default-base siblings stay separate); `chain_gate` per-member readiness, `chain_containment` fresh-remote ancestry, `stack_key`, `stack_print_chain`/`cmd_stack` report; the `--apply` restack engine (`restack_plan`, detached scratch-worktree cascade, merge-preserving routing/fallback, atomic push, worktree repair, keyed state/backoff, sorted locks + signal-safe cleanup) |
+| agent | 1879–1980 | `build_prompt`, `devin_flags`, `session_ids`/`new_session_id` (diff `devin list` before/after), `run_agent` (resume `devin -r` else start new; `ensure_worktree` rc 4 → `worktree_blocked`) |
+| per-PR check | 1981–2056 | `check_pr` — the per-PR round; `skip_reason` |
+| watcher | 2057–2260 | `watch_loop` (re-cd's to `repo_dir` each cycle; re-probes `worktree_blocked` PRs via `still_blocked`), `pid_is_watcher`/`is_running`, `pr_sig`, `install_launchd` (launchd plist), `cmd_on`, `kill_agents`, `cmd_off` |
+| reviewer-bot init | 2261–2561 | First-time reviewer-bot initialization: `normalize_bots_input`/`save_config_value` (pure primitives — parser + targeted single-key atomic config writer), `effective_bots` (the `none` sentinel normalized away — defined in settings because `load_settings` runs first; consumers read `EBOTS`), `resolve_init_repo` (offline, never the `current` fallback), `detect_reviewer_bots` (one bounded GraphQL query — `__typename == "Bot"` because the API strips `[bot]` suffixes — never `gh pr list`), `prompt_reviewer_bots`/`select_reviewer_bots`/`warn_bots_entry` (suffixless + 404-only warn-only checks), `cmd_init` (writes only `config`) |
+| manual commands | 2562–2778 | `need_pr`/`need_real_pr`/`gh_err_not_pr` (every command acting on a user-supplied N — `on`/`add` targets included — resolves it through `need_real_pr`'s `gh pr view` first, `sync --apply` excepted (own resolution); `gh_err_not_pr` reads the stderr — only "Could not resolve to a PullRequest" marks a non-PR), `run`, `tell`/`_tell`, `attach`, `retry`, `peek`, `mark-seen`, `forget_pr`, `gc`, `sync`, `config`, `logs` (`version` is a dispatch one-liner) |
+| self-update | 2779–2900 | `ver_gt`, `latest_release_tag`, `cmd_update` — downloads release assets from `UPDATE_REPO`, verifies sha256, atomic-installs over the (symlink-resolved) install; `maybe_update_check`/`pending_update_version` — throttled background release check (OMZ-style), both gated on `UPDATE_CHECK` |
+| status rendering | 2901–4431 | `fmt_*`, `cell_ops` — one `LC_ALL=C` awk engine for display-cell ops (UTF-8 decode → wcwidth-style classes; ANSI escapes transparent): `len`/`max`/`ws`/`cut`/`trunc`/`proj`/`clip`/`pos` — backing `trunc`/`pad`/`vis_len`/`phys_lines`/`wrap` so `${#var}` is never used as a display width — `draw_*`, `status_prs`, `status_pending_count`/`refresh_status_pending` (pending counts without `seed_seen` — an absent marker gets `last_seen_ts` applied in memory), `refresh_blocked_flags` (lazy `still_blocked` re-probe — clears a freed flag even with the watcher off), `sessions_db_path`/`sessions_db_ok`/`status_model_lookup`/`refresh_status_models` — the MODEL column's source: the Devin sessions index (`sessions.db`), one schema-gated `sqlite3 -readonly` probe per process, exact session-id + worktree-dir match (`''` = unknown), bounded cache publish — `recent_event_groups`/`recent_events`, `status_gather` — emits the versioned JSON snapshot and is the *only* side-effecting stage (cache refresh + lock-protected blocked-flag maintenance); `review_cell`/`state_cell` (pure: read the record's snapshot fields; only side effect is the `H_*` hint buckets), `render_hint`, `status_layout` — pure paint: `status_table` builds the logical grid + scroll geometry (frozen `[0,gutter)` PR gutter, `ST_VREG`/`ST_MAXVOFF`/`ST_MAXHOFF`, per-record line anchors), `status_view` composes one frame — whole table (plain) or a two-axis `[hoff,voff)` window behind pinned rules (watch) — `status_meta` reports the geometry + anchors; `render_status` (gather → temp file → layout), `status_watch` — the interactive `-w` loop: alt-screen + cursor-hidden + `-icanon -echo` lifecycle with an `EXIT` restore trap plus a private `TMPDIR` (`WATCH_TMPD`) the trap `rm -rf`s — the snapshot, `.new`/`.done`, and every gather-internal tempfile can't leak on signal exits — signal traps only set flags (`WATCH_SIG`, `WATCH_RESIZE`) that the input loop drains through the ordinary quit/repaint paths, so nothing runs in trap context — `snapshot_valid`/`worker_kill`/`run_bounded` bound and gate the single background gather worker `status_watch` spawns inline (deadline-driven adoption, `.new`+`.done` transfer), `status_key`/`key_nav` (CSI/SS3 key decoder → `hoff`/`voff` mutation), `status_anchor`/`anchor_update` (re-anchor the same record line across rebuilds/resizes), `cell_ops clip` frame clip; `cmd_status` (interactive gate + non-interactive fallback), `usage` |
+| dispatch | 4432–end | `case "$1"` router (`usage` sits just above the banner) — inline cases: `add`/`rm`, `pause`/`resume`, `reset`, `reset-rounds`, `map`, `version`, `help`; `_loop`/`_check`/`_tell`/`_ensure`/`_blocked`/`_gather`/`_layout` are internal entries (`_gather` prints the status snapshot, `_layout` renders one — `tests/status_snapshot.sh` and `tests/status_grid.sh` drive both). `maybe_update_check` runs just before dispatch; the notice is skipped for internal/machine-readable commands (`_loop` logs it) |
 
 ## On-disk state
 
@@ -63,6 +63,7 @@ Sections are delimited by `# --- name ---` banners, in file order:
     status_models              # "pr model" lines — last observed session-model evidence (from the Devin sessions index)
     retry_cutoff               # ISO ts; bot failures older than this stay manual
     locks/<pr>                 # mkdir lock: a check_pr round is in flight
+    locks/stack-<bottom>       # mkdir lock: a restack cascade is in flight
     running/<pr>               # "pid epoch new|resume" while an agent runs
     seen/<pr>                  # handled feedback keys, one per line
     feedback/<pr>.jsonl        # items of the last round (for --force reruns)
@@ -71,7 +72,7 @@ Sections are delimited by `# --- name ---` banners, in file order:
 
 `map.json` → `{prs: {<pr>: {session_id, worktree, branch, rounds, fail_count,
 gave_up, sig, last_seen_ts, last_head_sha, last_run_at, paused, skip_logged,
-worktree_blocked, blocked_logged, sync_*, retry_*}}}` — all values strings;
+worktree_blocked, blocked_logged, sync_*, retry_*, stack_*}}}` — all values strings;
 `map_num` coerces empty → 0.
 
 Feedback items are jsonl `{key, ts, kind, author, body, url, …}` with
@@ -141,6 +142,61 @@ else → devin -p <prompt>             # new session
 The prompt (`build_prompt`) tells the agent: fetch first, address every
 finding, run project verification, reply to each line-comment thread, post a
 summary comment asking for re-review.
+
+### Stack report/apply (`cmd_stack`)
+
+Report mode refreshes `prs.jsonl`, then stays read-only: `find_chains` is a
+pure cache projection (open same-repo PRs linked `next.base == prev.branch`,
+with forks, duplicate heads, orphaned segments, and cycles reported as
+ineligible), `chain_gate` applies the per-member readiness/scope rules, and
+`chain_containment` fetches exact remote refs, rejects stale cache heads, and
+verifies destination/member ancestry. `--apply` uses the same discovery and
+gate, then runs each ready chain bottom-up:
+
+```
+restack_run bottom
+  defer (rc 2) when a member agent/lock is live or a restack lock contends
+  install EXIT cleanup; convert INT/TERM to ordinary exits
+  mkdir locks/stack-<bottom>, then member locks in ascending PR order
+    (recorded in RST_LOCKS as acquired; contention rolls back only our locks)
+  key = sha256(ordered number:head lines + destination sha when resolvable)
+  restack_plan
+    fetch origin/<default-base> + every member branch
+    fresh remote tips must equal the cached heads — otherwise defer as stale
+    bottom cutoff = merge-base(destination, original bottom tip)
+    upper cutoff  = original parent tip
+  scratch = detached worktree beside the repo (never the user's checkout),
+    published to RST_WT so the EXIT trap can remove it
+  restack_rebase_chain, bottom-up:
+    rewritten parent already ancestor → keep the member unchanged
+    replay range contains merge commits → merge the rewritten parent into the
+      original member tip instead (preserves merge topology; never flattens)
+    otherwise → git rebase --onto <rewritten-parent> <cutoff> <original-tip>
+  rebase-leg conflict → record stack_rebase_failed_key=key, abort cleanly,
+    restart the cascade with restack_merge_chain; the same key later goes
+    straight to merge mode
+  merge-mode conflict → abort, leave every remote unchanged, record
+    stack_blocked_key=key + stack_phase=blocked, post one deduped explanatory
+    comment, and halt rc 3
+  restack_push
+    one atomic push of all changed branches — either everything lands or nothing
+    rebase-led mode pins each branch with --force-with-lease=<branch>:<orig-tip>
+    merge fallback is fast-forward by construction and never force-pushes
+  repair only member worktrees that are clean and still exactly at the
+    original tip; dirty trees, local commits, and the main checkout are left
+    untouched, with skips recorded in stack_repair_blocked
+  success → stack_key/stack_restacked_key=key, stack_phase=restacked, and
+    failure-count/block/comment markers are cleared
+```
+
+Hard cascade/push failures (rc 1) increment `stack_fails` while
+`stack_fail_key` is unchanged; at `MAX_FAILS` the run records
+`stack_blocked_key` and `stack_phase=blocked`. Deferrals (rc 2) are neutral.
+`RST_LOCKS`/`RST_WT` are globals because EXIT traps cannot see function locals
+after unwinding; the EXIT trap masks INT/TERM before cleanup so a repeated
+signal cannot strand locks, and `restack_cleanup` clears `RST_WT` only after
+successful removal so a failed cleanup can be retried. `pr-agent reset`
+clears the stack keys.
 
 ### Feedback filtering (`filter_feedback`)
 
