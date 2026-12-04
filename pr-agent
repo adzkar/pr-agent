@@ -1100,6 +1100,13 @@ chain_inflight() { # -> rows: bottom \x1f members for chains in merging|verifyin
          | "\(.key)\u001f\(.value.stack_members)"' "$MAP_FILE" 2>/dev/null || true
 }
 
+chain_merge_blocked_members() { # -> space-separated strays recorded on merge_blocked chains (read-only map scan)
+  [ -f "$MAP_FILE" ] || return 0
+  jq -r '(.prs // {}) | to_entries[]
+         | select((.value.stack_phase // "") == "merge_blocked")
+         | .value.stack_strays // ""' "$MAP_FILE" 2>/dev/null | tr '\n' ' ' || true
+}
+
 find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-numbers (bottom first, space separated) \x1f ineligibility-reason-or-empty
   # Structure facts that make this simple: after filtering to open non-cross PRs, the only
   # non-linear linkage is a duplicate head branch or a fork (>= 2 children of one non-default
@@ -2106,7 +2113,7 @@ stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bou
   # can spawn a redundant agent session. Everything is non-blocking: one transition per chain per
   # cycle, never a sleep-poll — CONCURRENCY slots stay free for normal review rounds.
   [ "$STACK_MERGE" = "auto" ] || return 0
-  local us=$'\x1f' ifb ifm line id members reason m gv ready key
+  local us=$'\x1f' ifb ifm line id members reason m gv ready key halted_members
 
   # 1. advance active in-flight chains first — one non-blocking transition each
   while IFS="$us" read -r ifb ifm; do
@@ -2120,10 +2127,19 @@ stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bou
   # 2. discover ready chains over the cycle's already-refreshed cache
   local rows; rows="$(find_chains)"
   [ -n "$rows" ] || return 0
+  halted_members="$(chain_merge_blocked_members)"
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     IFS="$us" read -r id members reason <<<"$line"
     [ -z "$reason" ] || continue          # ineligible structures are report concerns, not watch spam
+    # a halted cascade is manual-resolution state — never re-enter it through fresh discovery,
+    # including when a merged bottom makes the surviving strays re-chain under a new bottom
+    local intersects=''
+    for m in $members; do
+      case " $halted_members " in *" $m "*) intersects=1; break ;; esac
+    done
+    [ -z "$intersects" ] || continue
+    [ "$(map_get "$id" stack_phase)" = "merge_blocked" ] && continue
     # backoff: blocked keys skip automatic execution — manual --apply is the retry path
     key="$(stack_key "$id" 2>/dev/null || true)"
     if [ -n "$key" ] && [ "$key" = "$(map_get "$id" stack_blocked_key)" ]; then continue; fi

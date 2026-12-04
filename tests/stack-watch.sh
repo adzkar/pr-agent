@@ -17,7 +17,7 @@ trap 'rm -rf "$T"' EXIT
 
 # --- extraction ------------------------------------------------------------------------
 
-sed -n '/^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
+sed -n '/^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
         /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p;/^chain_gate_verdict()/,/^}/p;/^stack_key()/,/^}/p
         /^chain_idle()/,/^}/p;/^stack_acquire_locks()/,/^}/p;/^stack_release_pr_locks()/,/^}/p
         /^stack_scan()/,/^}/p;/^scan_sync_candidates()/,/^}/p;/^sync_scan()/,/^}/p
@@ -60,8 +60,7 @@ runscan() { # statedir [extraenv...] -> run stack_scan watch with the fixture ca
     check_sync() { echo "sync $1" >>"$STATE_DIR/spy.log"; }
     export -f stack_fork_child check_sync 2>/dev/null || true
     stack_scan watch
-    # give forked spies a beat to write
-    for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$STATE_DIR/spy.log" ] && break; sleep 1; done
+    wait 2>/dev/null || true   # the spy children exit immediately; wait keeps negative scans fast too
     cat "$STATE_DIR/spy.log" 2>/dev/null || true
   ' 2>"$sd/scanerr.log"
 }
@@ -128,6 +127,26 @@ json.dump(d, open("$SD5/map.json","w"))
 PY
 out="$(runscan "$SD5" STACK_MERGE=auto)"
 check "blocked chain not forked"  "" "$out"
+
+echo "stack-watch: merge-blocked chains stay manual"
+
+SD8B="$(mkh s8b)"
+echo '{"prs":{"10":{"stack_phase":"merge_blocked","stack_members":"10 11"}}}' >"$SD8B/map.json"
+out="$(runscan "$SD8B" STACK_MERGE=auto)"
+check "merge-blocked chain not forked" "" "$out"
+
+echo "stack-watch: merge-blocked strays stay manual under a shifted bottom"
+
+FIXB="$T/fix-blocked.jsonl"
+cat >"$FIXB" <<'EOF'
+{"number":11,"title":"mid","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/b","head":"h11","base":"main","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}
+{"number":12,"title":"tip","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/c","head":"h12","base":"feat/b","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}
+EOF
+SD8C="$(mkh s8c)"
+echo "11 12" >"$SD8C/targets"
+echo '{"prs":{"10":{"stack_phase":"merge_blocked","stack_members":"10 11 12","stack_strays":"11 12"}}}' >"$SD8C/map.json"
+out="$(runscan "$SD8C" STACK_MERGE=auto PRS_CACHE="$FIXB")"
+check "shifted merge-blocked strays not forked" "" "$out"
 
 echo "stack-watch: out-of-scope member keeps the chain parked"
 
