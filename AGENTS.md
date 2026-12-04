@@ -17,6 +17,8 @@
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |
 | `tests/` | `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — extracted-function harness for `maybe_update_check`/`pending_update_version` |
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle (local git only) |
+| `tests/stack-detect.sh` | Offline cache-row fixtures for stacked-chain detection, readiness gates, containment, keys, and `stack` reporting |
+| `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
@@ -82,6 +84,8 @@ bash -n pr-agent                       # syntax
 bash -n release                        # syntax
 shellcheck pr-agent release 2>/dev/null || true # lint if available
 tests/smoke.sh                         # worktree-blocked lifecycle in a scratch repo (no gh)
+tests/stack-detect.sh                  # stacked-chain detection/readiness/containment fixtures (no gh)
+tests/stack-restack.sh                 # restack engine fixtures (scratch git remotes, stubbed gh, python3 interrupt fixture)
 tests/devin-preflight.sh               # need_devin fail-closed fixtures (stubbed gh/launchctl/nohup)
 tests/init-parser.sh                   # reviewer-bot input parser fixtures (no gh)
 tests/init-config.sh                   # targeted config-writer fixtures (no gh)
@@ -363,6 +367,13 @@ the intent.
   the call stack unwinds, so cleanup vars a trap touches must be globals
   (`UPDATE_TMP`/`UPDATE_STAGED` in `cmd_update`). Signal traps (INT/TERM)
   fire inside the function and *do* see locals.
+- **Lock dirs and scratch worktrees acquired by a foreground command need
+  process-level cleanup.** Record acquisitions in globals as they happen
+  (`RST_LOCKS`/`RST_WT`), convert INT/TERM into ordinary exits, and let the
+  EXIT trap rmdir only recorded locks plus remove the scratch worktree — a
+  path captured with `wt="$(helper)"` must be republished to the global in
+  the parent shell. Reference implementation: `restack_run`; fixtures:
+  `tests/stack-restack.sh` contention/interruption checks.
 - **A feature toggle must gate the read side, not just the writer.**
   `UPDATE_CHECK` originally only stopped `maybe_update_check` from refreshing
   `latest_release`, so a recorded pending update kept nagging forever. Gate
