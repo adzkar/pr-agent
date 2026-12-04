@@ -39,7 +39,8 @@
 #   pr-agent stack [-v] [--apply [chain-id]]
 #                                   Report stacked-PR chains: per-member merge readiness and the
 #                                   containment invariant (-v also shows chain keys). --apply restacks
-#                                   ready chains (rebase cascade, merge fallback, atomic push).
+#                                   ready chains (rebase cascade, merge-carrying members preserved
+#                                   via merge rather than flattened, conflict merge fallback, atomic push).
 #   pr-agent config                 Show effective settings
 #   pr-agent map                    Show the raw PR → session/worktree map
 #   pr-agent version                Print the installed version
@@ -1356,9 +1357,29 @@ restack_plan() { # chain-id -> plan rows: branch \x1f orig-sha \x1f parent-orig-
   return 0
 }
 
-restack_rebase_chain() { # wt plan-rows -> result rows: branch \x1f orig \x1f result \x1f skipped|replayed \x1f count ; rc 0 clean / 3 conflict / 1 hard error
+restack_merge_member() { # wt branch os onto -> merge onto into os in a detached scratch, print the result sha; rc 0 clean / 3 conflict / 1 hard error
+  local wt="$1" br="$2" os="$3" onto="$4" rc=0 res
+  git -C "$wt" checkout -q --detach "$os" >/dev/null 2>&1 || return 1
+  GIT_MERGE_AUTOEDIT=no GIT_TERMINAL_PROMPT=0 git -C "$wt" merge --no-ff --no-edit "$onto" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ -f "$(git -C "$wt" rev-parse --git-path MERGE_HEAD 2>/dev/null)" ]; then
+      printf '%s\n' "$br" >"$wt/.restack-conflict" 2>/dev/null || true
+      git -C "$wt" merge --abort >/dev/null 2>&1 || true
+      return 3
+    fi
+    git -C "$wt" merge --abort >/dev/null 2>&1 || true
+    return 1
+  fi
+  res="$(git -C "$wt" rev-parse HEAD 2>/dev/null)"
+  [ -n "$res" ] || return 1
+  printf '%s\n' "$res"
+}
+
+restack_rebase_chain() { # wt plan-rows -> result rows: branch \x1f orig \x1f result \x1f skipped|replayed|merged \x1f count ; rc 0 clean / 3 conflict / 1 hard error
+  # Merge-carrying members are never flattened: when their replay range contains a merge commit,
+  # keep the member intact and merge the rewritten parent into it instead of rebasing that member.
   local wt="$1" plan="$2" us=$'\x1f'
-  local br os ps co d0 onto cutoff res mode count rc prevres='' prevorig=''
+  local br os ps co d0 onto cutoff res mode count rc merges prevres='' prevorig=''
   while IFS="$us" read -r br os ps co d0; do
     [ -n "$br" ] || continue
     if [ -z "$prevres" ]; then onto="$d0"; cutoff="$co"
@@ -1367,22 +1388,31 @@ restack_rebase_chain() { # wt plan-rows -> result rows: branch \x1f orig \x1f re
       res="$os"; mode=skipped; count=0
     else
       count="$(git -C "$wt" rev-list --count "$cutoff..$os" 2>/dev/null || echo 0)"
-      rc=0
-      GIT_TERMINAL_PROMPT=0 git -C "$wt" rebase --onto "$onto" "$cutoff" "$os" >/dev/null 2>&1 || rc=$?
-      if [ "$rc" -ne 0 ]; then
-        # plumbing state, never exit-code or message text: rebase state present -> genuine conflict
-        if [ -d "$(git -C "$wt" rev-parse --git-path rebase-merge 2>/dev/null)" ] \
-        || [ -d "$(git -C "$wt" rev-parse --git-path rebase-apply 2>/dev/null)" ]; then
-          printf '%s\n' "$br" >"$wt/.restack-conflict" 2>/dev/null || true
+      merges="$(git -C "$wt" rev-list --merges --count "$cutoff..$os" 2>/dev/null || echo 0)"
+      if [ "$merges" -gt 0 ]; then
+        count=1
+        rc=0
+        res="$(restack_merge_member "$wt" "$br" "$os" "$onto")" || rc=$?
+        [ "$rc" -eq 0 ] || return "$rc"
+        mode=merged
+      else
+        rc=0
+        GIT_TERMINAL_PROMPT=0 git -C "$wt" rebase --onto "$onto" "$cutoff" "$os" >/dev/null 2>&1 || rc=$?
+        if [ "$rc" -ne 0 ]; then
+          # plumbing state, never exit-code or message text: rebase state present -> genuine conflict
+          if [ -d "$(git -C "$wt" rev-parse --git-path rebase-merge 2>/dev/null)" ] \
+          || [ -d "$(git -C "$wt" rev-parse --git-path rebase-apply 2>/dev/null)" ]; then
+            printf '%s\n' "$br" >"$wt/.restack-conflict" 2>/dev/null || true
+            git -C "$wt" rebase --abort >/dev/null 2>&1 || true
+            return 3
+          fi
           git -C "$wt" rebase --abort >/dev/null 2>&1 || true
-          return 3
+          return 1
         fi
-        git -C "$wt" rebase --abort >/dev/null 2>&1 || true
-        return 1
+        res="$(git -C "$wt" rev-parse HEAD 2>/dev/null)"
+        [ -n "$res" ] || return 1
+        mode=replayed
       fi
-      res="$(git -C "$wt" rev-parse HEAD 2>/dev/null)"
-      [ -n "$res" ] || return 1
-      mode=replayed
     fi
     printf '%s%s%s%s%s%s%s%s%s\n' "$br" "$us" "$os" "$us" "$res" "$us" "$mode" "$us" "$count"
     prevres="$res"; prevorig="$os"
@@ -1400,20 +1430,9 @@ restack_merge_chain() { # wt plan-rows -> merge-mode result rows like the rebase
       res="$os"; mode=skipped; count=0
     else
       count=1
-      git -C "$wt" checkout -q --detach "$os" >/dev/null 2>&1 || return 1
       rc=0
-      GIT_MERGE_AUTOEDIT=no GIT_TERMINAL_PROMPT=0 git -C "$wt" merge --no-ff --no-edit "$onto" >/dev/null 2>&1 || rc=$?
-      if [ "$rc" -ne 0 ]; then
-        if [ -f "$(git -C "$wt" rev-parse --git-path MERGE_HEAD 2>/dev/null)" ]; then
-          printf '%s\n' "$br" >"$wt/.restack-conflict" 2>/dev/null || true
-          git -C "$wt" merge --abort >/dev/null 2>&1 || true
-          return 3
-        fi
-        git -C "$wt" merge --abort >/dev/null 2>&1 || true
-        return 1
-      fi
-      res="$(git -C "$wt" rev-parse HEAD 2>/dev/null)"
-      [ -n "$res" ] || return 1
+      res="$(restack_merge_member "$wt" "$br" "$os" "$onto")" || rc=$?
+      [ "$rc" -eq 0 ] || return "$rc"
       mode=merged
     fi
     printf '%s%s%s%s%s%s%s%s%s\n' "$br" "$us" "$os" "$us" "$res" "$us" "$mode" "$us" "$count"
@@ -1423,9 +1442,10 @@ restack_merge_chain() { # wt plan-rows -> merge-mode result rows like the rebase
 }
 
 restack_push() { # wt mode(rebase|merge) result-rows -> single atomic push of the changed branches; rc 0 ok (incl. nothing to do) / 1 push failed
-  # Rebase leg pins every rewritten branch with --force-with-lease=<branch>:<orig-sha>; a concurrent
-  # push on any branch rejects the whole batch, never a half-rewritten chain. Merge leg is plain
-  # atomic — fast-forward by construction since each merge commit's first parent is the old tip.
+  # Rebase-led cascades pin every changed branch with --force-with-lease=<branch>:<orig-sha> —
+  # rebased members because they are rewritten, merge-preserved members because the same lease is
+  # still the correct stale-remote guard. Merge leg is plain atomic — fast-forward by construction
+  # since each merge commit's first parent is the old tip.
   local wt="$1" mode="$2" rows="$3" us=$'\x1f'
   local br os res st co count
   local -a leases specs
@@ -1659,7 +1679,7 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
   fi
 
   # report per-member outcome, then repair member worktrees
-  local br os res st count bw=0 npushed=0 pos=0 num line
+  local br os res st count bw=0 npushed=0 pos=0 num line nmerged=0
   while IFS="$us" read -r br os res st count; do
     [ -n "$br" ] && [ "${#br}" -gt "$bw" ] && bw=${#br}
   done < <(printf '%s\n' "$rows")
@@ -1672,14 +1692,24 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
     case "$st" in
       skipped)  printf '    #%-*s %-*s %s\n' 2 "$num" "$bw" "$br" "already contained" ;;
       replayed) printf '    #%-*s %-*s %s\n' 2 "$num" "$bw" "$br" "replayed $count commits" ;;
-      merged)   printf '    #%-*s %-*s %s\n' 2 "$num" "$bw" "$br" "merged (merge-cascade fallback)" ;;
+      merged)
+        if [ "$mode" = "rebase" ]; then
+          printf '    #%-*s %-*s %s\n' 2 "$num" "$bw" "$br" "merged to preserve merge commits"
+        else
+          printf '    #%-*s %-*s %s\n' 2 "$num" "$bw" "$br" "merged (merge-cascade fallback)"
+        fi ;;
     esac
   done
   while IFS="$us" read -r br os res st count; do
     [ -n "$br" ] && [ "$res" != "$os" ] && npushed=$(( npushed + 1 ))
+    [ "$st" = "merged" ] && nmerged=$(( nmerged + 1 ))
   done < <(printf '%s\n' "$rows")
   if [ "$mode" = "rebase" ]; then
-    echo "  pushed $npushed rewritten branches atomically (force-with-lease)"
+    if [ "$nmerged" -gt 0 ]; then
+      echo "  pushed $npushed rewritten branches atomically (force-with-lease; merge-carrying members preserved via merge)"
+    else
+      echo "  pushed $npushed rewritten branches atomically (force-with-lease)"
+    fi
   else
     echo "  pushed $npushed rewritten branches atomically (merge-cascade fallback — history will contain merge commits)"
   fi

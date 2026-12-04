@@ -169,6 +169,36 @@ check_in "bottom reported already contained" "$out" "already contained"
 check "merge commit survives on feat/a" "1" "$(git -C "$D3/repo" log origin/feat/a --merges --format='%H' | wc -l | tr -d ' ')"
 check "tip containment restored" "yes" "$(contained "$D3/repo" origin/feat/a origin/feat/b)"
 
+echo "stack-restack: replay-needed merge-carrying member is preserved, not flattened"
+
+D12="$T/preserve"; mkrepo "$D12"
+# main moves ahead; the middle member syncs it with a merge commit before the tip branches.
+git -C "$D12/repo" checkout -q main; echo z >"$D12/repo/z"; git -C "$D12/repo" add z; git -C "$D12/repo" commit -qm z1
+git -C "$D12/repo" push -q origin main
+git -C "$D12/repo" checkout -q feat/b
+git -C "$D12/repo" merge -q --no-ff --no-edit main >/dev/null 2>&1
+git -C "$D12/repo" push -qf origin feat/b
+git -C "$D12/repo" checkout -qb feat/c; echo fc >"$D12/repo/fc"; git -C "$D12/repo" add fc; git -C "$D12/repo" commit -qm fc1
+git -C "$D12/repo" push -q origin feat/c
+pre_mid_merge="$(git -C "$D12/repo" rev-parse origin/feat/b)"
+S12m="$T/pmstate"; mkstate "$S12m" "$(cd "$D12/repo" && pwd -P)" "10 11 12"
+G12m="$T/pmgh"; mkgh "$G12m"
+FIX12m="$T/pmfix.jsonl"
+cat >"$FIX12m" <<EOF
+{"number":10,"title":"bottom","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/a","head":"$(git -C "$D12/repo" rev-parse "origin/feat/a")","base":"main","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}
+{"number":11,"title":"mid","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/b","head":"$(git -C "$D12/repo" rev-parse "origin/feat/b")","base":"feat/a","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}
+{"number":12,"title":"tip","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/c","head":"$(git -C "$D12/repo" rev-parse "origin/feat/c")","base":"feat/b","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}
+EOF
+check "pre-restack replay range contains a merge" "1" "$(git -C "$D12/repo" rev-list --merges --count origin/feat/a..origin/feat/b)"
+out="$(run_apply "$S12m" "$G12m" "$FIX12m" || true)"
+check_in "merge-preserving route reported" "$out" "merged to preserve merge commits"
+check_in "mixed push annotation reported" "$out" "merge-carrying members preserved via merge"
+check "original mid merge remains in mid" "yes" "$(contained "$D12/repo" "$pre_mid_merge" origin/feat/b)"
+check "mid carries original plus routing merge" "2" "$(git -C "$D12/repo" log origin/feat/b --merges --format='%H' | wc -l | tr -d ' ')"
+check "mid containment restored" "yes" "$(contained "$D12/repo" origin/feat/a origin/feat/b)"
+check "tip containment restored over preserved mid" "yes" "$(contained "$D12/repo" origin/feat/b origin/feat/c)"
+check "tip still carries the original mid merge" "yes" "$(contained "$D12/repo" "$pre_mid_merge" origin/feat/c)"
+
 echo "stack-restack: rebase conflict falls back to merge cascade"
 
 # revert construction: x exists in a1; feat/a edits then reverts x (net zero), so merging main is
@@ -287,7 +317,7 @@ echo "stack-restack: atomic lease — a moved remote branch rejects the whole ba
 
 # extraction: lift the engine functions for direct unit tests
 sed -n '/^restack_worktree()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_plan()/,/^}/p
-        /^restack_rebase_chain()/,/^}/p;/^restack_merge_chain()/,/^}/p;/^restack_push()/,/^}/p
+        /^restack_merge_member()/,/^}/p;/^restack_rebase_chain()/,/^}/p;/^restack_merge_chain()/,/^}/p;/^restack_push()/,/^}/p
         /^restack_repair_worktrees()/,/^}/p;/^worktree_holding()/,/^}/p
         /^chain_rows()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p;/^chain_member_rows()/,/^}/p
         /^targets()/,/^}/p;/^me()/,/^}/p;/^repo_dir()/,/^}/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
