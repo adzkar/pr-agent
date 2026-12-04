@@ -87,8 +87,10 @@ Chain state lives on the bottom PR's `map.json` entry (all lock-protected):
 (comment dedupe), `stack_repair_blocked`, `stack_phase`
 (`restacked`/`merging`/`verifying`/`merged`/`merge_blocked`/`merge_refused`/`blocked`),
 `stack_members`/`stack_tip_pr`/`stack_tip_sha`/`stack_orig_tip_base`/
-`stack_merge_style_used` (in-flight topology, persisted before the tip
-retarget), `stack_verify_started_at`, `stack_merged_at`, `stack_strays`.
+`stack_merge_style_used` (in-flight topology, persisted before the first
+mutation — the tip retarget, or the capability-gate park when merge commits
+are disallowed; once written it is authoritative across re-parks/resumes),
+`stack_verify_started_at`, `stack_merged_at`, `stack_strays`.
 `pr-agent reset N` clears them along with the sync/session keys.
 
 ## Flows

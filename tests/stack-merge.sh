@@ -493,6 +493,29 @@ printf 'true\ttrue\n' >"$W18/caps"
 out="$(run_apply "$W18" "$FIX18")"
 check_in "resume after enabling merge commits completes" "$out" "chain #10 complete"
 
+echo "stack-merge: gate park freezes the configured style for the resume dispatch"
+
+# a sequential chain parked at the capability gate never ran a merge leg, so without the park-time
+# freeze stack_merge_style_used would be unset — and the resume dispatch would silently merge
+# tip-style. The bottom-up merge order on resume is the regression witness: tip-style would open
+# with 'merge pr merge 19' instead.
+W22="$(mkworld w22)"
+FIX22="$T/fix22.jsonl"; fix3 "$FIX22"
+printf 'false\tfalse\n' >"$W22/caps"
+rm -f "$W22/state/repos/test__chain/merge_caps"
+seed "$W22" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+out="$(PR_AGENT_STACK_STYLE=sequential run_apply "$W22" "$FIX22")"
+check_in "sequential chain hits the same capability park" "$out" "doesn't allow merge-commit merges"
+check "gate park freezes the style" "sequential" "$(python3 -c "import json;print(json.load(open('$W22/state/repos/test__chain/map.json'))['prs']['10'].get('stack_merge_style_used',''))")"
+out="$(run_apply "$W22" "$FIX22")"
+check_in "still-disabled resume re-parks" "$out" "doesn't allow merge-commit merges"
+check "re-park preserves the frozen style" "sequential" "$(python3 -c "import json;print(json.load(open('$W22/state/repos/test__chain/map.json'))['prs']['10'].get('stack_merge_style_used',''))")"
+printf 'true\ttrue\n' >"$W22/caps"
+( sleep 6; echo MERGED >"$W22/pstate/11"; sleep 2; echo MERGED >"$W22/pstate/19" ) &
+out="$(run_apply "$W22" "$FIX22")"   # no env override — the frozen key must drive the dispatch
+check "bottom merged first after park resume" "merge pr merge 10" "$(grep '^merge' "$W22/mutations.log" 2>/dev/null | head -1 | sed 's/ --repo.*//')"
+check_in "sequential park resume completes" "$out" "chain #10 complete"
+
 echo "stack-merge: merge_refused resume preserves the original tip base for the unwind recipe"
 
 # scenario: the refusal parked with the tip already retargeted to main; while resolving, the user

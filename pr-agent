@@ -2264,8 +2264,14 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
     fi
     if ! merge_commits_allowed; then
       # permanent refusal surfaces before any mutation — persist the topology so the park freezes
-      # the chain out of rediscovery instead of re-forking this same halt every watch cycle
+      # the chain out of rediscovery instead of re-forking this same halt every watch cycle. The
+      # style freezes alongside it: without this key a sequential chain's resume would dispatch
+      # on an unset stack_merge_style_used and silently merge tip-style. An existing key is
+      # authoritative — re-parks while merges remain disabled must not overwrite it.
       map_set "$bottom" stack_members "$(chain_members "$bottom")"
+      local parked_style
+      parked_style="$(map_get "$bottom" stack_merge_style_used)"
+      [ -n "$parked_style" ] || map_set "$bottom" stack_merge_style_used "$STACK_STYLE"
       merge_park_hard "$bottom" "chain #$bottom"
       return 1
     fi

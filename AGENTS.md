@@ -424,6 +424,14 @@ the intent.
   must be canonicalized to an absolute path or rejected; never assume PATH
   lookup yields `/…`. Reference implementation: `canonicalize_devin` in
   `pr-agent`; fixtures: `tests/devin-preflight.sh`.
+- **Parked resumable state must capture dispatch-affecting configuration.**
+  A park before the first merge leg still has to persist every input the
+  resume dispatch needs — the capability gate writes `stack_merge_style_used`
+  alongside `stack_members`, because an unset key would silently fall back to
+  tip-style for a sequential chain. Once written, in-flight topology/style
+  keys are authoritative: a re-park must not overwrite them from the current
+  env. Reference implementation: `stack_merge_run`; fixtures:
+  `tests/stack-merge.sh`'s gate-park resume.
 
 ## Commit style
 
