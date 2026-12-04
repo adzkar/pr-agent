@@ -65,7 +65,7 @@ runscan() { # statedir [extraenv...] -> run stack_scan watch with the fixture ca
   ' 2>"$sd/scanerr.log"
 }
 
-runsync() { # statedir [extraenv...] -> run sync_scan watch with the fixture cache; spy log on stdout afterwards
+runsync() { # statedir [extraenv...] -> run sync_scan ${SYNCMODE:-watch} with the fixture cache; spy log + scan output on stdout afterwards
   local sd="$1"; shift
   rm -f "$sd/spy.log"
   env -i PATH=/usr/bin:/bin STATE_DIR="$sd" PRS_CACHE="$FIX" PRS_EXTRA="$sd/none.jsonl" MAP_FILE="$sd/map.json" \
@@ -77,7 +77,7 @@ runsync() { # statedir [extraenv...] -> run sync_scan watch with the fixture cac
     branch_head() { echo head$1; }
     pr_behind_base() { return 0; }   # everything behind — would sync unless excluded
     scan_sync_candidates() { echo "10 11"; }
-    sync_scan watch
+    sync_scan "${SYNCMODE:-watch}"
     wait 2>/dev/null || true
     cat "$STATE_DIR/spy.log" 2>/dev/null || true
   ' 2>"$sd/syncerr.log"
@@ -209,8 +209,11 @@ PY
 out="$(runsync "$SD11" STACK_MERGE=auto)"
 check "merge-refused members not synced" "" "$out"
 
-echo "stack-watch: sync exclusion is inert when stack automation is off"
+echo "stack-watch: sync exclusion protects in-flight chains even when automation is off"
 
+# a manual 'stack --apply' under the default off mode runs its merge legs without holding member
+# locks — the unconditional frozen-member scan is the only thing keeping main-sync out of the
+# live cascade (e.g. a watcher with MAIN_SYNC=1 running alongside the manual apply)
 SD10="$(mkh s10)"
 python3 - <<PY
 import json
@@ -218,7 +221,13 @@ d = {"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"}}}
 json.dump(d, open("$SD10/map.json","w"))
 PY
 out="$(runsync "$SD10" STACK_MERGE=off)"
-check "in-flight members sync when off" "2" "$(printf '%s\n' "$out" | grep -c '^sync' || true)"
+check "in-flight members not synced when off" "" "$out"
+
+echo "stack-watch: chain-owned skips are visible in report mode"
+
+out="$(runsync "$SD10" STACK_MERGE=off SYNCMODE=report)"
+case "$out" in *"skipped chain member(s) 10 11"*) echo "  ok   skip note names the members" ;; *) echo "  FAIL skip note — got: $out"; fail=1 ;; esac
+case "$out" in *"pr-agent reset"*) echo "  ok   skip note mentions the release path" ;; *) echo "  FAIL skip note release path — got: $out"; fail=1 ;; esac
 
 echo "stack-watch: members without an active chain still sync"
 
