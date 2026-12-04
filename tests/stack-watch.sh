@@ -65,6 +65,24 @@ runscan() { # statedir [extraenv...] -> run stack_scan watch with the fixture ca
   ' 2>"$sd/scanerr.log"
 }
 
+runsync() { # statedir [extraenv...] -> run sync_scan watch with the fixture cache; spy log on stdout afterwards
+  local sd="$1"; shift
+  rm -f "$sd/spy.log"
+  env -i PATH=/usr/bin:/bin STATE_DIR="$sd" PRS_CACHE="$FIX" PRS_EXTRA="$sd/none.jsonl" MAP_FILE="$sd/map.json" \
+      LOG_FILE="$sd/logs/l" PR_AUTHOR_FILTER=@me CONCURRENCY=4 MAX_FAILS=3 NOTIFY=0 MAIN_SYNC=1 "$@" bash -c '
+    . "'"$T"'/funcs.sh" 2>/dev/null
+    check_sync() { echo "sync $1" >>"$STATE_DIR/spy.log"; }
+    fetch_base() { return 0; }
+    base_sha() { echo deadbeef; }
+    branch_head() { echo head$1; }
+    pr_behind_base() { return 0; }   # everything behind — would sync unless excluded
+    scan_sync_candidates() { echo "10 11"; }
+    sync_scan watch
+    wait 2>/dev/null || true
+    cat "$STATE_DIR/spy.log" 2>/dev/null || true
+  ' 2>"$sd/syncerr.log"
+}
+
 echo "stack-watch: settings resolution"
 
 # extraction covers resolve_enum already (display-settings.sh); here assert the watch defaults end-to-end
@@ -170,35 +188,25 @@ import json
 d = {"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"}}}
 json.dump(d, open("$SD8/map.json","w"))
 PY
-env -i PATH=/usr/bin:/bin STATE_DIR="$SD8" PRS_CACHE="$FIX" PRS_EXTRA="$SD8/none.jsonl" MAP_FILE="$SD8/map.json" \
-    LOG_FILE="$SD8/logs/l" PR_AUTHOR_FILTER=@me CONCURRENCY=4 MAX_FAILS=3 NOTIFY=0 MAIN_SYNC=1 bash -c '
-  . "'"$T"'/funcs.sh" 2>/dev/null
-  check_sync() { echo "sync $1" >>"$STATE_DIR/spy.log"; }
-  fetch_base() { return 0; }
-  base_sha() { echo deadbeef; }
-  branch_head() { echo head$1; }
-  pr_behind_base() { return 0; }   # everything behind — would sync unless excluded
-  scan_sync_candidates() { echo "10 11"; }
-  sync_scan watch
-  cat "$STATE_DIR/spy.log" 2>/dev/null || true
-' >"$T/syncout.txt" 2>/dev/null || true
-check "in-flight members not synced" "" "$(cat "$T/syncout.txt")"
+out="$(runsync "$SD8" STACK_MERGE=auto)"
+check "in-flight members not synced" "" "$out"
+
+echo "stack-watch: sync exclusion is inert when stack automation is off"
+
+SD10="$(mkh s10)"
+python3 - <<PY
+import json
+d = {"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"}}}
+json.dump(d, open("$SD10/map.json","w"))
+PY
+out="$(runsync "$SD10" STACK_MERGE=off)"
+check "in-flight members sync when off" "2" "$(printf '%s\n' "$out" | grep -c '^sync' || true)"
+
+echo "stack-watch: members without an active chain still sync"
 
 SD9="$(mkh s9)"
-env -i PATH=/usr/bin:/bin STATE_DIR="$SD9" PRS_CACHE="$FIX" PRS_EXTRA="$SD9/none.jsonl" MAP_FILE="$SD9/map.json" \
-    LOG_FILE="$SD9/logs/l" PR_AUTHOR_FILTER=@me CONCURRENCY=4 MAX_FAILS=3 NOTIFY=0 MAIN_SYNC=1 bash -c '
-  . "'"$T"'/funcs.sh" 2>/dev/null
-  check_sync() { echo "sync $1" >>"$STATE_DIR/spy.log"; }
-  fetch_base() { return 0; }
-  base_sha() { echo deadbeef; }
-  branch_head() { echo head$1; }
-  pr_behind_base() { return 0; }
-  scan_sync_candidates() { echo "10 11"; }
-  sync_scan watch
-  for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$STATE_DIR/spy.log" ] && break; sleep 1; done
-  cat "$STATE_DIR/spy.log" 2>/dev/null || true
-' >"$T/syncout2.txt" 2>/dev/null || true
-check "members sync when not in-flight" "2" "$(cat "$T/syncout2.txt" 2>/dev/null | grep -c '^sync' || true)"
+out="$(runsync "$SD9" STACK_MERGE=auto)"
+check "members sync when not in-flight" "2" "$(printf '%s\n' "$out" | grep -c '^sync' || true)"
 
 echo
 if [ "$fail" -eq 0 ]; then echo "stack-watch: PASS"; else echo "stack-watch: FAILURES"; exit 1; fi
