@@ -177,3 +177,157 @@ re-checked where cheap during implementation (2026-12-04):
     extractions. The shipped harnesses extract those with single-line
     patterns. (Recorded here because it cost real debugging time in
     three of the four harnesses and will bite future extraction tests.)
+
+## Design decisions as built
+
+**D1 — Chain definition is strict and linear.** Members must be open,
+same-repo PRs linked `next.base == prev.branch` with length ≥ 2,
+bottoming at the default base. A non-default branch that is the base of
+two or more PRs (forked stack), duplicate head branches, any cycle, or
+an orphaned multi-PR segment makes the structure ineligible — reported
+as such, never half-executed. Detection is a union-find pass over the
+cache in `find_chains`; multiple unrelated PRs targeting the default
+branch are *not* a fork (each is a length-1 component and simply not a
+chain).
+
+**D2 — The readiness gate is unanimous and fresh.** Every member: state
+OPEN, not draft, not paused, `.review == APPROVED`, in watch scope.
+Pre-restack, `mergeable == CONFLICTING` is tolerated on non-bottom
+members (a drifted intermediate naturally shows conflicting); post-
+restack the pre-merge gate requires every member non-conflicting.
+Evaluation forces a cache refresh before merging — merging on stale
+approval state is the worst failure mode this feature has. A regression
+post-restack halts with the specific message
+`approval dismissed during restack — re-approve and re-run`, and the
+idempotent restack skip means the re-run goes straight to the gate.
+
+**D3 — Restack is script-mechanical, rebase-first, merge-fallback, with
+a hard halt on conflict.** As shipped: `restack_worktree` creates a
+per-run detached scratch worktree; `restack_plan` captures the
+destination tip and every member's original sha from freshly fetched
+`origin/<branch>` refs (never from cache — a mismatch defers as stale,
+rc 2, never a hard failure); `restack_rebase_chain` replays each
+member's own commits onto its parent's rewritten tip with the original
+parent sha as the rebase cutoff, *skipping* members whose parent is
+already contained (so a bottom branch carrying a `main-sync` merge
+commit is never flattened); a rebase conflict (plumbing-state detected)
+aborts and restarts the local cascade in merge mode from the original
+shas (`--no-ff --no-edit` merge commits); a merge conflict halts with a
+notification, a deduplicated bottom-PR comment, and resumable state —
+nothing was pushed. `restack_push` performs the single atomic refspec
+push; `restack_repair_worktrees` fast-forwards member worktrees only
+when they are clean, exactly at the original sha, and not the user's
+main checkout — dirty trees, unpushed commits, and the main checkout are
+left byte-untouched and flagged via `stack_repair_blocked` without
+blocking the server-side merge.
+
+**D4 — Tip-merge is the default; sequential is configurable.** Both
+require merge-commit capability. Before the one retargeting edit, the
+engine persists `stack_members`, `stack_tip_pr`, `stack_tip_sha`,
+`stack_orig_tip_base`, and `stack_phase=merging` on the bottom PR's map
+entry — `find_chains` reconstructs `merging`/`verifying` chains from
+that state and excludes their members from fresh topology discovery, so
+a crash or re-run mid-flight resumes instead of rediscovering a shorter
+chain. Verification polls member states (bounded ~10 min for the tip,
+~2 min for the cascade in manual mode) and records `merge_blocked` with
+the stray list on partial completion; re-running a `merge_blocked`
+chain re-verifies (the strays may have been resolved manually), and the
+comment dedupe key prevents repeat spam. Sequential style retargets and
+merges bottom-up per member, with the documented strict-protection
+caveat: on repos requiring up-to-date branches, each merge advances the
+base and strands the next member — sequential halts with an explanation
+there. `STACK_STYLE=tip|sequential` (default `tip`) resolves through
+`resolve_enum`.
+
+**D5 — Manual first, automation opt-in and OFF by default.**
+`pr-agent stack` (report) and `pr-agent stack --apply [chain-id]`
+(end-to-end execution) work regardless of `STACK_MERGE`. Watcher
+automation requires `STACK_MERGE=auto` explicitly. Both enum keys join
+`SETTINGS` via the new `resolve_enum` helper with the usual env → saved
+→ default fallthrough, `SETTING_NOTES` rejection reporting, and
+`save_config` pinning rules; neither is a display key, so no `CFG_SRC_*`
+marker involvement.
+
+**D6 — Chain execution is race-free and non-blocking in watch mode.**
+Any member with a live `running/` marker or held `locks/<pr>` defers the
+whole chain. In `watch_loop`, `stack_scan` runs before `sync_scan`; the
+parent acquires `locks/stack-<bottom>` plus sorted member locks
+synchronously (rolling back partial acquisitions — no TOCTOU), then
+forks the child. The child runs with `PRAGENT_STACK_PRELOCKED=1` so
+`restack_run` skips re-acquisition but still releases member locks
+immediately after worktree repair; the child's exit trap sweeps the
+stack lock and any member locks left by early deferral paths. In watch
+mode every state transition is non-blocking — one step per chain per
+cycle, never a sleep-poll — so a waiting stack never occupies a
+`CONCURRENCY` slot.
+
+**D7 — Idempotency keys on chain state.** `stack_key` is the SHA-256 of
+ordered `<number>:<head>` lines plus `base:<dest-sha>` when resolvable,
+recorded as the *last attempted* key before any leg can fail. The
+no-op gate is semantic, not key-based: when containment already holds,
+`restack_run` records `stack_restacked_key`/`stack_phase=restacked` and
+rewrites nothing — notably there is *no* phase-based skip in
+`stack_merge_run`, because a chain that drifted after reaching
+`restacked` must rewrite again (the containment check is the only
+correct no-op gate; this corrects an implementation revision made
+during #61). Rebase-fallback memory (`stack_rebase_failed_key`) is keyed
+to the chain key so new commits re-enable rebase. Failures back off per
+key with the `MAX_FAILS` pattern into `stack_blocked_key`; manual
+`--apply` ignores the backoff exactly like `sync --apply` does, while
+watch-mode automation skips blocked chains.
+
+**D8 — Automation never merges through failing protection.** CI
+freshness after a force-push is owned by GitHub (auto-merge /
+mergeability), not cache heuristics. A `gh pr merge` refusal is a
+retryable deferral in watch mode, never a reason to force anything.
+
+### Diverged from the original draft
+
+Recorded for traceability — the issue-chain drafts otherwise match what
+shipped:
+
+1. **Committer-identity probing was added** (constraint 7): the draft
+   assumed plumbing-state detection alone separates conflicts from hard
+   errors, but git creates rebase state before an identity failure
+   surfaces — so the engine probes identity upfront instead.
+2. **`SETTINGS` was deduplicated to one declaration** (the draft allowed
+   either; both copies were verbatim duplicates).
+3. **In-flight chains bypass the pre-restack gate in `--apply`**:
+   members legitimately flip MERGED mid-cascade — that is progress, not
+   a regression — so chains in `merging`/`verifying`/`merge_blocked`
+   resume without re-gating.
+4. **`merge_blocked` re-verifies on re-run** rather than deadlocking on
+   a "resolve first" message — the strays may have been merged manually,
+   and the dedupe key still caps comments at one per chain state.
+5. **No phase-based restack skip exists in the orchestrator** — see D7.
+6. **The `--force-with-lease` failure of a merge-mode push is exercised
+   in the harness as a discipline check** (merge-mode pushes must be
+   rejected non-fast-forward rather than forced) — a stronger guarantee
+   than the draft's text implied.
+
+## Rejected alternatives
+
+- **Bottom-up-sequential as the default style** — rejected as default
+  because strict "require branches to be up-to-date" protection strands
+  every member after the first merge; kept as `STACK_STYLE=sequential`
+  with the caveat documented and a clean halt.
+- **Agent-driven conflict resolution** — deferred; conflicts halt with
+  resumable state. The existing main-sync agent machinery is the obvious
+  future substrate.
+- **Merge-cascade as the primary rewrite mode** — kept as the fallback;
+  rebase-first preserves linear history in the common case.
+- **Squash/rebase-merge support** — rejected for v1: containment does
+  not survive either, so the cascade cannot work. Repos without
+  merge-commit capability halt with a clear explanation.
+- **Auto-retargeting intermediate PRs** — rejected: the verified cascade
+  does not need it, and every edit is noise in 10+ notification streams.
+- **Branch deletion as a cascade trigger** — rejected: unnecessary per
+  the verified behavior, and deletion policy belongs to the user/repo.
+- **`git branch -f` + per-branch push loops** — rejected: fails on
+  checked-out worktrees (fact 4) and risks half-rewritten remotes.
+- **Blocking poll loops in watch mode** — rejected: a sleeping chain
+  would starve `CONCURRENCY` for minutes; watch mode advances one
+  non-blocking step per cycle instead.
+- **Key-based restack idempotency** — rejected during implementation in
+  favor of the semantic containment check, which is correct under both
+  convergence and re-drift where a bare key comparison is not.
