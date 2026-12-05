@@ -1,7 +1,7 @@
 # pr-agent — agent rules
 
 > Read this before editing. The whole tool is **one file**: `pr-agent`
-> (~5200 lines of bash). The canonical docs are `README.md` (usage) and
+> (~5300 lines of bash). The canonical docs are `README.md` (usage) and
 > `docs/ARCHITECTURE.md` (code map + flows) — read the architecture doc
 > before touching anything past line 100.
 
@@ -19,8 +19,8 @@
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle (local git only) |
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
-| `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, auto-merge fallback, capability/refusal parking and backoff, topology persistence/resume, sequential style, cascade verification/strays |
-| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, synchronous lock ownership/child cleanup, in-flight/parked chain main-sync exclusion |
+| `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, auto-merge fallback, capability/refusal parking and backoff, topology persistence/resume, sequential style, cascade verification/strays, executor-lock coverage/contention |
+| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
@@ -385,8 +385,14 @@ the intent.
   exits, mask those signals inside the EXIT trap so a repeated signal cannot
   re-enter, and let the trap rmdir only recorded locks plus remove the scratch
   worktree — a path captured with `wt="$(helper)"` must be republished to the
-  global in the parent shell and cleared after successful cleanup. Reference
-  implementation: `restack_run`; fixtures: `tests/stack-restack.sh`
+  global in the parent shell and cleared after successful cleanup. `RST_LOCKS`
+  is the member-lock record released after the rewrite leg; `RST_STACK_LOCK`
+  is the chain executor lock held across the whole `stack_merge_run`
+  orchestration. Prelocked children must keep the parent's exact acquisition
+  list (`PRAGENT_STACK_MEMBERS`) — never re-derive the release record from a
+  cache that may have drifted. Reference implementation: `stack_merge_run` +
+  `restack_run`; fixtures: `tests/stack-merge.sh` executor-lock checks,
+  `tests/stack-watch.sh` drift/refork checks, and `tests/stack-restack.sh`
   contention/interruption checks.
 - **A feature toggle must gate the read side, not just the writer.**
   `UPDATE_CHECK` originally only stopped `maybe_update_check` from refreshing
