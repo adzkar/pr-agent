@@ -431,9 +431,12 @@ the default configuration are none: nothing happens until the user runs
 `pr-agent stack --apply` or sets `STACK_MERGE=auto`. `pr-agent reset N`
 clears the `stack_*` keys along with existing sync/session state.
 `watch_loop`'s startup lock sweep cleans orphaned `locks/stack-*` after
-crashed watchers; live/manual executor locks remain protected by their
-owner PID, and dead-owner remnants can be reclaimed without another
-restart.
+crashed watchers, but it consults owner metadata first: live/manual
+executor locks remain protected by their owner PID, stale directories are
+moved aside atomically before removal so competing breakers cannot both
+win, dead-owner remnants can be reclaimed without another restart, and
+ownership-checked releases cannot delete a lock re-acquired by another
+executor.
 
 ## Rollout and verification summary
 
@@ -462,10 +465,11 @@ Landed as four stacked implementation layers, each with its own harness:
 4. **Watcher automation** (`tests/stack-watch.sh`) — extracted-function
    scan gating: off-by-default, readiness/scope/pause enforcement,
    idle/lock deferral, blocked-key skip, synchronous sorted lock
-   acquisition after the `CONCURRENCY` slot with rollback, owner-aware
-   stale-lock recovery, executor-lock ownership across merge legs,
-   membership-drift safety, and `sync_scan` in-flight/parked-chain
-   exclusion with stale `sync_pending` cleanup.
+   acquisition after the `CONCURRENCY` slot with rollback, atomic
+   stale-lock breaking under racing breakers, ownership-checked releases,
+   live-lock-preserving startup sweeps, executor-lock ownership across
+   merge legs, membership-drift safety, and `sync_scan`
+   in-flight/parked-chain exclusion with stale `sync_pending` cleanup.
 
 All harnesses pass on macOS Bash 3.2 alongside the pre-existing suite
 (`smoke`, `review_verdict`, `author_match`, `title_wrap`,

@@ -1,7 +1,7 @@
 # pr-agent — agent rules
 
 > Read this before editing. The whole tool is **one file**: `pr-agent`
-> (~5400 lines of bash). The canonical docs are `README.md` (usage) and
+> (~5500 lines of bash). The canonical docs are `README.md` (usage) and
 > `docs/ARCHITECTURE.md` (code map + flows) — read the architecture doc
 > before touching anything past line 100.
 
@@ -16,11 +16,11 @@
 | `docs/adr/` | Architecture Decision Records (`0001-reviewer-bot-init.md`, etc.) |
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |
 | `tests/` | `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — extracted-function harness for `maybe_update_check`/`pending_update_version` |
-| `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle (local git only) |
+| `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle, non-PR GC validation, and manual run/tell live-vs-stale lock gates (local git only) |
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
 | `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, pinned-head auto-merge polling/fallback, capability/refusal parking and backoff, topology persistence + in-flight/`merge_refused` resumes including external completion, sequential style, cascade verification/strays, executor-lock coverage/contention |
-| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, owner-aware stale-lock recovery, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
+| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, atomic stale-lock breaking under racing breakers, ownership-checked releases, live-lock-preserving startup sweeps, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
@@ -33,7 +33,7 @@
 | `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
 | `tests/display-settings.sh` | Extracted-function fixtures for the settings resolver — precedence, `SRC_*` provenance, invalid-input notes (bash only) |
 | `tests/devin-flags.sh` | Extracted-function fixtures for `devin_flags` — exact permission/model/sandbox emission ordering, the deliberate whitespace word-splitting failure mode, and fresh/resume `run_agent` argv shapes with a stubbed `devin` (bash only) |
-| `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, pinned full/loading header extras, layout purity, incomplete-snapshot rejection, concurrent gathers |
+| `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, pinned full/loading header extras, lock-liveness reading markers, layout purity, incomplete-snapshot rejection, concurrent gathers |
 | `tests/status_grid.sh` | Handcrafted-snapshot fixtures driving `_layout` — logical-grid geometry (measured columns, TITLE allocation, optional LAST RUN/SESSION, pinned `TITLE_W`), bounded projection + `hoff`, blank-cell continuations, unicode/ANSI cells, compact tiny-terminal state |
 | `tests/status_nav.sh` | Extracted-function fixtures for the `-w` machinery — the `status_key` byte→key decoder (CSI/SS3, partial sequences, unknown-final requeue), `key_nav` clamps, `status_anchor` re-anchoring across rebuilds/evictions/resizes, `status_meta` geometry + record anchors |
 | `tests/status_model.sh` | Scratch-state + real-sqlite + isolated-HOME fixtures for the MODEL source chain — pin authority/probe skip/header extras/control-byte stripping plus control-only-pin fallthrough, live Devin-config default precedence and drift including XDG relocation plus JSONC comment/trailing-comma tolerance (including split block terminators), exact sid+worktree sessions fallback matching, router truthfulness (`adaptive` stays `adaptive`), switch/reset refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, missing/corrupt/old-schema/`sqlite3`-less sources degrade to `unknown`, read-only acquisition |
@@ -403,6 +403,18 @@ the intent.
   `restack_run`; fixtures: `tests/stack-merge.sh` executor-lock checks,
   `tests/stack-watch.sh` drift/refork checks, and `tests/stack-restack.sh`
   contention/interruption checks.
+- **`run_lock_*` is the only `locks/<name>` interface.** Busy and display
+  gates use `run_lock_live`, never a raw directory test: a dead-owner or
+  aged ownerless lock is stale evidence, while a live owner's lock must
+  survive watcher startup and foreign cleanup. Break stale locks only
+  through `run_lock_acquire`/`run_lock_break`'s atomic move-aside — never
+  an rm-owner → rmdir sequence at the shared path — and release through
+  ownership-checked `run_lock_release` so an old owner cannot delete a
+  re-acquired lock. Acquire/claim in the process that will hold the lock:
+  bash 3.2 has no `$BASHPID`, `run_lock_claim` derives the caller pid
+  through a directly spawned `sh`, and acquisition wrapped in command
+  substitution records that substitution's transient pid. Reference
+  fixtures: `tests/stack-watch.sh` lock-race/sweep/release checks.
 - **Concurrency slots are waited for before acquiring executor locks.**
   `stack_scan` must not sit on `locks/stack-*` or member locks while it is
   merely queued for `CONCURRENCY`; wait for the job slot, then acquire in

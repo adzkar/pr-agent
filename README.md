@@ -142,8 +142,10 @@ Caveats worth knowing:
   protection/head-pin refusal leaves the chain in `merge_refused` and automation parked until a
   manual `--apply` — no silent retry spin.
 - In the watcher, chains defer while another stack executor is active or any member has an agent
-  running or a lock held, and a ready chain wins over `main-sync` on its bottom PR — no wasted
-  sync sessions.
+  running or a lock held by a live owner, and a ready chain wins over `main-sync` on its bottom
+  PR — no wasted sync sessions. Executor/member locks carry owner metadata: dead-owner stale
+  locks are reclaimed instead of blocking forever, while watcher startup leaves live manual
+  applies untouched.
 - **Chain members are excluded from `main-sync` while the chain owns them.** Any member of a
   chain with persisted in-flight (`merging`/`verifying`) or parked (`merge_blocked`/
   `merge_refused`) state is skipped by sync in every mode, including `STACK_MERGE=off` — the
