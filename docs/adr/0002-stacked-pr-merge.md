@@ -179,11 +179,10 @@ watcher/merge-leg refinements re-checked after branch convergence
     `pr-agent` — the implementation deduplicated it to a single
     declaration (the duplicate was verbatim). `resolve_enum` had to join
     `tests/display-settings.sh`'s sed extraction list. `watch_loop`'s
-    in-loop `cd` discipline is preserved. `watch_loop`'s startup lock
-    sweep (`rm -rf "$STATE_DIR"/locks/*/`) automatically cleans orphaned
-    `locks/stack-*` directories after a crashed watcher, while owner-PID
-    lock metadata lets the same watcher break stale locks left by dead
-    children without touching live executors.
+    in-loop `cd` discipline is preserved. Its startup sweep is owner-aware
+    rather than a blanket `rm -rf`: live/manual executors keep their locks,
+    stale directories are moved aside under the serialized recovery mutex,
+    and dead-owner remnants can be reclaimed without another restart.
 12. **Extraction harnesses are sensitive to one-line functions.** A
     recurrent test-authoring trap: `sed -n '/^fn()/,/^}/p'` ranges never
     close for one-line functions like `map_set() { ...; }` (the closing
@@ -277,12 +276,17 @@ restack, merge, or verification steps it performs, so concurrent manual
 applies, watch children, and resumes defer rc 2 instead of entering the
 same cascade twice. `locks/*` carry an `owner` PID: a dead owner or an
 ownerless lock outside its creation window can be broken and reclaimed,
-while a live owner is never removed. In `watch_loop`,
-`stack_scan` runs before `sync_scan`; the parent waits for a
+while a live owner is never removed. The stale check, atomic move-aside,
+recreation, and owner claim are serialized through a persistent `lockf`
+mutex, so a competing breaker cannot move aside a just-recreated lock. In
+`watch_loop`, `stack_scan` runs before `sync_scan`; the parent waits for a
 `CONCURRENCY` slot first, then acquires `locks/stack-<bottom>` plus
 sorted member locks synchronously (rolling back partial acquisitions —
 no TOCTOU and no locks held while queued), then forks the child. The child
-claims the lock owners, runs with `PRAGENT_STACK_PRELOCKED=1`, and
+must claim every lock owner before mutation; if adoption fails, it rolls
+the handoff back with a serialized parent-aware release (or leaves a
+truncated ownerless lock for normal stale recovery) and retries on a later
+cycle. A successful child runs with `PRAGENT_STACK_PRELOCKED=1`, and
 `PRAGENT_STACK_MEMBERS` records the parent's exact acquisition list:
 membership drift while locked defers rather than rewriting or releasing
 foreign locks. Member locks are released immediately after a rewrite leg
@@ -433,10 +437,10 @@ clears the `stack_*` keys along with existing sync/session state.
 `watch_loop`'s startup lock sweep cleans orphaned `locks/stack-*` after
 crashed watchers, but it consults owner metadata first: live/manual
 executor locks remain protected by their owner PID, stale directories are
-moved aside atomically before removal so competing breakers cannot both
-win, dead-owner remnants can be reclaimed without another restart, and
-ownership-checked releases cannot delete a lock re-acquired by another
-executor.
+moved aside under the serialized recovery mutex before removal so competing
+breakers cannot both win or steal a just-recreated lock, dead-owner remnants
+can be reclaimed without another restart, and ownership-checked releases
+cannot delete a lock re-acquired by another executor.
 
 ## Rollout and verification summary
 
@@ -465,11 +469,13 @@ Landed as four stacked implementation layers, each with its own harness:
 4. **Watcher automation** (`tests/stack-watch.sh`) — extracted-function
    scan gating: off-by-default, readiness/scope/pause enforcement,
    idle/lock deferral, blocked-key skip, synchronous sorted lock
-   acquisition after the `CONCURRENCY` slot with rollback, atomic
-   stale-lock breaking under racing breakers, ownership-checked releases,
-   live-lock-preserving startup sweeps, executor-lock ownership across
-   merge legs, membership-drift safety, and `sync_scan`
-   in-flight/parked-chain exclusion with stale `sync_pending` cleanup.
+   acquisition after the `CONCURRENCY` slot with rollback, serialized
+   stale-lock recovery under racing breakers and an externally held mutex,
+   ownership-checked releases, failed-adoption handoff rollback,
+   live-lock/live-agent-preserving startup sweeps with `.stale.*` residue
+   cleanup, executor-lock ownership across merge legs,
+   membership-drift safety, and `sync_scan` in-flight/parked-chain exclusion
+   with stale `sync_pending` cleanup.
 
 All harnesses pass on macOS Bash 3.2 alongside the pre-existing suite
 (`smoke`, `review_verdict`, `author_match`, `title_wrap`,

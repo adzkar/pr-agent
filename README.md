@@ -10,7 +10,7 @@ starting cold.
 
 ## Requirements
 
-- macOS (uses BSD `date -j`, `stat -f`, `osascript`, `launchctl`)
+- macOS (uses BSD `date -j`, `stat -f`, `lockf`, `osascript`, `launchctl`)
 - `bash`, `git`, `jq`
 - [`gh`](https://cli.github.com) — authenticated
 - Devin CLI in `PATH` as `devin` (or point `DEVIN_BIN` at it) — `pr-agent on`
@@ -145,7 +145,7 @@ Caveats worth knowing:
   running or a lock held by a live owner, and a ready chain wins over `main-sync` on its bottom
   PR — no wasted sync sessions. Executor/member locks carry owner metadata: dead-owner stale
   locks are reclaimed instead of blocking forever, while watcher startup leaves live manual
-  applies untouched.
+  applies and still-running agents untouched.
 - **Chain members are excluded from `main-sync` while the chain owns them.** Any member of a
   chain with persisted in-flight (`merging`/`verifying`) or parked (`merge_blocked`/
   `merge_refused`) state is skipped by sync in every mode, including `STACK_MERGE=off` — the

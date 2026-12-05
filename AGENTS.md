@@ -20,7 +20,7 @@
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
 | `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, pinned-head auto-merge polling/fallback, capability/refusal parking and backoff, topology persistence + in-flight/`merge_refused` resumes including external completion, sequential style, cascade verification/strays, executor-lock coverage/contention |
-| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, atomic stale-lock breaking under racing breakers, ownership-checked releases, live-lock-preserving startup sweeps, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
+| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, serialized stale-lock recovery under racing breakers/externally held mutexes, ownership-checked releases, failed-adoption handoff rollback, live-lock/live-agent startup sweeps with `.stale.*` cleanup, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
@@ -407,17 +407,29 @@ the intent.
   gates use `run_lock_live`, never a raw directory test: a dead-owner or
   aged ownerless lock is stale evidence, while a live owner's lock must
   survive watcher startup and foreign cleanup. Break stale locks only
-  through `run_lock_acquire`/`run_lock_break`'s atomic move-aside — never
-  an rm-owner → rmdir sequence at the shared path — and release through
-  ownership-checked `run_lock_release` so an old owner cannot delete a
-  re-acquired lock. Acquire/claim in the process that will hold the lock:
-  bash 3.2 has no `$BASHPID`, and `run_lock_claim` derives the caller pid
-  through a directly spawned `sh` — never a `$$` fallback, which names the
-  parent in a forked child. If the claim write fails, acquisition fails
-  closed and leaves the ownerless directory for stale recovery rather than
-  removing whatever currently occupies the shared path; acquisition wrapped
-  in command substitution records that substitution's transient pid.
-  Reference fixtures: `tests/stack-watch.sh` lock-race/sweep/release checks.
+  through `run_lock_acquire`/`run_lock_break_stale`: they hold the
+  persistent `locks/.mutex` kernel mutex (`lockf` on fd 9) across the stale
+  check → atomic move-aside → recreate → claim sequence, so a competing
+  breaker cannot steal a just-recreated lock. The mutex is held only inside
+  those short critical sections — never fork a long-lived child
+  while fd 9 is open, because the inherited descriptor keeps the kernel
+  lock. Never use an rm-owner → rmdir sequence at the shared path.
+  Release through ownership-checked
+  `run_lock_release` so an old owner cannot delete a re-acquired lock.
+  Release is real-process-identity-bound just like acquisition: invoking it
+  in a subshell/command substitution different from the claimant silently
+  no-ops. `run_lock_release_inherited` is only for prelocked-child handoff
+  rollback before mutation — it accepts the child or its immediate parent
+  under the recovery mutex, and must not become a general foreign-release
+  path. Acquire/claim in the process that will hold the lock: bash 3.2 has
+  no `$BASHPID`, and `run_lock_claim` derives the caller pid through a
+  directly spawned `sh` — never a `$$` fallback, which names the parent in
+  a forked child. If the claim write fails, acquisition fails closed and
+  leaves the ownerless directory for stale recovery rather than removing
+  whatever currently occupies the shared path; acquisition wrapped in
+  command substitution records that substitution's transient pid.
+  Reference fixtures: `tests/stack-watch.sh` lock-race/mutex/adoption/
+  sweep/release checks.
 - **Concurrency slots are waited for before acquiring executor locks.**
   `stack_scan` must not sit on `locks/stack-*` or member locks while it is
   merely queued for `CONCURRENCY`; wait for the job slot, then acquire in
