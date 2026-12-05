@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fixtures for the watcher automation layer (#62). Extracted-function harness: the scan machinery
-# runs for real over fixture caches and scratch state; the forked child and the heavy merge engine
-# are spies/stubs. Covers settings resolution, scan gating (idle/blocked/scope/lock rules),
-# synchronous lock acquisition with rollback, and the sync_scan in-flight exclusion.
+# runs for real over fixture caches and scratch state; the heavy merge engine is stubbed. Covers
+# settings resolution, scan gating (idle/blocked/scope/lock rules), synchronous lock acquisition
+# with rollback, forked-child lock ownership/cleanup, and the sync_scan in-flight exclusion.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,16 +11,21 @@ check() { # name want got -> report
   if [ "$2" = "$3" ]; then echo "  ok   $1"
   else echo "  FAIL $1 — want '$2' got '$3'"; fail=1; fi
 }
+check_in() { # name haystack needle -> report
+  case "$2" in *"$3"*) echo "  ok   $1" ;; *) echo "  FAIL $1 — missing '$3' in: $2"; fail=1 ;; esac
+}
 
 T="$(mktemp -d /tmp/pr-agent-stack-watch.XXXXXX)"
 trap 'rm -rf "$T"' EXIT
 
 # --- extraction ------------------------------------------------------------------------
 
-sed -n '/^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
+sed -n '/^RST_WT=/p
+        /^restack_release_locks()/,/^}/p;/^restack_trap_cleanup()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_run()/,/^}/p
+        /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
         /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p;/^chain_gate_verdict()/,/^}/p;/^stack_key()/,/^}/p
-        /^chain_idle()/,/^}/p;/^stack_acquire_locks()/,/^}/p;/^stack_release_pr_locks()/,/^}/p
-        /^stack_scan()/,/^}/p;/^scan_sync_candidates()/,/^}/p;/^sync_scan()/,/^}/p
+        /^chain_idle()/,/^}/p;/^stack_acquire_locks()/,/^}/p
+        /^stack_fork_child()/,/^}/p;/^stack_scan()/,/^}/p;/^scan_sync_candidates()/,/^}/p;/^sync_scan()/,/^}/p
         /^targets()/,/^}/p;/^me()/p;/^repo()/p;/^repo_dir()/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
         /^branch_head()/,/^}/p;/^sync_key()/,/^}/p;/^pr_behind_base()/,/^}/p;/^fetch_base()/,/^}/p
         /^depf_match()/,/^}/p;/^unblock_pending()/,/^}/p;/^apply_unblock()/,/^}/p;/^scope_label()/,/^}/p
@@ -60,10 +65,27 @@ runscan() { # statedir [extraenv...] -> run stack_scan watch with the fixture ca
     check_sync() { echo "sync $1" >>"$STATE_DIR/spy.log"; }
     export -f stack_fork_child check_sync 2>/dev/null || true
     stack_scan watch
-    # give forked spies a beat to write
-    for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$STATE_DIR/spy.log" ] && break; sleep 1; done
+    wait 2>/dev/null || true   # the spy children exit immediately; wait keeps negative scans fast too
     cat "$STATE_DIR/spy.log" 2>/dev/null || true
   ' 2>"$sd/scanerr.log"
+}
+
+runsync() { # statedir [extraenv...] -> run sync_scan ${SYNCMODE:-watch} with the fixture cache; spy log + scan output on stdout afterwards
+  local sd="$1"; shift
+  rm -f "$sd/spy.log"
+  env -i PATH=/usr/bin:/bin STATE_DIR="$sd" PRS_CACHE="$FIX" PRS_EXTRA="$sd/none.jsonl" MAP_FILE="$sd/map.json" \
+      LOG_FILE="$sd/logs/l" PR_AUTHOR_FILTER=@me CONCURRENCY=4 MAX_FAILS=3 NOTIFY=0 MAIN_SYNC=1 "$@" bash -c '
+    . "'"$T"'/funcs.sh" 2>/dev/null
+    check_sync() { echo "sync $1" >>"$STATE_DIR/spy.log"; }
+    fetch_base() { return 0; }
+    base_sha() { echo deadbeef; }
+    branch_head() { echo head$1; }
+    pr_behind_base() { return 0; }   # everything behind — would sync unless excluded
+    scan_sync_candidates() { echo "10 11"; }
+    sync_scan "${SYNCMODE:-watch}"
+    wait 2>/dev/null || true
+    cat "$STATE_DIR/spy.log" 2>/dev/null || true
+  ' 2>"$sd/syncerr.log"
 }
 
 echo "stack-watch: settings resolution"
@@ -110,6 +132,96 @@ check "no fork with held lock"        "" "$out"
 check "stack lock rolled back"        "0" "$([ -d "$SD4/locks/stack-10" ] && echo 1 || echo 0)"
 check "no stray member lock grabbed"  "0" "$([ -d "$SD4/locks/10" ] && echo 1 || echo 0)"
 
+echo "stack-watch: held executor lock blocks in-flight refork"
+
+SD4D="$(mkh s4d)"
+echo '{"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"}}}' >"$SD4D/map.json"
+mkdir -p "$SD4D/locks/stack-10"   # live executor mid-merge-leg: member locks already released
+out="$(runscan "$SD4D" STACK_MERGE=auto)"
+check "in-flight chain not reforked"      "" "$out"
+check "member locks not grabbed on refork" "0" "$([ -d "$SD4D/locks/10" ] && echo 1 || echo 0)"
+check "foreign executor lock left intact"  "1" "$([ -d "$SD4D/locks/stack-10" ] && echo 1 || echo 0)"
+
+echo "stack-watch: forked child releases pre-acquired locks at exit"
+
+SD4B="$(mkh s4b)"
+mkdir -p "$SD4B/locks/10" "$SD4B/locks/11" "$SD4B/locks/stack-10"
+env -i PATH=/usr/bin:/bin STATE_DIR="$SD4B" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  stack_merge_run() { return 0; }   # no-restack transition: everything stays owned by the exit trap
+  stack_fork_child 10 10 11
+'
+check "no-restack child releases every lock" "0" "$(ls "$SD4B/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo "stack-watch: post-restack merge leg retains only the chain lock"
+
+SD4C="$(mkh s4c)"
+mkdir -p "$SD4C/locks/10" "$SD4C/locks/11" "$SD4C/locks/stack-10"
+env -i PATH=/usr/bin:/bin STATE_DIR="$SD4C" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  stack_merge_run() {
+    restack_release_locks   # what restack_run does once the rewrite leg finishes
+    [ -d "$STATE_DIR/locks/stack-10" ] && echo 1 >"$STATE_DIR/mid_stack"
+    [ ! -d "$STATE_DIR/locks/10" ] && [ ! -d "$STATE_DIR/locks/11" ] && echo 1 >"$STATE_DIR/mid_members"
+    return 0
+  }
+  stack_fork_child 10 10 11
+'
+check "member locks release before merge leg" "1" "$(cat "$SD4C/mid_members" 2>/dev/null || echo 0)"
+check "chain lock survives into merge leg"    "1" "$(cat "$SD4C/mid_stack" 2>/dev/null || echo 0)"
+check "chain lock releases at child exit"     "0" "$(ls "$SD4C/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo "stack-watch: prelocked membership drift keeps the parent's lock record"
+
+SD4E="$(mkh s4e)"
+mkdir -p "$SD4E/locks/10" "$SD4E/locks/11" "$SD4E/locks/stack-10"
+out="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SD4E" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  chain_members() { echo "10 12"; }   # cache drifted after the parent locked 10 11
+  restack_run_locked() { echo ran >"$STATE_DIR/rewrite-ran"; return 0; }
+  stack_merge_run() { restack_run "$1"; }
+  stack_fork_child 10 10 11
+' 2>&1)"
+check_in "membership drift defers the rewrite" "$out" "membership changed while locked"
+check "drifted rewrite never ran"          "0" "$([ -f "$SD4E/rewrite-ran" ] && echo 1 || echo 0)"
+check "departed parent-held lock released" "0" "$([ -d "$SD4E/locks/11" ] && echo 1 || echo 0)"
+check "no lock leaked after drift"         "0" "$(ls "$SD4E/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo "stack-watch: prelocked child accepts an unchanged member list"
+
+SD4F="$(mkh s4f)"
+mkdir -p "$SD4F/locks/10" "$SD4F/locks/11" "$SD4F/locks/stack-10"
+env -i PATH=/usr/bin:/bin STATE_DIR="$SD4F" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  chain_members() { echo "10 11"; }
+  restack_run_locked() { echo ran >"$STATE_DIR/rewrite-ran"; return 0; }
+  stack_merge_run() { restack_run "$1"; }
+  stack_fork_child 10 10 11
+'
+check "unchanged prelocked rewrite ran" "1" "$([ -f "$SD4F/rewrite-ran" ] && echo 1 || echo 0)"
+check "prelocked child released every lock" "0" "$(ls "$SD4F/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo "stack-watch: drifted-in foreign member lock is never released"
+
+SD4G="$(mkh s4g)"
+mkdir -p "$SD4G/locks/10" "$SD4G/locks/11" "$SD4G/locks/12" "$SD4G/locks/stack-10"
+out="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SD4G" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  chain_members() { echo "10 12"; }   # 12 drifted in while its own executor holds locks/12
+  restack_run_locked() { echo ran >"$STATE_DIR/rewrite-ran"; return 0; }
+  stack_merge_run() { restack_run "$1"; }
+  stack_fork_child 10 10 11
+' 2>&1)"
+check_in "foreign drifted member defers" "$out" "PR #12 is busy"
+check "foreign-drift rewrite never ran"   "0" "$([ -f "$SD4G/rewrite-ran" ] && echo 1 || echo 0)"
+check "foreign drifted lock preserved"    "1" "$([ -d "$SD4G/locks/12" ] && echo 1 || echo 0)"
+check "only the foreign lock remains"     "1" "$(ls "$SD4G/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
 echo "stack-watch: blocked key skips automation"
 
 SD5="$(mkh s5)"
@@ -128,6 +240,33 @@ json.dump(d, open("$SD5/map.json","w"))
 PY
 out="$(runscan "$SD5" STACK_MERGE=auto)"
 check "blocked chain not forked"  "" "$out"
+
+echo "stack-watch: merge-blocked chains stay manual"
+
+SD8B="$(mkh s8b)"
+echo '{"prs":{"10":{"stack_phase":"merge_blocked","stack_members":"10 11"}}}' >"$SD8B/map.json"
+out="$(runscan "$SD8B" STACK_MERGE=auto)"
+check "merge-blocked chain not forked" "" "$out"
+
+echo "stack-watch: merge-refused chains stay manual"
+
+SD8D="$(mkh s8d)"
+echo '{"prs":{"10":{"stack_phase":"merge_refused","stack_members":"10 11"}}}' >"$SD8D/map.json"
+out="$(runscan "$SD8D" STACK_MERGE=auto)"
+check "merge-refused chain not forked" "" "$out"
+
+echo "stack-watch: merge-blocked strays stay manual under a shifted bottom"
+
+FIXB="$T/fix-blocked.jsonl"
+cat >"$FIXB" <<'EOF'
+{"number":11,"title":"mid","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/b","head":"h11","base":"main","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}
+{"number":12,"title":"tip","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/c","head":"h12","base":"feat/b","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}
+EOF
+SD8C="$(mkh s8c)"
+echo "11 12" >"$SD8C/targets"
+echo '{"prs":{"10":{"stack_phase":"merge_blocked","stack_members":"10 11 12","stack_strays":"11 12"}}}' >"$SD8C/map.json"
+out="$(runscan "$SD8C" STACK_MERGE=auto PRS_CACHE="$FIXB")"
+check "shifted merge-blocked strays not forked" "" "$out"
 
 echo "stack-watch: out-of-scope member keeps the chain parked"
 
@@ -151,35 +290,45 @@ import json
 d = {"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"}}}
 json.dump(d, open("$SD8/map.json","w"))
 PY
-env -i PATH=/usr/bin:/bin STATE_DIR="$SD8" PRS_CACHE="$FIX" PRS_EXTRA="$SD8/none.jsonl" MAP_FILE="$SD8/map.json" \
-    LOG_FILE="$SD8/logs/l" PR_AUTHOR_FILTER=@me CONCURRENCY=4 MAX_FAILS=3 NOTIFY=0 MAIN_SYNC=1 bash -c '
-  . "'"$T"'/funcs.sh" 2>/dev/null
-  check_sync() { echo "sync $1" >>"$STATE_DIR/spy.log"; }
-  fetch_base() { return 0; }
-  base_sha() { echo deadbeef; }
-  branch_head() { echo head$1; }
-  pr_behind_base() { return 0; }   # everything behind — would sync unless excluded
-  scan_sync_candidates() { echo "10 11"; }
-  sync_scan watch
-  cat "$STATE_DIR/spy.log" 2>/dev/null || true
-' >"$T/syncout.txt" 2>/dev/null || true
-check "in-flight members not synced" "" "$(cat "$T/syncout.txt")"
+out="$(runsync "$SD8" STACK_MERGE=auto)"
+check "in-flight members not synced" "" "$out"
+
+echo "stack-watch: sync_scan skips parked chain members under auto"
+
+SD11="$(mkh s11)"
+python3 - <<PY
+import json
+d = {"prs":{"10":{"stack_phase":"merge_refused","stack_members":"10 11"}}}
+json.dump(d, open("$SD11/map.json","w"))
+PY
+out="$(runsync "$SD11" STACK_MERGE=auto)"
+check "merge-refused members not synced" "" "$out"
+
+echo "stack-watch: sync exclusion protects in-flight chains even when automation is off"
+
+# a manual 'stack --apply' under the default off mode runs its merge legs without holding member
+# locks — the unconditional frozen-member scan is the only thing keeping main-sync out of the
+# live cascade (e.g. a watcher with MAIN_SYNC=1 running alongside the manual apply)
+SD10="$(mkh s10)"
+python3 - <<PY
+import json
+d = {"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"}}}
+json.dump(d, open("$SD10/map.json","w"))
+PY
+out="$(runsync "$SD10" STACK_MERGE=off)"
+check "in-flight members not synced when off" "" "$out"
+
+echo "stack-watch: chain-owned skips are visible in report mode"
+
+out="$(runsync "$SD10" STACK_MERGE=off SYNCMODE=report)"
+case "$out" in *"skipped chain member(s) 10 11"*) echo "  ok   skip note names the members" ;; *) echo "  FAIL skip note — got: $out"; fail=1 ;; esac
+case "$out" in *"pr-agent reset"*) echo "  ok   skip note mentions the release path" ;; *) echo "  FAIL skip note release path — got: $out"; fail=1 ;; esac
+
+echo "stack-watch: members without an active chain still sync"
 
 SD9="$(mkh s9)"
-env -i PATH=/usr/bin:/bin STATE_DIR="$SD9" PRS_CACHE="$FIX" PRS_EXTRA="$SD9/none.jsonl" MAP_FILE="$SD9/map.json" \
-    LOG_FILE="$SD9/logs/l" PR_AUTHOR_FILTER=@me CONCURRENCY=4 MAX_FAILS=3 NOTIFY=0 MAIN_SYNC=1 bash -c '
-  . "'"$T"'/funcs.sh" 2>/dev/null
-  check_sync() { echo "sync $1" >>"$STATE_DIR/spy.log"; }
-  fetch_base() { return 0; }
-  base_sha() { echo deadbeef; }
-  branch_head() { echo head$1; }
-  pr_behind_base() { return 0; }
-  scan_sync_candidates() { echo "10 11"; }
-  sync_scan watch
-  for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$STATE_DIR/spy.log" ] && break; sleep 1; done
-  cat "$STATE_DIR/spy.log" 2>/dev/null || true
-' >"$T/syncout2.txt" 2>/dev/null || true
-check "members sync when not in-flight" "2" "$(cat "$T/syncout2.txt" 2>/dev/null | grep -c '^sync' || true)"
+out="$(runsync "$SD9" STACK_MERGE=auto)"
+check "members sync when not in-flight" "2" "$(printf '%s\n' "$out" | grep -c '^sync' || true)"
 
 echo
 if [ "$fail" -eq 0 ]; then echo "stack-watch: PASS"; else echo "stack-watch: FAILURES"; exit 1; fi

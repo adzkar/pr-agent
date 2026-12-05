@@ -1,6 +1,6 @@
 # Architecture
 
-`pr-agent` is a single bash script (~3300 lines). It polls GitHub for new PR
+`pr-agent` is a single bash script (~5300 lines). It polls GitHub for new PR
 feedback and hands each round to a **persistent Devin CLI session per PR**
 running inside that PR's dedicated git worktree — so the agent keeps context
 across review rounds and never touches your checkout.
@@ -14,26 +14,26 @@ Sections are delimited by `# --- name ---` banners, in file order:
 
 | Section | Approx. lines | Contents |
 | --- | --- | --- |
-| header + bootstrap | 1–145 | Usage doc comment, `set -euo pipefail`, `VERSION`/`UPDATE_REPO`/`STATE_ROOT`/`DEVIN_BIN`/`SELF`, `die` |
-| per-repo state | 146–185 | `slug_of`, `git_repo_name`, `migrate_legacy_state` (pre-per-repo flat layout → `repos/<slug>`), `resolve_repo_slug` → `REPO_SLUG`, `STATE_DIR` + state paths (`PID_FILE`, `MAP_FILE`, `LOG_FILE`, `PRS_CACHE`, `PRS_EXTRA`, `PRS_LOCK`) |
-| settings | 186–346 | `SETTINGS`/`DISPLAY_SETTINGS` key lists, `resolve_str`/`resolve_num`/`resolve_enum`/`load_settings` — env → saved `CFG_*` → default resolution with `SRC_<name>` provenance (a `CFG_SRC_<name>=default` file marker demotes a saved value to `default`, but `cfg_src` gates the consult to `DISPLAY_SETTINGS` keys — foreign markers are inert; `invalid` inputs rejected into `SETTING_NOTES`, files untouched); the documented `PR_AGENT_*` env name is passed explicitly (six differ from `PR_AGENT_<setting>` — `MODE`→`PERM_MODE` etc.); `setting_src`, `apply_status_defaults`, `save_config` (v2 header; persists only env|saved-provenance keys — defaults stay unpinned; `CFG_SRC_*` lines are managed, foreign lines preserved), `log`, `notify` (osascript) |
-| repo context | 347–369 | `repo`/`repo_dir`/`me` accessors, `need_repo`, `detect_repo` (writes repo, repo_dir, me, base into state) |
-| map | 370–402 | `map.json` accessors (`map_get/set/del/rm/num`) behind `with_map_lock`; `with_lock` is the generic mkdir lock (~10 s stale break) |
-| PR list | 403–510 | `refresh_prs` — one `gh pr list` call → `prs.jsonl` cache, published tmp+`mv` (number, title, state, draft, review, updated, branch, head, base, mergeable, ci, ci_failed, body, cross, author — `review` is `reviewDecision`, derived from non-author `reviews` (latest opinionated per reviewer) when empty); `backfill_prs` — one `gh pr view` per tracked PR missing from both caches → `prs_extra.jsonl` (once each ever; `prs_extra_merge` appends under `prs.lock` + tmp/`mv` so concurrent dashboards never see a partial file); `pr_info` (list first, extras fallback), `targets` ("all" mode scoped by `PR_AUTHOR_FILTER` via `PR_AUTHOR_JQ`), `scope_label` (that scope as display text) |
-| feedback collection | 511–589 | `fetch_feedback` (3 `gh api` endpoints + `synthetic_feedback`), `seed_seen`, `filter_feedback` (seen/author/bot/skip rules; optional seen-file arg so status can count without touching watcher markers), `pending_feedback` |
-| failed review runs | 590–711 | `handle_review_failure` + helpers (`retry_cutoff`, `review_failure_plan`, `retry_reset_if_reviewed`) — pings the review bot (`RETRY_MSG`) on `Review failed:` notices, `RETRY_MAX` cap, `retry_cutoff` keeps pre-existing failures manual-only |
-| formatting | 712–728 | `format_feedback` — jsonl → markdown prompt sections |
-| worktree | 729–819 | `ensure_worktree` (`<repo>-pr-<N>` next to the main checkout), `worktree_holding`/`still_blocked` (local-only `git worktree list` probes — `still_blocked` rc: 0 blocked / 1 confirmed free / 2 indeterminate), `setup_worktree` (copies `.env*`/`config.local.json`, reuses `node_modules` when manifests match else `bun install --frozen-lockfile`, husky prepare), `sync_worktree` |
-| main-sync | 820–1081 | Post-merge catch-up: `sync_scan` → `check_sync` merges base into PR branch **via the PR's agent session**, then `verify_synced` + `apply_unblock` (dep-gated draft unbanner/ready, `sync_unblock` state machine); rc 4 defers like a busy session — no `sync_fails`; `sync_scan watch` skips `worktree_blocked` PRs outright |
-| stacked-pr chains | 1082–2281 | Chain detection + execution: `chain_rows`/`find_chains` (union-find over the open same-repo PR cache — forks, duplicate heads, cycles, orphaned segments; in-flight `merging`/`verifying` members excluded from fresh discovery and their chains reconstructed from persisted `stack_members`), `chain_gate` (per-member readiness, pre-restack vs pre-merge conflict strictness), `chain_containment` (fetch + cached-head equality + bottom-up ancestry), `stack_key` (SHA-256 over ordered members/heads + destination SHA); `restack_*` — per-run detached scratch-worktree rebase cascade with merge fallback, plumbing-state conflict detection, single `--atomic` push (`--force-with-lease` in rebase mode, ff-only in merge mode), clean-worktree repair, ordered lock acquisition with rollback, keyed backoff; `repo_merge_caps`/`merge_tip`/`merge_sequential`/`merge_verify_cascade`/`stack_merge_run` — in-flight topology persisted before the tip retarget, `--match-head-commit` pinning, auto-merge with direct fallback, cascade verification with stray surfacing, phase-based resume; `chain_idle`/`stack_acquire_locks`/`stack_release_pr_locks`/`stack_fork_child`/`stack_scan` — watch-mode automation: synchronous pre-fork lock acquisition (no TOCTOU), one non-blocking transition per chain per cycle |
-| agent | 2282–2383 | `build_prompt`, `devin_flags`, `session_ids`/`new_session_id` (diff `devin list` before/after), `run_agent` (resume `devin -r` else start new; `ensure_worktree` rc 4 → `worktree_blocked`) |
-| per-PR check | 2384–2459 | `check_pr` — the per-PR round; `skip_reason` |
-| watcher | 2460–2664 | `watch_loop` (re-cd's to `repo_dir` each cycle; re-probes `worktree_blocked` PRs via `still_blocked`), `pid_is_watcher`/`is_running`, `pr_sig`, `install_launchd` (launchd plist), `cmd_on`, `kill_agents`, `cmd_off` |
-| reviewer-bot init | 2665–2965 | First-time reviewer-bot initialization: `normalize_bots_input`/`save_config_value` (pure primitives — parser + targeted single-key atomic config writer), `effective_bots` (the `none` sentinel normalized away — defined in settings because `load_settings` runs first; consumers read `EBOTS`), `resolve_init_repo` (offline, never the `current` fallback), `detect_reviewer_bots` (one bounded GraphQL query — `__typename == "Bot"` because the API strips `[bot]` suffixes — never `gh pr list`), `prompt_reviewer_bots`/`select_reviewer_bots`/`warn_bots_entry` (suffixless + 404-only warn-only checks), `cmd_init` (writes only `config`) |
-| manual commands | 2966–3182 | `need_pr`/`need_real_pr`/`gh_err_not_pr` (every command acting on a user-supplied N — `on`/`add` targets included — resolves it through `need_real_pr`'s `gh pr view` first, `sync --apply` excepted (own resolution); `gh_err_not_pr` reads the stderr — only "Could not resolve to a PullRequest" marks a non-PR), `run`, `tell`/`_tell`, `attach`, `retry`, `peek`, `mark-seen`, `forget_pr`, `gc`, `sync`, `config`, `logs` (`version` is a dispatch one-liner) |
-| self-update | 3183–3304 | `ver_gt`, `latest_release_tag`, `cmd_update` — downloads release assets from `UPDATE_REPO`, verifies sha256, atomic-installs over the (symlink-resolved) install; `maybe_update_check`/`pending_update_version` — throttled background release check (OMZ-style), both gated on `UPDATE_CHECK` |
-| status rendering | 3305–4835 | `fmt_*`, `cell_ops` — one `LC_ALL=C` awk engine for display-cell ops (UTF-8 decode → wcwidth-style classes; ANSI escapes transparent): `len`/`max`/`ws`/`cut`/`trunc`/`proj`/`clip`/`pos` — backing `trunc`/`pad`/`vis_len`/`phys_lines`/`wrap` so `${#var}` is never used as a display width — `draw_*`, `status_prs`, `status_pending_count`/`refresh_status_pending` (pending counts without `seed_seen` — an absent marker gets `last_seen_ts` applied in memory), `refresh_blocked_flags` (lazy `still_blocked` re-probe — clears a freed flag even with the watcher off), `sessions_db_path`/`sessions_db_ok`/`status_model_lookup`/`refresh_status_models` — the MODEL column's source: the Devin sessions index (`sessions.db`), one schema-gated `sqlite3 -readonly` probe per process, exact session-id + worktree-dir match (`''` = unknown), bounded cache publish — `recent_event_groups`/`recent_events`, `status_gather` — emits the versioned JSON snapshot and is the *only* side-effecting stage (cache refresh + lock-protected blocked-flag maintenance); `review_cell`/`state_cell` (pure: read the record's snapshot fields; only side effect is the `H_*` hint buckets), `render_hint`, `status_layout` — pure paint: `status_table` builds the logical grid + scroll geometry (frozen `[0,gutter)` PR gutter, `ST_VREG`/`ST_MAXVOFF`/`ST_MAXHOFF`, per-record line anchors), `status_view` composes one frame — whole table (plain) or a two-axis `[hoff,voff)` window behind pinned rules (watch) — `status_meta` reports the geometry + anchors; `render_status` (gather → temp file → layout), `status_watch` — the interactive `-w` loop: alt-screen + cursor-hidden + `-icanon -echo` lifecycle with an `EXIT` restore trap plus a private `TMPDIR` (`WATCH_TMPD`) the trap `rm -rf`s — the snapshot, `.new`/`.done`, and every gather-internal tempfile can't leak on signal exits — signal traps only set flags (`WATCH_SIG`, `WATCH_RESIZE`) that the input loop drains through the ordinary quit/repaint paths, so nothing runs in trap context — `snapshot_valid`/`worker_kill`/`run_bounded` bound and gate the single background gather worker `status_watch` spawns inline (deadline-driven adoption, `.new`+`.done` transfer), `status_key`/`key_nav` (CSI/SS3 key decoder → `hoff`/`voff` mutation), `status_anchor`/`anchor_update` (re-anchor the same record line across rebuilds/resizes), `cell_ops clip` frame clip; `cmd_status` (interactive gate + non-interactive fallback), `usage` |
-| dispatch | 4836–end | `case "$1"` router (`usage` sits just above the banner) — inline cases: `add`/`rm`, `pause`/`resume`, `reset`, `reset-rounds`, `map`, `version`, `help`; `_loop`/`_check`/`_tell`/`_ensure`/`_blocked`/`_gather`/`_layout` are internal entries (`_gather` prints the status snapshot, `_layout` renders one — `tests/status_snapshot.sh` and `tests/status_grid.sh` drive both). `maybe_update_check` runs just before dispatch; the notice is skipped for internal/machine-readable commands (`_loop` logs it) |
+| header + bootstrap | 1–147 | Usage doc comment, `set -euo pipefail`, `VERSION`/`UPDATE_REPO`/`STATE_ROOT`/`DEVIN_BIN`/`SELF`, `die` |
+| per-repo state | 148–187 | `slug_of`, `git_repo_name`, `migrate_legacy_state` (pre-per-repo flat layout → `repos/<slug>`), `resolve_repo_slug` → `REPO_SLUG`, `STATE_DIR` + state paths (`PID_FILE`, `MAP_FILE`, `LOG_FILE`, `PRS_CACHE`, `PRS_EXTRA`, `PRS_LOCK`) |
+| settings | 188–348 | `SETTINGS`/`DISPLAY_SETTINGS` key lists, `resolve_str`/`resolve_num`/`resolve_enum`/`load_settings` — env → saved `CFG_*` → default resolution with `SRC_<name>` provenance (a `CFG_SRC_<name>=default` file marker demotes a saved value to `default`, but `cfg_src` gates the consult to `DISPLAY_SETTINGS` keys — foreign markers are inert; `invalid` inputs rejected into `SETTING_NOTES`, files untouched); the documented `PR_AGENT_*` env name is passed explicitly (six differ from `PR_AGENT_<setting>` — `MODE`→`PERM_MODE` etc.); `setting_src`, `apply_status_defaults`, `save_config` (v2 header; persists only env|saved-provenance keys — defaults stay unpinned; `CFG_SRC_*` lines are managed, foreign lines preserved), `log`, `notify` (osascript) |
+| repo context | 349–371 | `repo`/`repo_dir`/`me` accessors, `need_repo`, `detect_repo` (writes repo, repo_dir, me, base into state) |
+| map | 372–404 | `map.json` accessors (`map_get/set/del/rm/num`) behind `with_map_lock`; `with_lock` is the generic mkdir lock (~10 s stale break) |
+| PR list | 405–512 | `refresh_prs` — one `gh pr list` call → `prs.jsonl` cache, published tmp+`mv` (number, title, state, draft, review, updated, branch, head, base, mergeable, ci, ci_failed, body, cross, author — `review` is `reviewDecision`, derived from non-author `reviews` (latest opinionated per reviewer) when empty); `backfill_prs` — one `gh pr view` per tracked PR missing from both caches → `prs_extra.jsonl` (once each ever; `prs_extra_merge` appends under `prs.lock` + tmp/`mv` so concurrent dashboards never see a partial file); `pr_info` (list first, extras fallback), `targets` ("all" mode scoped by `PR_AUTHOR_FILTER` via `PR_AUTHOR_JQ`), `scope_label` (that scope as display text) |
+| feedback collection | 513–591 | `fetch_feedback` (3 `gh api` endpoints + `synthetic_feedback`), `seed_seen`, `filter_feedback` (seen/author/bot/skip rules; optional seen-file arg so status can count without touching watcher markers), `pending_feedback` |
+| failed review runs | 592–713 | `handle_review_failure` + helpers (`retry_cutoff`, `review_failure_plan`, `retry_reset_if_reviewed`) — pings the review bot (`RETRY_MSG`) on `Review failed:` notices, `RETRY_MAX` cap, `retry_cutoff` keeps pre-existing failures manual-only |
+| formatting | 714–730 | `format_feedback` — jsonl → markdown prompt sections |
+| worktree | 731–821 | `ensure_worktree` (`<repo>-pr-<N>` next to the main checkout), `worktree_holding`/`still_blocked` (local-only `git worktree list` probes — `still_blocked` rc: 0 blocked / 1 confirmed free / 2 indeterminate), `setup_worktree` (copies `.env*`/`config.local.json`, reuses `node_modules` when manifests match else `bun install --frozen-lockfile`, husky prepare), `sync_worktree` |
+| main-sync | 822–1091 | Post-merge catch-up: `sync_scan` → `check_sync` merges base into PR branch **via the PR's agent session**, then `verify_synced` + `apply_unblock` (dep-gated draft unbanner/ready, `sync_unblock` state machine); rc 4 defers like a busy session — no `sync_fails`; `sync_scan watch` skips `worktree_blocked` PRs outright; the frozen-chain-member exclusion is unconditional — a manual `stack --apply` runs its merge legs without holding member locks, so the scan is the only guard against mid-cascade sync corruption; skips are surfaced in report/apply output and `reset` releases stranded state |
+| stacked-pr chains | 1092–2656 | Chain detection + execution: `chain_rows`/`chain_inflight`/`chain_frozen`/`find_chains` (union-find over the open same-repo PR cache — forks, duplicate heads, cycles, orphaned segments; active `merging`/`verifying` and parked `merge_blocked`/`merge_refused` members excluded from fresh discovery and their chains reconstructed from persisted `stack_members`), `chain_gate` (per-member readiness, pre-restack vs pre-merge conflict strictness), `chain_containment` (fetch + cached-head equality + bottom-up ancestry), `stack_key` (SHA-256 over ordered members/heads + destination SHA); `restack_*` — per-run detached scratch-worktree rebase cascade with merge fallback, plumbing-state conflict detection, single `--atomic` push (`--force-with-lease` in rebase mode, ff-only in merge mode), clean-worktree repair, ordered lock acquisition with rollback, keyed backoff; `repo_merge_caps`/`merge_tip`/`merge_sequential`/`merge_verify_cascade`/`stack_merge_run_locked`/`stack_merge_run` — in-flight topology persisted before the tip retarget, `--match-head-commit` pinning, auto-merge with direct fallback, counted backoff for transient merge refusals (pending checks, unknown mergeability, and armed auto-merge stay neutral), permanent capability refusals parked immediately as `merge_refused` (cached negatives re-probed fresh so a stale cache never blocks a resume), cascade verification with stray surfacing, phase-based resume, and executor-lock mutual exclusion across the whole orchestration; `chain_idle`/`stack_acquire_locks`/`stack_fork_child`/`stack_scan` — watch-mode automation: synchronous pre-fork lock acquisition (no TOCTOU), one non-blocking transition per chain per cycle, and halted-merge exclusion (`merge_refused` bottoms, a `merge_blocked` bottom, or any recorded stray intersecting a rediscovered chain stay manual) |
+| agent | 2657–2758 | `build_prompt`, `devin_flags`, `session_ids`/`new_session_id` (diff `devin list` before/after), `run_agent` (resume `devin -r` else start new; `ensure_worktree` rc 4 → `worktree_blocked`) |
+| per-PR check | 2759–2834 | `check_pr` — the per-PR round; `skip_reason` |
+| watcher | 2835–3039 | `watch_loop` (re-cd's to `repo_dir` each cycle; re-probes `worktree_blocked` PRs via `still_blocked`), `pid_is_watcher`/`is_running`, `pr_sig`, `install_launchd` (launchd plist), `cmd_on`, `kill_agents`, `cmd_off` |
+| reviewer-bot init | 3040–3340 | First-time reviewer-bot initialization: `normalize_bots_input`/`save_config_value` (pure primitives — parser + targeted single-key atomic config writer), `effective_bots` (the `none` sentinel normalized away — defined in settings because `load_settings` runs first; consumers read `EBOTS`), `resolve_init_repo` (offline, never the `current` fallback), `detect_reviewer_bots` (one bounded GraphQL query — `__typename == "Bot"` because the API strips `[bot]` suffixes — never `gh pr list`), `prompt_reviewer_bots`/`select_reviewer_bots`/`warn_bots_entry` (suffixless + 404-only warn-only checks), `cmd_init` (writes only `config`) |
+| manual commands | 3341–3557 | `need_pr`/`need_real_pr`/`gh_err_not_pr` (every command acting on a user-supplied N — `on`/`add` targets included — resolves it through `need_real_pr`'s `gh pr view` first, `sync --apply` excepted (own resolution); `gh_err_not_pr` reads the stderr — only "Could not resolve to a PullRequest" marks a non-PR), `run`, `tell`/`_tell`, `attach`, `retry`, `peek`, `mark-seen`, `forget_pr`, `gc`, `sync`, `config`, `logs` (`version` is a dispatch one-liner) |
+| self-update | 3558–3679 | `ver_gt`, `latest_release_tag`, `cmd_update` — downloads release assets from `UPDATE_REPO`, verifies sha256, atomic-installs over the (symlink-resolved) install; `maybe_update_check`/`pending_update_version` — throttled background release check (OMZ-style), both gated on `UPDATE_CHECK` |
+| status rendering | 3680–5210 | `fmt_*`, `cell_ops` — one `LC_ALL=C` awk engine for display-cell ops (UTF-8 decode → wcwidth-style classes; ANSI escapes transparent): `len`/`max`/`ws`/`cut`/`trunc`/`proj`/`clip`/`pos` — backing `trunc`/`pad`/`vis_len`/`phys_lines`/`wrap` so `${#var}` is never used as a display width — `draw_*`, `status_prs`, `status_pending_count`/`refresh_status_pending` (pending counts without `seed_seen` — an absent marker gets `last_seen_ts` applied in memory), `refresh_blocked_flags` (lazy `still_blocked` re-probe — clears a freed flag even with the watcher off), `sessions_db_path`/`sessions_db_ok`/`status_model_lookup`/`refresh_status_models` — the MODEL column's source: the Devin sessions index (`sessions.db`), one schema-gated `sqlite3 -readonly` probe per process, exact session-id + worktree-dir match (`''` = unknown), bounded cache publish — `recent_event_groups`/`recent_events`, `status_gather` — emits the versioned JSON snapshot and is the *only* side-effecting stage (cache refresh + lock-protected blocked-flag maintenance); `review_cell`/`state_cell` (pure: read the record's snapshot fields; only side effect is the `H_*` hint buckets), `render_hint`, `status_layout` — pure paint: `status_table` builds the logical grid + scroll geometry (frozen `[0,gutter)` PR gutter, `ST_VREG`/`ST_MAXVOFF`/`ST_MAXHOFF`, per-record line anchors), `status_view` composes one frame — whole table (plain) or a two-axis `[hoff,voff)` window behind pinned rules (watch) — `status_meta` reports the geometry + anchors; `render_status` (gather → temp file → layout), `status_watch` — the interactive `-w` loop: alt-screen + cursor-hidden + `-icanon -echo` lifecycle with an `EXIT` restore trap plus a private `TMPDIR` (`WATCH_TMPD`) the trap `rm -rf`s — the snapshot, `.new`/`.done`, and every gather-internal tempfile can't leak on signal exits — signal traps only set flags (`WATCH_SIG`, `WATCH_RESIZE`) that the input loop drains through the ordinary quit/repaint paths, so nothing runs in trap context — `snapshot_valid`/`worker_kill`/`run_bounded` bound and gate the single background gather worker `status_watch` spawns inline (deadline-driven adoption, `.new`+`.done` transfer), `status_key`/`key_nav` (CSI/SS3 key decoder → `hoff`/`voff` mutation), `status_anchor`/`anchor_update` (re-anchor the same record line across rebuilds/resizes), `cell_ops clip` frame clip; `cmd_status` (interactive gate + non-interactive fallback), `usage` |
+| dispatch | 5211–end | `case "$1"` router (`usage` sits just above the banner) — inline cases: `add`/`rm`, `pause`/`resume`, `reset`, `reset-rounds`, `map`, `version`, `help`; `_loop`/`_check`/`_tell`/`_ensure`/`_blocked`/`_gather`/`_layout` are internal entries (`_gather` prints the status snapshot, `_layout` renders one — `tests/status_snapshot.sh` and `tests/status_grid.sh` drive both). `maybe_update_check` runs just before dispatch; the notice is skipped for internal/machine-readable commands (`_loop` logs it) |
 
 ## On-disk state
 
@@ -63,6 +63,7 @@ Sections are delimited by `# --- name ---` banners, in file order:
     status_models              # "pr model" lines — last observed session-model evidence (from the Devin sessions index)
     retry_cutoff               # ISO ts; bot failures older than this stay manual
     locks/<pr>                 # mkdir lock: a check_pr round is in flight
+    locks/stack-<bottom>       # mkdir lock: a stack executor (restack + merge/verify orchestration) is in flight
     running/<pr>               # "pid epoch new|resume" while an agent runs
     seen/<pr>                  # handled feedback keys, one per line
     feedback/<pr>.jsonl        # items of the last round (for --force reruns)
@@ -71,7 +72,7 @@ Sections are delimited by `# --- name ---` banners, in file order:
 
 `map.json` → `{prs: {<pr>: {session_id, worktree, branch, rounds, fail_count,
 gave_up, sig, last_seen_ts, last_head_sha, last_run_at, paused, skip_logged,
-worktree_blocked, blocked_logged, sync_*, retry_*}}}` — all values strings;
+worktree_blocked, blocked_logged, sync_*, retry_*, stack_*}}}` — all values strings;
 `map_num` coerces empty → 0.
 
 Feedback items are jsonl `{key, ts, kind, author, body, url, …}` with
@@ -80,13 +81,17 @@ Feedback items are jsonl `{key, ts, kind, author, body, url, …}` with
 
 Chain state lives on the bottom PR's `map.json` entry (all lock-protected):
 `stack_key` (last attempted chain state hash), `stack_restacked_key`,
-`stack_rebase_failed_key` (merge-mode fallback marker), `stack_blocked_key`
-+ `stack_fails`/`stack_fail_key` (keyed backoff), `stack_commented_key`
+`stack_rebase_failed_key` (merge-mode fallback marker), `stack_blocked_key`,
+`stack_fails`/`stack_fail_key` (keyed restack backoff),
+`stack_merge_fails`/`stack_merge_fail_key`/`stack_merge_commented_key`
+(counted merge-refusal backoff + comment dedupe), `stack_commented_key`
 (comment dedupe), `stack_repair_blocked`, `stack_phase`
-(`restacked`/`merging`/`verifying`/`merged`/`merge_blocked`/`blocked`),
+(`restacked`/`merging`/`verifying`/`merged`/`merge_blocked`/`merge_refused`/`blocked`),
 `stack_members`/`stack_tip_pr`/`stack_tip_sha`/`stack_orig_tip_base`/
-`stack_merge_style_used` (in-flight topology, persisted before the tip
-retarget), `stack_verify_started_at`, `stack_merged_at`, `stack_strays`.
+`stack_merge_style_used` (in-flight topology, persisted before the first
+mutation — the tip retarget, or the capability-gate park when merge commits
+are disallowed; once written it is authoritative across re-parks/resumes),
+`stack_verify_started_at`, `stack_merged_at`, `stack_strays`.
 `pr-agent reset N` clears them along with the sync/session keys.
 
 ## Flows
@@ -153,6 +158,75 @@ else → devin -p <prompt>             # new session
 The prompt (`build_prompt`) tells the agent: fetch first, address every
 finding, run project verification, reply to each line-comment thread, post a
 summary comment asking for re-review.
+
+### Stack report/apply (`cmd_stack`)
+
+Report mode refreshes `prs.jsonl`, then stays read-only: `find_chains` is a
+pure cache projection (open same-repo PRs linked `next.base == prev.branch`,
+with forks, duplicate heads, orphaned segments, and cycles reported as
+ineligible), `chain_gate` applies the per-member readiness/scope rules, and
+`chain_containment` fetches exact remote refs, rejects stale cache heads, and
+verifies destination/member ancestry. `--apply` uses the same discovery and
+gate, then runs each ready chain bottom-up:
+
+```
+stack_merge_run bottom
+  manual mode: mkdir locks/stack-<bottom> before any restack/merge/verify step;
+    an existing dir means another executor owns the chain — defer rc 2
+  install EXIT cleanup; convert INT/TERM to ordinary exits
+restack_run bottom (skipped when already converged or mid-flight)
+  defer (rc 2) when a member agent/foreign lock is live
+  manual mode: member locks in ascending PR order (recorded in RST_LOCKS as
+    acquired; contention rolls back only our locks). A prelocked watch child
+    instead inherits the parent's synchronous acquisition: the exact
+    PRAGENT_STACK_MEMBERS list enters RST_LOCKS for the post-restack release,
+    and a membership drift against the current cache defers rather than
+    rewriting or releasing the wrong chain. The chain lock stays in
+    RST_STACK_LOCK until the orchestrator returns/child exit so merge legs
+    can't be duplicated by a watcher resume or a second manual apply
+  key = sha256(ordered number:head lines + destination sha when resolvable)
+  restack_plan
+    fetch origin/<default-base> + every member branch
+    fresh remote tips must equal the cached heads — otherwise defer as stale
+    bottom cutoff = merge-base(destination, original bottom tip)
+    upper cutoff  = original parent tip
+  scratch = detached worktree beside the repo (never the user's checkout),
+    published to RST_WT so the EXIT trap can remove it
+  restack_rebase_chain, bottom-up:
+    rewritten parent already ancestor → keep the member unchanged
+    replay range contains merge commits → merge the rewritten parent into the
+      original member tip instead (preserves merge topology; never flattens)
+    otherwise → git rebase --onto <rewritten-parent> <cutoff> <original-tip>
+  rebase-leg conflict → record stack_rebase_failed_key=key, abort cleanly,
+    restart the cascade with restack_merge_chain; the same key later goes
+    straight to merge mode
+  merge-mode conflict → abort, leave every remote unchanged, record
+    stack_blocked_key=key + stack_phase=blocked, post one deduped explanatory
+    comment, and halt rc 3
+  restack_push
+    one atomic push of all changed branches — either everything lands or nothing
+    rebase-led mode pins each branch with --force-with-lease=<branch>:<orig-tip>
+    merge fallback is fast-forward by construction and never force-pushes
+  repair only member worktrees that are clean and still exactly at the
+    original tip; dirty trees, local commits, and the main checkout are left
+    untouched, with skips recorded in stack_repair_blocked
+  success → stack_key=key, stack_restacked_key=post-rewrite key when the
+    post-push cache refresh succeeds (pre-rewrite key otherwise),
+    stack_phase=restacked, and failure-count/block/comment markers are cleared
+```
+
+Hard cascade/push failures (rc 1) increment `stack_fails` while
+`stack_fail_key` is unchanged; at `MAX_FAILS` the run records
+`stack_blocked_key` and `stack_phase=blocked`. Deferrals (rc 2) are neutral.
+`RST_LOCKS`/`RST_WT`/`RST_STACK_LOCK` are globals because EXIT traps cannot
+see function locals after unwinding; the EXIT trap masks INT/TERM before
+cleanup so a repeated signal cannot strand locks, and `restack_cleanup`
+clears `RST_WT` only after successful removal so a failed cleanup can be
+retried. `RST_LOCKS` records member locks released after the restack leg;
+`RST_STACK_LOCK` is the chain executor lock — acquired by the manual
+`stack_merge_run` wrapper or inherited from the watch parent — held through
+the merge legs and released when the orchestrator returns (or at child exit).
+`pr-agent reset` clears the stack keys.
 
 ### Feedback filtering (`filter_feedback`)
 
@@ -346,7 +420,9 @@ than re-deriving them — a bare `on` would reset targets to "all".
   ascending PR-number order with rollback on contention — in watch mode the
   parent acquires synchronously before forking (no TOCTOU), the child owns
   release: member locks right after worktree repair, the stack lock by exit
-  trap. `sync_scan` skips PRs listed in an active chain's `stack_members`,
+  trap. `sync_scan` skips PRs listed in a frozen chain's `stack_members` in
+  every mode — in-flight/parked chains own their members regardless of
+  `STACK_MERGE`, since a manual `--apply` merge leg holds no member locks —
   and `stack_scan` runs before it, so a ready chain wins its bottom PR.
 - `running/<pr>` files list live agent pids — deleted before the pid is
   killed, so `run_agent` reads it as "stopped by user" (rc 3).

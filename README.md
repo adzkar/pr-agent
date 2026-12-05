@@ -83,7 +83,7 @@ shows where every PR stands.
 | `pr-agent reset-rounds N` | Reset PR N's round counter — lifts the `PR_AGENT_MAX_ROUNDS` auto-run limit, keeps the session |
 | `pr-agent gc [--yes]` | Clean up worktrees/branches/state of merged & closed PRs and stale non-PR state |
 | `pr-agent sync [--apply [N]]` | Report open PRs whose branch is behind their base; `--apply` merges the base into them via their agent sessions. Optional N: only PRs whose "do not review" banner depends on merged PR N. |
-| `pr-agent stack [-v] [--apply [chain-id]]` | Report stacked-PR chains: a chain is a linear sequence of open same-repo PRs where each PR's base is the previous PR's head branch, bottoming out at the default base. Shows per-member merge readiness (draft/paused/review/conflicts/watch scope), the containment invariant (whether every member head is an ancestor of the tip — i.e. a restack is needed), and ineligible structures (forked/duplicate-head/cyclic/orphaned). `-v` also prints the chain key. `--apply` runs every ready chain (or the given one) end-to-end: rebases the chain bottom-up onto the destination tip in a detached scratch worktree, falls back to a merge cascade on rebase conflicts, pushes all rewritten branches in one atomic force-with-lease batch, repairs clean member worktrees, retargets the tip PR onto the default base, merges it with `--match-head-commit`, and verifies the cascade — every member must reach MERGED. Already-current chains are left untouched; conflicting chains halt safely with nothing pushed; halted runs resume from their persisted phase. See **Stacked PRs** below. |
+| `pr-agent stack [-v] [--apply [chain-id]]` | Report stacked-PR chains: a chain is a linear sequence of open same-repo PRs where each PR's base is the previous PR's head branch, bottoming out at the default base. Shows per-member merge readiness (draft/paused/review/conflicts/watch scope), the containment invariant (whether every member head is an ancestor of the tip — i.e. a restack is needed), and ineligible structures (forked/duplicate-head/cyclic/orphaned). `-v` also prints the chain key. `--apply` restacks and merges every ready chain (or the given one): rebases merge-free members bottom-up onto the destination tip in a detached scratch worktree, preserves merge-carrying members by merging the rewritten parent into them rather than flattening their history, falls back to a merge cascade on rebase conflicts, pushes all rewritten branches in one atomic force-with-lease batch, and repairs clean member worktrees. Already-current chains skip rewriting; conflicting chains halt safely with nothing pushed. Once restacking converges, re-verifies the pre-merge gate, containment, and merge-commit capability, then merges via `PR_AGENT_STACK_STYLE` (`tip` default: retargets only the tip onto the default base and merges with `--match-head-commit`, auto-merge first with direct fallback, verifying every intermediate cascades to `MERGED`; `sequential`: retargets and merges bottom-up), resuming cleanly from persisted in-flight state if interrupted. See **Stacked PRs** below. |
 | `pr-agent config` | Show effective settings and where each came from (env/saved/default) |
 | `pr-agent map` | Show the raw PR → session/worktree map (JSON) |
 | `pr-agent version` | Print the installed version |
@@ -97,19 +97,24 @@ Graphite-style tooling produce. `pr-agent stack` reports every chain in the watc
 per-member readiness and the containment invariant; `pr-agent stack --apply` executes ready
 chains end-to-end:
 
-1. **Restack** — each member is rebased onto its parent's rewritten tip in a detached scratch
-   worktree (never touching your checkout or per-PR worktrees), falling back to a merge cascade
-   when a rebase leg conflicts. All rewritten branches push in a single `--atomic` batch with
-   per-branch `--force-with-lease` — the only force-push the tool ever performs — so a concurrent
-   push or a mid-cascade failure leaves the remote completely untouched, never half-restacked.
-   Members already containing their parent are skipped (a bottom branch carrying a main-sync
-   merge commit is never flattened), and clean member worktrees fast-forward to the rewritten
-   refs afterwards; dirty trees and unpushed local commits are left byte-untouched.
-2. **Merge** — the tip PR is retargeted onto the default base (exactly one edit) and merged with
-   `--match-head-commit` pinning the reviewed sha. Auto-merge is armed when the repo allows it,
-   with an immediate direct-merge fallback. The cascade is then verified: every member must reach
+1. **Restack** — merge-free members are rebased onto their parent's rewritten tip in a detached
+   scratch worktree (never touching your checkout or per-PR worktrees). Members whose replay
+   range contains merge commits instead receive a merge of the rewritten parent, preserving
+   merge topology rather than flattening it; a rebase-leg conflict falls back to a merge
+   cascade. All rewritten branches push in a single `--atomic` batch with per-branch
+   `--force-with-lease` — the only force-push the tool ever performs — so a concurrent push or
+   a mid-cascade failure leaves the remote completely untouched, never half-restacked. Members
+   already containing their parent are skipped (a bottom branch carrying a main-sync merge
+   commit is never flattened), and clean member worktrees fast-forward to the rewritten refs
+   afterwards; dirty trees and unpushed local commits are left byte-untouched.
+2. **Merge** — in the default tip style, the tip PR is retargeted onto the default base (exactly
+   one edit) and merged with `--match-head-commit` pinning the reviewed sha; sequential style
+   retargets and merges members bottom-up. Auto-merge is armed when the repo allows it, with an
+   immediate direct-merge fallback. The cascade is then verified: every member must reach
    MERGED. **Requires the repo to allow merge-commit merges** — squash/rebase merging breaks the
-   cascade, and such repos halt with an explanation.
+   cascade, so a repo without it is a permanent refusal: the chain parks in `merge_refused` (one
+   explanatory comment, automation stopped) until the setting changes and a manual `--apply`
+   re-runs — a stale cached capability never blocks the resume, it is re-probed fresh.
 3. **Resume** — everything is keyed and persisted before mutation, so re-running `--apply`
    after a halt picks up where it stopped rather than restarting.
 
@@ -117,7 +122,7 @@ Configuration:
 
 | Key | Values | Meaning |
 | --- | --- | --- |
-| `PR_AGENT_STACK_MERGE` | `off` (default) / `auto` | `auto` lets the watcher execute fully-ready chains and advance in-flight ones every poll cycle — off means zero behavior change. |
+| `PR_AGENT_STACK_MERGE` | `off` (default) / `auto` | `auto` lets the watcher execute fully-ready chains and advance in-flight ones every poll cycle — off means no watcher automation (manual `--apply` still executes chains end-to-end, and chain-owned members stay excluded from main-sync either way; see the caveats). |
 | `PR_AGENT_STACK_STYLE` | `tip` (default) / `sequential` | `tip` retargets just the tip PR and lets GitHub's cascade absorb the chain. `sequential` retargets and merges members bottom-up; on repos with "require branches to be up-to-date" protection, sequential halts after the first merge (each merge advances the base, making the next member out-of-date) — tip style doesn't hit this. |
 
 Caveats worth knowing:
@@ -129,9 +134,22 @@ Caveats worth knowing:
   revoke mergeability under strict CODEOWNERS rules. The halt output names the exact unwind
   command (`gh pr edit <tip> --base <original-base>`).
 - **Backoff:** a chain whose restack fails repeatedly blocks on its chain key and needs a manual
-  `--apply` once fixed — automation never loops rewrites against protection/CI pathology.
-- In the watcher, chains defer while any member has an agent running or a lock held, and a ready
-  chain wins over `main-sync` on its bottom PR — no wasted sync sessions.
+  `--apply` once fixed. Merge refusals use the same `MAX_FAILS` budget: pending checks, unknown
+  post-retarget mergeability, and an armed auto-merge don't consume it, but a permanent
+  protection/head-pin refusal leaves the chain in `merge_refused` and automation parked until a
+  manual `--apply` — no silent retry spin.
+- In the watcher, chains defer while another stack executor is active or any member has an agent
+  running or a lock held, and a ready chain wins over `main-sync` on its bottom PR — no wasted
+  sync sessions.
+- **Chain members are excluded from `main-sync` while the chain owns them.** Any member of a
+  chain with persisted in-flight (`merging`/`verifying`) or parked (`merge_blocked`/
+  `merge_refused`) state is skipped by sync in every mode, including `STACK_MERGE=off` — the
+  merge legs of a manual `--apply` run without holding member locks, so this scan is what keeps
+  a concurrent watcher from merging `origin/<base>` into a member mid-cascade and breaking the
+  head pin. Skips are printed in `sync` report/apply output. Resume the chain with
+  `pr-agent stack --apply`; if the state is stranded (interrupted run you don't intend to
+  finish), `pr-agent reset <bottom-pr>` clears it and sync coverage resumes. If you never run
+  the stack commands, no such state exists and sync behavior is unchanged.
 
 ## The dashboard
 
@@ -260,6 +278,7 @@ invocation only:
 | `PR_AGENT_BOT_STATUS_RE` | `\b(underway\|already running\|queued)\b` | jq regex (case-insensitive, unanchored); top-level comments from `[bot]`/`BOTS` authors that are just status narration, not findings — reviews/line comments always pass, and "in progress" is deliberately absent (too common in findings prose) |
 | `PR_AGENT_SETUP` | — | Command run inside a new worktree instead of the built-in env-file + `node_modules`/bun setup |
 | `PR_AGENT_MAIN_SYNC` | `0` | Each poll also auto-syncs open PRs behind the default base |
+| `PR_AGENT_STACK_STYLE` | `tip` | Merge strategy for `pr-agent stack --apply`: `tip` (retarget only the tip PR onto the default base so GitHub cascades the intermediates) or `sequential` (retarget and merge bottom-up) |
 | `PR_AGENT_TABLE_ROWS` | `0` | PR records in the status table (`0` = every record renders — interactive overflow scrolls/clips; `N` = cap the list) |
 | `PR_AGENT_ACTIVITY_LINES` | `6` | Lines in the status "recent activity" section (`0` = hide — frees rows for the table) |
 | `PR_AGENT_TITLE_W` | `0` | Title column width in the status table (`0` = auto — the largest useful width the title content and the viewport beside the PR column allow; `>0` pins a logical width (min 5), which may exceed the viewport) |
