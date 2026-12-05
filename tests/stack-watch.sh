@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Fixtures for the watcher automation layer (#62). Extracted-function harness: the scan machinery
 # runs for real over fixture caches and scratch state; the heavy merge engine is stubbed. Covers
-# settings resolution, scan gating (idle/blocked/scope/lock rules), synchronous lock acquisition
-# with rollback, forked-child lock ownership/cleanup, and the sync_scan in-flight exclusion.
+# settings resolution, scan gating (idle/blocked/scope/lock rules), owner-aware stale-lock
+# recovery, synchronous lock acquisition with rollback, forked-child lock ownership/cleanup,
+# and the sync_scan in-flight exclusion plus stale sync_pending cleanup.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,6 +22,7 @@ trap 'rm -rf "$T"' EXIT
 # --- extraction ------------------------------------------------------------------------
 
 sed -n '/^RST_WT=/p
+        /^run_lock_live()/,/^}/p;/^run_lock_claim()/,/^}/p;/^run_lock_acquire()/,/^}/p;/^run_lock_release()/,/^}/p
         /^restack_release_locks()/,/^}/p;/^restack_trap_cleanup()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_run()/,/^}/p
         /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
         /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p;/^chain_gate_verdict()/,/^}/p;/^stack_key()/,/^}/p
@@ -100,6 +102,18 @@ case "$out" in *off*) echo "  ok   STACK_MERGE defaults off" ;; *) echo "  FAIL 
 out2="$(env -i PATH=/usr/bin:/bin HOME="$T" PR_AGENT_STATE_DIR="$T/cfgstate" PR_AGENT_UPDATE_CHECK=0 PR_AGENT_STACK_MERGE=bogus bash -c './pr-agent config 2>/dev/null | grep -i "stack_merge\|notes" || true')"
 case "$out2" in *off*) echo "  ok   invalid STACK_MERGE falls back to off" ;; *) echo "  FAIL invalid enum fallback — got: $out2"; fail=1 ;; esac
 
+echo "stack-watch: lock owner metadata follows the holding shell"
+
+SD0="$(mkh s0)"
+out="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SD0" bash -c '
+  . "'"$T"'/funcs.sh"
+  run_lock_acquire x
+  o="$(cat "$STATE_DIR/locks/x/owner" 2>/dev/null || true)"
+  kill -0 "$o" 2>/dev/null && echo live
+  run_lock_release x
+')"
+check "claimed lock owner stays live" "live" "$out"
+
 echo "stack-watch: auto-off scans nothing"
 
 SD1="$(mkh s1)"
@@ -141,6 +155,27 @@ out="$(runscan "$SD4D" STACK_MERGE=auto)"
 check "in-flight chain not reforked"      "" "$out"
 check "member locks not grabbed on refork" "0" "$([ -d "$SD4D/locks/10" ] && echo 1 || echo 0)"
 check "foreign executor lock left intact"  "1" "$([ -d "$SD4D/locks/stack-10" ] && echo 1 || echo 0)"
+
+echo "stack-watch: dead-owner stale locks are broken"
+
+SD4H="$(mkh s4h)"
+echo '{"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"}}}' >"$SD4H/map.json"
+mkdir -p "$SD4H/locks/stack-10" "$SD4H/locks/10" "$SD4H/locks/11"
+for l in stack-10 10 11; do echo 999999 >"$SD4H/locks/$l/owner"; done
+out="$(runscan "$SD4H" STACK_MERGE=auto)"
+case "$out" in *"fork bottom=10"*) echo "  ok   stale locks broken" ;; *) echo "  FAIL stale locks broken — got: $out"; fail=1 ;; esac
+
+echo "stack-watch: a live owner is never broken"
+
+SD4I="$(mkh s4i)"
+echo '{"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"}}}' >"$SD4I/map.json"
+mkdir -p "$SD4I/locks/stack-10"
+sleep 30 & livepid=$!
+echo "$livepid" >"$SD4I/locks/stack-10/owner"
+out="$(runscan "$SD4I" STACK_MERGE=auto)"
+kill "$livepid" 2>/dev/null || true
+check "live executor lock not broken" "" "$out"
+check "live executor lock preserved" "1" "$([ -d "$SD4I/locks/stack-10" ] && echo 1 || echo 0)"
 
 echo "stack-watch: forked child releases pre-acquired locks at exit"
 
@@ -303,6 +338,16 @@ json.dump(d, open("$SD11/map.json","w"))
 PY
 out="$(runsync "$SD11" STACK_MERGE=auto)"
 check "merge-refused members not synced" "" "$out"
+
+SD12="$(mkh s12)"
+python3 - <<PY
+import json
+d = {"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"},"11":{"sync_pending":"1"}}}
+json.dump(d, open("$SD12/map.json","w"))
+PY
+out="$(runsync "$SD12" STACK_MERGE=auto)"
+check "chain-owned stale pending cleared" "" "$(python3 -c "import json;print(json.load(open('$SD12/map.json'))['prs']['11'].get('sync_pending',''))")"
+check "chain-owned stale pending member not synced" "" "$out"
 
 echo "stack-watch: sync exclusion protects in-flight chains even when automation is off"
 

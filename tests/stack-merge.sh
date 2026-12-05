@@ -2,7 +2,8 @@
 # Fixtures for the merge execution layer (#61). Stubbed-gh shim driven by fixture files + a call
 # log — merge logic never needs real git rewriting (restack has its own harness); the scratch git
 # repo exists only so the read-only containment check passes. Covers the tip-merge happy path,
-# auto-merge fallbacks, capability gate, gate regression, in-flight resume, cascade verification,
+# auto-merge fallbacks and armed-poll suppression, capability gate, gate regression, in-flight
+# and merge_refused resumes (including externally completed chains), cascade verification,
 # sequential style, and watch-mode single-step semantics.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -49,7 +50,7 @@ git -C "$R" push -q origin main feat/a feat/b feat/c
 mkworld() { # name -> isolated state+shim world; prints the world dir (suffixes repeated fixture names)
   local w="$T/$1" n=2
   while [ -e "$w" ]; do w="$T/$1-$n"; n=$(( n + 1 )); done
-  mkdir -p "$w/state/repos/test__chain" "$w/gh" "$w/pstate" "$w/pbase" "$w/autoarmed"
+  mkdir -p "$w/state/repos/test__chain" "$w/gh" "$w/pstate" "$w/pbase" "$w/autoarmed" "$w/heads"
   local sd="$w/state/repos/test__chain"
   echo "test/chain" >"$sd/repo"
   echo alice >"$sd/me"
@@ -74,7 +75,13 @@ case "$1/$2" in
     fi ;;
   pr/view)
     case "$*" in
-      *autoMergeRequest*) [ -f "$W/autoarmed/$3" ] && echo true || echo false ;;
+      *autoMergeRequest*)
+        h="$(cat "$W/heads/$3" 2>/dev/null || true)"
+        if [ -f "$W/autoarmed/$3" ]; then
+          printf '{"headRefOid":"%s","autoMergeRequest":{"enabled":true}}\n' "$h"
+        else
+          printf '{"headRefOid":"%s"}\n' "$h"
+        fi ;;
       *baseRefName*)
         [ "${GH_SHIM_VIEW_FAIL:-0}" = "1" ] && exit 1
         cat "$W/pbase/$3" 2>/dev/null || echo main ;;
@@ -103,7 +110,12 @@ case "$1/$2" in
       [ -d "$W/state/repos/test__chain/locks/stack-10" ] && echo held >"$W/lock_at_merge" || echo free >"$W/lock_at_merge"
     fi
     case "$*" in
-      *--auto*) [ "${GH_SHIM_AUTO_FAIL:-0}" = "1" ] && exit 1 ;;
+      *--auto*)
+        [ "${GH_SHIM_AUTO_FAIL:-0}" = "1" ] && exit 1
+        if [ "${GH_SHIM_AUTO_HOLD:-0}" = "1" ]; then
+          touch "$W/autoarmed/$3"
+          exit 0
+        fi ;;
     esac
     if [ "${GH_SHIM_MERGE_FAIL:-0}" = "1" ]; then
       [ -f "$W/caps_after_fail" ] && cp "$W/caps_after_fail" "$W/caps"
@@ -125,6 +137,9 @@ STUB
   printf 'true\ttrue\n' >"$w/caps"
   for n in 10 11 19; do echo OPEN >"$w/pstate/$n"; done
   echo main >"$w/pbase/10"; echo feat/a >"$w/pbase/11"; echo feat/b >"$w/pbase/19"
+  git -C "$R" rev-parse origin/feat/a >"$w/heads/10"
+  git -C "$R" rev-parse origin/feat/b >"$w/heads/11"
+  git -C "$R" rev-parse origin/feat/c >"$w/heads/19"
   printf '%s' "$w"
 }
 
@@ -373,6 +388,30 @@ out="$(GH_SHIM_MERGE_FAIL=1 PR_AGENT_MAX_FAILS=1 run_apply "$W14" "$FIX14")"
 check_not_in "armed auto-merge not blocked" "$out" "merge blocked:"
 check "armed auto-merge records no refusal count" "" "$(python3 -c "import json;print(json.load(open('$W14/state/repos/test__chain/map.json'))['prs']['10'].get('stack_merge_fails',''))")"
 check_in "armed auto-merge run still completes" "$out" "chain #10 complete"
+check "armed auto-merge skips merge calls" "0" "$(countf '^merge' "$W14/mutations.log")"
+
+echo "stack-merge: an armed request on a different head does not suppress the pinned merge"
+
+W27="$(mkworld w27)"
+FIX27="$T/fix27.jsonl"; fix3 "$FIX27"
+touch "$W27/autoarmed/19"
+echo stale-head >"$W27/heads/19"
+seed "$W27" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+out="$(run_apply "$W27" "$FIX27")"
+check_in "stale-armed request still merges" "$out" "auto-merge armed"
+check "stale-armed request makes one merge call" "1" "$(countf '^merge' "$W27/mutations.log")"
+
+echo "stack-merge: an armed auto-merge is polled, not re-armed"
+
+W25="$(mkworld w25)"
+FIX25="$T/fix25.jsonl"; fix3 "$FIX25"
+seed "$W25" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+( sleep 6; flip "$W25" 10 11 19 ) &
+out="$(GH_SHIM_AUTO_HOLD=1 run_apply "$W25" "$FIX25")"
+check_in "auto arm reported"          "$out" "auto-merge armed"
+check_in "held auto-merge completes"  "$out" "chain #10 complete"
+check "exactly one auto merge call"   "1"   "$(countf '^merge' "$W25/mutations.log")"
+check "arm marker recorded by shim"   "1"   "$([ -f "$W25/autoarmed/19" ] && echo 1 || echo 0)"
 
 echo "stack-merge: sequential refreshes ci after a retarget refusal"
 
@@ -564,6 +603,32 @@ out="$(run_apply "$W21" "$FIX21")"
 check_in "unwind recipe names the original base" "$out" "unwind manually with: gh pr edit 19 --repo test/chain --base feat/b"
 check_not_in "recipe is not self-referential"    "$out" "--base main"
 check "persisted original base uncorrupted" "feat/b" "$(python3 -c "import json;print(json.load(open('$W21/state/repos/test__chain/map.json'))['prs']['10'].get('stack_orig_tip_base',''))")"
+
+echo "stack-merge: a merge_refused resume recognizes a hand-completed chain"
+
+W26="$(mkworld w26)"
+FIX26="$T/fix26.jsonl"; fix3 "$FIX26"
+cp "$FIX26" "$W26/current.jsonl"
+python3 - <<PY
+import json
+rows=[json.loads(x) for x in open("$W26/current.jsonl")]
+for row in rows: row["state"] = "MERGED"
+with open("$W26/current.jsonl", "w") as f:
+    for row in rows: f.write(json.dumps(row, separators=(",", ":")) + "\n")
+PY
+flip "$W26" 10 11 19
+python3 - <<PY
+import json
+d={"prs":{"10":{"stack_phase":"merge_refused","stack_key":"k","stack_members":"10 11 19","stack_tip_pr":"19","stack_tip_sha":"$(git -C "$R" rev-parse origin/feat/c)","stack_orig_tip_base":"feat/b","stack_merge_style_used":"tip"}}}
+json.dump(d, open("$W26/state/repos/test__chain/map.json","w"))
+PY
+out="$(run_apply "$W26" "$FIX26")"
+check_not_in "completed park skips the stale gate" "$out" "pre-merge gate regression"
+check_in "externally merged tip verifies"       "$out" "#19 merged — verifying cascade"
+check_in "hand-completed park completes"        "$out" "chain #10 complete"
+check "hand-completed park records merged"      "merged" "$(python3 -c "import json;print(json.load(open('$W26/state/repos/test__chain/map.json'))['prs']['10'].get('stack_phase',''))")"
+check "no retarget after external completion"   "0"   "$(countf '^edit' "$W26/mutations.log")"
+check "no merge after external completion"      "0"   "$(countf '^merge' "$W26/mutations.log")"
 
 echo "stack-merge: tip merged by hand before first apply skips the retarget mutation"
 

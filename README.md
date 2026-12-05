@@ -110,13 +110,16 @@ chains end-to-end:
 2. **Merge** — in the default tip style, the tip PR is retargeted onto the default base (exactly
    one edit) and merged with `--match-head-commit` pinning the reviewed sha; sequential style
    retargets and merges members bottom-up. Auto-merge is armed when the repo allows it, with an
-   immediate direct-merge fallback. The cascade is then verified: every member must reach
-   MERGED. **Requires the repo to allow merge-commit merges** — squash/rebase merging breaks the
-   cascade, so a repo without it is a permanent refusal: the chain parks in `merge_refused` (one
-   explanatory comment, automation stopped) until the setting changes and a manual `--apply`
-   re-runs — a stale cached capability never blocks the resume, it is re-probed fresh.
+   immediate direct-merge fallback; once armed for the pinned head it is polled rather than
+   re-armed. The cascade is then verified: every member must reach MERGED. **Requires the repo
+   to allow merge-commit merges** — squash/rebase merging breaks the cascade, so a repo without
+   it is a permanent refusal: the chain parks in `merge_refused` (one explanatory comment,
+   automation stopped) until the setting changes and a manual `--apply` re-runs — a stale
+   cached capability never blocks the resume, it is re-probed fresh.
 3. **Resume** — everything is keyed and persisted before mutation, so re-running `--apply`
-   after a halt picks up where it stopped rather than restarting.
+   after a halt picks up where it stopped rather than restarting. If a parked chain was
+   resolved manually (for example, its tip merged by hand), the resume recognizes the completed
+   merge and verifies the cascade instead of re-running a stale member gate.
 
 Configuration:
 
@@ -146,7 +149,8 @@ Caveats worth knowing:
   `merge_refused`) state is skipped by sync in every mode, including `STACK_MERGE=off` — the
   merge legs of a manual `--apply` run without holding member locks, so this scan is what keeps
   a concurrent watcher from merging `origin/<base>` into a member mid-cascade and breaking the
-  head pin. Skips are printed in `sync` report/apply output. Resume the chain with
+  head pin. Skips are printed in `sync` report/apply output and clear a stale
+  `sync_pending` dashboard marker. Resume the chain with
   `pr-agent stack --apply`; if the state is stranded (interrupted run you don't intend to
   finish), `pr-agent reset <bottom-pr>` clears it and sync coverage resumes. If you never run
   the stack commands, no such state exists and sync behavior is unchanged.
@@ -207,9 +211,10 @@ recent activity  (full log: pr-agent logs · agent transcript: pr-agent logs N)
   `PR_AGENT_ACTIVITY_LINES`.
 - **recent activity** tails the deduplicated event log; the last line is a
   contextual "what now" hint with the command to run.
-- `MODEL` shows a pinned `PR_AGENT_MODEL`/`CFG_MODEL` verbatim for every
-  mapped session when one is configured (and the header echoes
-  `· model <pin>`); rows without a mapped session id still show `—`.
+- `MODEL` shows a non-empty `PR_AGENT_MODEL`/`CFG_MODEL` pin for every
+  mapped session when one is configured (control bytes are stripped for
+  display, and the header echoes `· model <pin>`); rows without a mapped
+  session id still show `—`.
   Without a pin, print-mode sessions follow the Devin CLI's current default,
   so the column reads `agent.model` offline from the Devin user config —
   `$XDG_CONFIG_HOME/devin/config.json`, or `~/.config/devin/config.json`

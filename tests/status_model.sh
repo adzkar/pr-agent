@@ -5,8 +5,8 @@
 # fallback matching, selected-model/router truthfulness ('adaptive' stays
 # 'adaptive'), live CLI-default precedence and drift refresh (including XDG
 # relocation and JSONC comment/trailing-comma tolerance), pin authority
-# (including probe-seam skip + header extras), model-switch/session-reset
-# refresh, canonicalized dirs, repo-dir fallback,
+# (including probe-seam skip + header extras; control-only pins fall through),
+# model-switch/session-reset refresh, canonicalized dirs, repo-dir fallback,
 # cross-repo isolation, safe unknowns for missing/corrupt/old-schema sources,
 # and read-only acquisition.
 set -euo pipefail
@@ -260,6 +260,21 @@ check "pin control bytes stripped"  "pin-model"         "$(mdl 2)"
 check "pin header strips control bytes" "true" "$(jq -r '.cfg.extras | contains("· model pin-model")' "$SNAP")"
 check "pin cache strips control bytes" "2 pin-model"    "$(awk '$1 == 2' "$D/status_models")"
 
+rm -f "$G/probe.called"
+SNAP="$(mktemp "$G/snap.XXXXXX")"
+PR_AGENT_MODEL=$'\x1f' PR_AGENT_MODEL_LOOKUP="$G/probe" ./pr-agent _gather 0 >"$SNAP"
+check "control-only pin falls through" "probe-model"    "$(mdl 2)"
+check "control-only pin reaches probe" "8"              "$(grep -c '^called$' "$G/probe.called" 2>/dev/null || true)"
+check "control-only pin not in header" "false" "$(jq -r '.cfg.extras | contains("· model")' "$SNAP")"
+check "control-only pin uses fallback cache" "2 probe-model" "$(awk '$1 == 2' "$D/status_models")"
+
+SNAP="$(mktemp "$G/snap.XXXXXX")"
+PR_AGENT_MODEL=$'\x1f' PR_AGENT_SESSIONS_DB="$G/no-such-control.db" ./pr-agent _gather 0 >"$SNAP"
+check "control-only pin reaches live default" "cli-default" "$(mdl 2)"
+check "live-default fallback leaves header unpinned" "false" "$(jq -r '.cfg.extras | contains("· model")' "$SNAP")"
+
+SNAP="$(mktemp "$G/snap.XXXXXX")"
+PR_AGENT_MODEL=$'pin\x1f-model' ./pr-agent _gather 0 >"$SNAP"
 check "unmapped snapshot model empty" ""                "$(mdl 1)"
 FRAME="$(./pr-agent _layout "$SNAP" 160)"
 check_in "pinned model renders"        "$FRAME" "pin-model"

@@ -388,6 +388,44 @@ with_lock() { # lockdir cmd... -> run cmd while holding a mkdir lock (stale lock
   return "$rc"
 }
 
+RUN_LOCK_STALE_SECS="${PR_AGENT_LOCK_STALE:-10}"
+[[ "$RUN_LOCK_STALE_SECS" =~ ^[0-9]+$ ]] || RUN_LOCK_STALE_SECS=10
+
+run_lock_live() { # name -> 0 when locks/<name> belongs to a live owner or is still in its creation window
+  local l="$STATE_DIR/locks/$1" owner age
+  [ -d "$l" ] || return 1
+  owner="$(cat "$l/owner" 2>/dev/null || true)"
+  if [ -n "$owner" ]; then kill -0 "$owner" 2>/dev/null; return; fi
+  age=$(( $(date +%s) - $(stat -f %m "$l" 2>/dev/null || echo 0) ))
+  [ "$age" -lt "${RUN_LOCK_STALE_SECS:-10}" ]
+}
+
+run_lock_claim() { # name -> record the current process as the owner of an already-held lock
+  local l="$STATE_DIR/locks/$1"
+  [ -d "$l" ] || return 1
+  sh -c 'echo $PPID' >"$l/owner" 2>/dev/null || printf '%s\n' "$$" >"$l/owner" 2>/dev/null
+}
+
+run_lock_acquire() { # name -> acquire locks/<name>, breaking an ownerless lock only after its creation window
+  local l="$STATE_DIR/locks/$1"
+  if mkdir "$l" 2>/dev/null; then
+    if run_lock_claim "$1"; then return 0; fi
+    rmdir "$l" 2>/dev/null || true
+    return 1
+  fi
+  run_lock_live "$1" && return 1
+  rm -f "$l/owner" 2>/dev/null || return 1
+  rmdir "$l" 2>/dev/null || return 1
+  if mkdir "$l" 2>/dev/null && run_lock_claim "$1"; then return 0; fi
+  rmdir "$l" 2>/dev/null || true
+  return 1
+}
+
+run_lock_release() { # name -> release a lock acquired by run_lock_acquire (idempotent)
+  rm -f "$STATE_DIR/locks/$1/owner" 2>/dev/null || true
+  rmdir "$STATE_DIR/locks/$1" 2>/dev/null || true
+}
+
 with_map_lock() { # cmd... -> run cmd while holding the map lock
   with_lock "$STATE_DIR/map.lock" "$@"
 }
@@ -968,21 +1006,21 @@ EOF
 }
 
 check_sync() { # pr basesha base mode(watch|manual) -> merge the base into the PR branch via its agent session
-  local pr="$1" bsha="$2" base="$3" mode="${4:-watch}" lock="$STATE_DIR/locks/$1"
+  local pr="$1" bsha="$2" base="$3" mode="${4:-watch}" lock="$1"
   local head branch key pf rc=0 fails
-  if ! mkdir "$lock" 2>/dev/null; then
+  if ! run_lock_acquire "$lock"; then
     [ "$mode" = "manual" ] && echo "PR #$pr: busy — an agent run is in progress, try when it finishes"
     return 0
   fi
   head="$(branch_head "$pr")"; branch="$(pr_info "$pr" branch)"; key="$(sync_key "$head" "$bsha")"
   if [ -z "$head" ] || [ -z "$branch" ]; then
-    log "PR #$pr: sync skipped — can't resolve head branch/sha"; rmdir "$lock" 2>/dev/null || true; return 0
+    log "PR #$pr: sync skipped — can't resolve head branch/sha"; run_lock_release "$lock"; return 0
   fi
   if [ "$mode" != "manual" ] && [ "$key" = "$(map_get "$pr" sync_blocked_key)" ]; then
-    rmdir "$lock" 2>/dev/null || true; return 0    # this head:base state already failed MAX_FAILS times
+    run_lock_release "$lock"; return 0    # this head:base state already failed MAX_FAILS times
   fi
   if [ "$key" = "$(map_get "$pr" sync_done_key)" ]; then
-    map_del "$pr" sync_pending; rmdir "$lock" 2>/dev/null || true; return 0
+    map_del "$pr" sync_pending; run_lock_release "$lock"; return 0
   fi
   if [ "$key" != "$(map_get "$pr" sync_fail_key)" ]; then map_set "$pr" sync_fail_key "$key"; map_set "$pr" sync_fails 0; fi
   if unblock_pending "$pr"; then map_set "$pr" sync_unblock pending; else map_del "$pr" sync_unblock; fi
@@ -1021,7 +1059,7 @@ check_sync() { # pr basesha base mode(watch|manual) -> merge the base into the P
       log "PR #$pr: sync run didn't land the merge (attempt $fails/$MAX_FAILS) — will retry"
     fi
   fi
-  rm -f "$STATE_DIR/running/$pr"; rmdir "$lock" 2>/dev/null || true
+  rm -f "$STATE_DIR/running/$pr"; run_lock_release "$lock"
 }
 
 sync_scan() { # mode(report|apply|watch) [dep-filter-pr] -> detect PRs behind base and act
@@ -1039,7 +1077,7 @@ sync_scan() { # mode(report|apply|watch) [dep-filter-pr] -> detect PRs behind ba
     [ -n "$ifb_sync" ] && ifm_sync+="$ifm_row "
   done < <(chain_frozen)
   for pr in $(scan_sync_candidates); do
-    case " $ifm_sync " in *" $pr "*) chain_owned+="$pr "; continue ;; esac   # the chain owns the member
+    case " $ifm_sync " in *" $pr "*) map_del "$pr" sync_pending; chain_owned+="$pr "; continue ;; esac   # the chain owns the member
     if [ "$(map_get "$pr" paused)" = "1" ]; then map_del "$pr" sync_pending; continue; fi
     [ -n "$depf" ] && { depf_match "$pr" "$depf" || continue; }
     head="$(branch_head "$pr")"; branch="$(pr_info "$pr" branch)"; key="$(sync_key "$head" "$bsha")"
@@ -1367,10 +1405,10 @@ chain_gate_verdict() { # gate-output member -> the member's verdict field from c
 
 RST_WT='' RST_LOCKS=() RST_STACK_LOCK=''   # live scratch worktree + owned member/chain lock records — globals because EXIT traps can't see locals
 
-restack_release_locks() { # -> rmdir every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
+restack_release_locks() { # -> release every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
   local m
   if [ "${#RST_LOCKS[@]}" -gt 0 ]; then
-    for m in "${RST_LOCKS[@]}"; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
+    for m in "${RST_LOCKS[@]}"; do run_lock_release "$m"; done
   fi
   RST_LOCKS=()
 }
@@ -1380,7 +1418,7 @@ restack_trap_cleanup() { # EXIT trap for stack executors/restack_run/stack_fork_
   restack_cleanup "$RST_WT"
   restack_release_locks
   if [ -n "$RST_STACK_LOCK" ]; then
-    rmdir "$STATE_DIR/locks/$RST_STACK_LOCK" 2>/dev/null || true
+    run_lock_release "$RST_STACK_LOCK"
     RST_STACK_LOCK=''
   fi
   return 0
@@ -1628,8 +1666,10 @@ restack_run() { # chain-id -> acquire ordered member locks, run restack_run_lock
       case " $held_members " in
         *" $m "*) ;;   # ours — synchronously acquired by the watch parent before fork
         *)
-          echo "  restack deferred: PR #$m is busy"
-          return 2 ;;
+          if run_lock_live "$m"; then
+            echo "  restack deferred: PR #$m is busy"
+            return 2
+          fi ;;
       esac
     fi
   done
@@ -1657,7 +1697,7 @@ restack_run() { # chain-id -> acquire ordered member locks, run restack_run_lock
   else
     RST_LOCKS=()
     if [ "${RST_STACK_LOCK:-}" != "stack-$bottom" ]; then
-      if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
+      if ! run_lock_acquire "stack-$bottom"; then
         echo "  restack deferred: another stack executor is in flight"
         return 2
       fi
@@ -1665,7 +1705,7 @@ restack_run() { # chain-id -> acquire ordered member locks, run restack_run_lock
     fi
     local contention='' busy=''
     for m in $sorted; do
-      if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then RST_LOCKS+=("$m")
+      if run_lock_acquire "$m"; then RST_LOCKS+=("$m")
       else contention=1; busy="$m"; break; fi
     done
     if [ -n "$contention" ]; then
@@ -1876,8 +1916,15 @@ pr_live_base() { # pr -> baseRefName from a fresh gh pr view, empty on error
   gh pr view "$1" --repo "$(repo)" --json baseRefName -q .baseRefName 2>/dev/null || true
 }
 
-pr_auto_merge_armed() { # pr -> 0 when GitHub reports an auto-merge request on the PR
-  [ "$(gh pr view "$1" --repo "$(repo)" --json autoMergeRequest -q '.autoMergeRequest != null' 2>/dev/null || true)" = "true" ]
+pr_auto_merge_armed() { # pr [sha] -> 0 when GitHub reports an auto-merge request on the PR (and, when pinned, the live head still matches)
+  local out
+  out="$(gh pr view "$1" --repo "$(repo)" --json autoMergeRequest,headRefOid 2>/dev/null || true)"
+  [ -n "$out" ] || return 1
+  if [ "$#" -ge 2 ]; then
+    jq -e --arg sha "$2" '.autoMergeRequest != null and .headRefOid == $sha' >/dev/null 2>&1 <<<"$out"
+  else
+    jq -e '.autoMergeRequest != null' >/dev/null 2>&1 <<<"$out"
+  fi
 }
 
 merge_refusal_countable() { # pr pinned-sha [refresh] -> 0 when a merge refusal is not explained by pending checks or armed auto-merge
@@ -1953,7 +2000,7 @@ merge_park_hard() { # bottom label -> park as merge_refused on a permanent capab
   return 1
 }
 
-merge_try_tip() { # tip sha -> rc 0 armed-or-merged, 1 retry-later, 2 hard refusal (merge commits disallowed)
+merge_try_tip() { # tip sha -> rc 0 direct-merge accepted, 1 retry-later, 2 hard refusal, 3 auto-merge armed
   # auto-merge first when the repo allows it — GitHub owns the post-restack CI wait (D8);
   # a clean-status rejection (or any --auto failure) falls straight back to a direct merge attempt.
   local tip="$1" sha="$2" caps amc aam
@@ -1965,7 +2012,7 @@ merge_try_tip() { # tip sha -> rc 0 armed-or-merged, 1 retry-later, 2 hard refus
   if [ "$aam" = "true" ]; then
     if gh pr merge "$tip" --repo "$(repo)" --match-head-commit "$sha" --auto --merge >/dev/null 2>&1; then
       echo "  merge: auto-merge armed — waiting for checks …"
-      return 0
+      return 3
     fi
     caps="$(repo_merge_caps refresh 2>/dev/null || true)"   # an errored merge attempt re-probes capabilities
     amc="$(printf '%s' "$caps" | awk '{print $1}')"
@@ -2095,8 +2142,13 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
   fi
 
   local trc=0
-  merge_try_tip "$tip" "$tipsha" || trc=$?
-  if [ "$trc" -eq 0 ]; then stack_merge_clear_refusals "$bottom"; fi
+  if pr_auto_merge_armed "$tip" "$tipsha"; then
+    echo "  merge: auto-merge already armed — waiting for checks …"
+    trc=3
+  else
+    merge_try_tip "$tip" "$tipsha" || trc=$?
+  fi
+  case "$trc" in 0|3) stack_merge_clear_refusals "$bottom" ;; esac
   if [ "$trc" -eq 2 ]; then
     # permanent refusal — park instead of leaving phase=merging to re-fork every watch cycle
     merge_park_hard "$bottom" "#$tip"
@@ -2183,13 +2235,18 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
       echo "  merge: retargeted #$m → $base"
     fi
     rc=0
-    merge_try_tip "$m" "$cursha" || rc=$?
-    if [ "$rc" -eq 0 ]; then stack_merge_clear_refusals "$bottom"; fi
+    if pr_auto_merge_armed "$m" "$cursha"; then
+      echo "  merge: #$m auto-merge already armed — waiting for checks …"
+      rc=3
+    else
+      merge_try_tip "$m" "$cursha" || rc=$?
+    fi
+    case "$rc" in 0|3) stack_merge_clear_refusals "$bottom" ;; esac
     if [ "$rc" -eq 2 ]; then
       merge_park_hard "$bottom" "#$m"
       return 1
     fi
-    if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 1 ]; then
       if merge_refusal_countable "$m" "$cursha" refresh; then
         merge_refusal_backoff "$bottom" "seq:$m:$cursha" "#$m" || return 1
       fi
@@ -2205,7 +2262,7 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
         echo "  merge halted: #$m closed without merging"
         return 1
       fi
-      if [ "$rc" -ne 0 ]; then
+      if [ "$rc" -eq 1 ]; then
         rc=0; merge_try_tip "$m" "$cursha" >/dev/null 2>&1 || rc=$?
         if [ "$rc" -eq 2 ]; then
           merge_park_hard "$bottom" "#$m"
@@ -2313,6 +2370,25 @@ stack_merge_run_locked() { # chain-id mode(manual|watch) -> orchestration: resta
     merge_verify_cascade "$bottom" "$mode" || vrc=$?
     return "$vrc"
   fi
+  if [ "$phase" = "merge_refused" ]; then
+    # A parked chain can be completed externally before the resume: recognize a merged tip
+    # before any restack/gate work, then let the normal cascade decide whether the chain is done.
+    local parked_members parked_tip parked_state parked_vrc=0
+    parked_members="$(map_get "$bottom" stack_members)"
+    [ -n "$parked_members" ] || parked_members="$(chain_members "$bottom")"
+    parked_tip="$(map_get "$bottom" stack_tip_pr)"
+    [ -n "$parked_tip" ] || parked_tip="$(printf '%s' "$parked_members" | awk '{print $NF}')"
+    parked_state="$(pr_live_state "$parked_tip")"
+    if [ "$parked_state" = "MERGED" ]; then
+      map_set "$bottom" stack_members "$parked_members"
+      map_set "$bottom" stack_tip_pr "$parked_tip"
+      map_set "$bottom" stack_phase verifying
+      map_set "$bottom" stack_verify_started_at "$(date +%s)"
+      echo "  merge: #$parked_tip merged — verifying cascade"
+      merge_verify_cascade "$bottom" "$mode" || parked_vrc=$?
+      return "$parked_vrc"
+    fi
+  fi
 
   # step 1: restack unless already converged for the current key or mid-flight
   case "$phase" in
@@ -2330,45 +2406,56 @@ stack_merge_run_locked() { # chain-id mode(manual|watch) -> orchestration: resta
       fi ;;
   esac
 
-  # step 2: pre-merge verification — before any merge action, never before the restack itself
-  if [ "$(map_get "$bottom" stack_phase)" != "merging" ] && [ "$(map_get "$bottom" stack_phase)" != "verifying" ]; then
-    # a just-finished restack may have rewritten the remote heads — the merge pin must come
-    # from a post-restack cache in watch mode too, not only in manual runs
-    refresh_prs 0 >/dev/null 2>&1 || true
-    local gate m gv bad=''
-    gate="$(chain_gate "$bottom" pre-merge)"
-    for m in $(chain_members "$bottom"); do
-      gv="$(chain_gate_verdict "$gate" "$m")"
-      case "$gv" in ok*) ;; *) bad+="#$m $gv " ;; esac
-    done
-    if [ -n "$bad" ]; then
-      if printf '%s' "$bad" | grep -q 'no approval\|changes requested'; then
-        echo "  merge halted: approval dismissed during restack — re-approve and re-run ($bad)"
-      else
-        echo "  merge halted: pre-merge gate regression — $bad"
+  # step 2: pre-merge verification — before any merge action, never before the restack itself.
+  # Frozen phases resume through their own completion path: merge_blocked verifies above,
+  # merge_refused can finish through a merged tip or its recorded merge leg without re-gating.
+  case "$(map_get "$bottom" stack_phase)" in
+    merging|verifying) ;;
+    merge_refused)
+      # The member gate is meaningless after a park — a manually completed member legitimately
+      # reports non-OPEN — but a still-disabled merge capability must stop before any retarget.
+      if ! merge_commits_allowed; then
+        merge_park_hard "$bottom" "chain #$bottom"
+        return 1
+      fi ;;
+    *)
+      # a just-finished restack may have rewritten the remote heads — the merge pin must come
+      # from a post-restack cache in watch mode too, not only in manual runs
+      refresh_prs 0 >/dev/null 2>&1 || true
+      local gate m gv bad=''
+      gate="$(chain_gate "$bottom" pre-merge)"
+      for m in $(chain_members "$bottom"); do
+        gv="$(chain_gate_verdict "$gate" "$m")"
+        case "$gv" in ok*) ;; *) bad+="#$m $gv " ;; esac
+      done
+      if [ -n "$bad" ]; then
+        if printf '%s' "$bad" | grep -q 'no approval\|changes requested'; then
+          echo "  merge halted: approval dismissed during restack — re-approve and re-run ($bad)"
+        else
+          echo "  merge halted: pre-merge gate regression — $bad"
+        fi
+        return 1
       fi
-      return 1
-    fi
-    local crc=0
-    chain_containment "$bottom" >/dev/null 2>&1 || crc=$?
-    if [ "$crc" -ne 0 ]; then
-      echo "  merge halted: containment no longer holds — concurrent push?"
-      return 1
-    fi
-    if ! merge_commits_allowed; then
-      # permanent refusal surfaces before any mutation — persist the topology so the park freezes
-      # the chain out of rediscovery instead of re-forking this same halt every watch cycle. The
-      # style freezes alongside it: without this key a sequential chain's resume would dispatch
-      # on an unset stack_merge_style_used and silently merge tip-style. An existing key is
-      # authoritative — re-parks while merges remain disabled must not overwrite it.
-      map_set "$bottom" stack_members "$(chain_members "$bottom")"
-      local parked_style
-      parked_style="$(map_get "$bottom" stack_merge_style_used)"
-      [ -n "$parked_style" ] || map_set "$bottom" stack_merge_style_used "$STACK_STYLE"
-      merge_park_hard "$bottom" "chain #$bottom"
-      return 1
-    fi
-  fi
+      local crc=0
+      chain_containment "$bottom" >/dev/null 2>&1 || crc=$?
+      if [ "$crc" -ne 0 ]; then
+        echo "  merge halted: containment no longer holds — concurrent push?"
+        return 1
+      fi
+      if ! merge_commits_allowed; then
+        # permanent refusal surfaces before any mutation — persist the topology so the park freezes
+        # the chain out of rediscovery instead of re-forking this same halt every watch cycle. The
+        # style freezes alongside it: without this key a sequential chain's resume would dispatch
+        # on an unset stack_merge_style_used and silently merge tip-style. An existing key is
+        # authoritative — re-parks while merges remain disabled must not overwrite it.
+        map_set "$bottom" stack_members "$(chain_members "$bottom")"
+        local parked_style
+        parked_style="$(map_get "$bottom" stack_merge_style_used)"
+        [ -n "$parked_style" ] || map_set "$bottom" stack_merge_style_used "$STACK_STYLE"
+        merge_park_hard "$bottom" "chain #$bottom"
+        return 1
+      fi ;;
+  esac
 
   # step 3: style dispatch → verification
   case "$(map_get "$bottom" stack_phase)" in
@@ -2406,7 +2493,7 @@ stack_merge_run() { # chain-id mode(manual|watch) -> hold the chain executor loc
     trap 'exit 130' INT
     trap 'exit 143' TERM
     if [ "${RST_STACK_LOCK:-}" != "stack-$bottom" ] || [ ! -d "$STATE_DIR/locks/stack-$bottom" ]; then
-      if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
+      if ! run_lock_acquire "stack-$bottom"; then
         echo "  stack deferred: another stack executor is in flight for chain #$bottom"
         return 2
       fi
@@ -2417,17 +2504,17 @@ stack_merge_run() { # chain-id mode(manual|watch) -> hold the chain executor loc
   stack_merge_run_locked "$id" "$mode" || rc=$?
 
   if [ -n "$owner" ]; then
-    rmdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || true
+    run_lock_release "stack-$bottom"
     [ "${RST_STACK_LOCK:-}" = "stack-$bottom" ] && RST_STACK_LOCK=''
   fi
   return "$rc"
 }
 
-chain_idle() { # members... -> 0 when no member has a live running/ marker or a held locks/<pr> (D6)
+chain_idle() { # members... -> 0 when no member has a live running/ marker or a live locks/<pr> owner (D6)
   local m
   for m in "$@"; do
     [ -f "$STATE_DIR/running/$m" ] && return 1
-    [ -d "$STATE_DIR/locks/$m" ] && return 1
+    run_lock_live "$m" && return 1
   done
   return 0
 }
@@ -2436,14 +2523,14 @@ stack_acquire_locks() { # bottom members... -> synchronously acquire locks/stack
   local bottom="$1"; shift
   local m sorted acquired=''
   sorted="$(printf '%s\n' "$@" | sort -n | tr '\n' ' ')"
-  mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || return 1
+  run_lock_acquire "stack-$bottom" || return 1
   for m in $sorted; do
-    if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then
+    if run_lock_acquire "$m"; then
       acquired+="$m "
     else
-      rmdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || true
+      run_lock_release "stack-$bottom"
       local a
-      for a in $acquired; do rmdir "$STATE_DIR/locks/$a" 2>/dev/null || true; done
+      for a in $acquired; do run_lock_release "$a"; done
       return 1
     fi
   done
@@ -2459,8 +2546,9 @@ stack_fork_child() { # bottom members... -> the forked watch-mode unit: restack 
   local bottom="$1" m held; shift
   held="$*"
   RST_LOCKS=()
-  for m in "$@"; do RST_LOCKS+=("$m"); done
+  for m in "$@"; do RST_LOCKS+=("$m"); run_lock_claim "$m" || true; done
   RST_STACK_LOCK="stack-$bottom"
+  run_lock_claim "$RST_STACK_LOCK" || true
   trap restack_trap_cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -2477,9 +2565,8 @@ stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bou
   # 1. advance active in-flight chains first — one non-blocking transition each
   while IFS="$us" read -r ifb ifm; do
     [ -n "$ifb" ] || continue
-    [ -d "$STATE_DIR/locks/stack-$ifb" ] && continue   # a child is already working it
-    stack_acquire_locks "$ifb" $ifm || continue
     while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
+    stack_acquire_locks "$ifb" $ifm || continue
     ( stack_fork_child "$ifb" $ifm ) &
   done < <(chain_inflight)
 
@@ -2764,14 +2851,14 @@ run_agent() { # pr prompt_file -> 0 ok, 1 fail, 2 session busy elsewhere, 3 stop
 # --- per-PR check -----------------------------------------------------------------------
 
 check_pr() { # pr [sig] [force] [mode] -> processes new feedback for one PR (mode watch|manual; failure pings run regardless)
-  local pr="$1" sig="${2:-}" force="${3:-}" mode="${4:-watch}" lock="$STATE_DIR/locks/$1"
-  mkdir "$lock" 2>/dev/null || return 0   # another run in flight
+  local pr="$1" sig="${2:-}" force="${3:-}" mode="${4:-watch}" lock="$1"
+  run_lock_acquire "$lock" || return 0   # another run in flight
   local new pf all rc=0 count newest
   new="$(mktemp)" pf="$(mktemp)" all="$(mktemp)"
 
   if ! fetch_feedback "$pr" >"$all"; then
     log "PR #$pr: couldn't fetch feedback from GitHub — will retry"
-    rm -f "$all" "$new" "$pf"; rmdir "$lock" 2>/dev/null || true; return 0
+    rm -f "$all" "$new" "$pf"; run_lock_release "$lock"; return 0
   fi
   seed_seen "$pr" "$all"
   retry_reset_if_reviewed "$pr" "$all"
@@ -2782,7 +2869,7 @@ check_pr() { # pr [sig] [force] [mode] -> processes new feedback for one PR (mod
   fi
   handle_review_failure "$pr" "$all" "$mode" "$([ -s "$new" ] && echo 1 || echo 0)" || true
   rm -f "$all"
-  if [ ! -s "$new" ]; then rm -f "$new" "$pf"; rmdir "$lock" 2>/dev/null || true; return 0; fi
+  if [ ! -s "$new" ]; then rm -f "$new" "$pf"; run_lock_release "$lock"; return 0; fi
 
   count="$(wc -l <"$new" | tr -d ' ')"
   newest="$(jq -r -s 'map(.ts) | max' "$new")"
@@ -2824,7 +2911,7 @@ check_pr() { # pr [sig] [force] [mode] -> processes new feedback for one PR (mod
   fi
 
   if [ "$rc" -le 1 ]; then map_set "$pr" last_run_at "$(date +%s)"; fi
-  rm -f "$new" "$pf" "$STATE_DIR/running/$pr"; rmdir "$lock" 2>/dev/null || true
+  rm -f "$new" "$pf" "$STATE_DIR/running/$pr"; run_lock_release "$lock"
 }
 
 skip_reason() { # pr -> why the watcher won't auto-run this PR (empty = eligible)
@@ -3392,22 +3479,22 @@ EOF
 }
 
 _tell() { # N prompt_file (internal, background)
-  local pr="$1" lock="$STATE_DIR/locks/$1" rc=0
-  mkdir "$lock" 2>/dev/null || { log "PR #$pr: tell skipped — agent busy"; return 0; }
+  local pr="$1" lock="$1" rc=0
+  run_lock_acquire "$lock" || { log "PR #$pr: tell skipped — agent busy"; return 0; }
   log "PR #$pr: owner instruction sent to agent"
   run_agent "$pr" "$2" || rc=$?
   if [ "$rc" -eq 0 ]; then log "PR #$pr: instruction handled ✓"; notify "PR #$pr" "Your instruction was handled"
   elif [ "$rc" -eq 1 ]; then log "PR #$pr: instruction run failed (see pr-agent logs $pr)"
   elif [ "$rc" -eq 4 ]; then log "PR #$pr: instruction not delivered — worktree blocked (branch checked out in the main checkout)"; fi
   map_set "$pr" last_run_at "$(date +%s)"
-  rm -f "$STATE_DIR/running/$pr"; rmdir "$lock" 2>/dev/null || true
+  rm -f "$STATE_DIR/running/$pr"; run_lock_release "$lock"
 }
 
 cmd_attach() { # N -> interactive session in the PR's worktree
   need_real_pr "${1:-}"
   local wt sid; wt="$(map_get "$1" worktree)"; sid="$(map_get "$1" session_id)"
   [ -n "$wt" ] && [ -d "$wt" ] || die "PR #$1 has no worktree yet — 'pr-agent run $1' first"
-  [ -d "$STATE_DIR/locks/$1" ] && echo "warning: an automated run is in progress on #$1 — the session may be busy" >&2
+  run_lock_live "$1" && echo "warning: an automated run is in progress on #$1 — the session may be busy" >&2
   cd "$wt"
   # shellcheck disable=SC2046
   if [ -n "$sid" ]; then exec "$DEVIN_BIN" $(devin_flags) -r "$sid"; fi
@@ -3417,17 +3504,17 @@ cmd_attach() { # N -> interactive session in the PR's worktree
 
 cmd_retry() { # N [--dry-run] -> ping the review bot if its latest review run failed (ignores the backlog cutoff)
   need_real_pr "${1:-}"; map_init
-  local pr="$1" mode=manual lock="$STATE_DIR/locks/$1" all rc=0
+  local pr="$1" mode=manual lock="$1" all rc=0
   [ "${2:-}" = "--dry-run" ] && mode=dry
-  mkdir "$lock" 2>/dev/null || die "PR #$pr is already being processed — try again when it finishes"
+  run_lock_acquire "$lock" || die "PR #$pr is already being processed — try again when it finishes"
   all="$(mktemp)"
-  if ! fetch_feedback "$pr" >"$all"; then rm -f "$all"; rmdir "$lock" 2>/dev/null || true; die "can't reach GitHub"; fi
+  if ! fetch_feedback "$pr" >"$all"; then rm -f "$all"; run_lock_release "$lock"; die "can't reach GitHub"; fi
   if [ "$mode" != "dry" ]; then seed_seen "$pr" "$all"; retry_reset_if_reviewed "$pr" "$all"; fi
   handle_review_failure "$pr" "$all" "$mode" 0 || rc=$?
   if [ "$rc" -ne 0 ]; then echo "PR #$pr: retry check failed (see watch.log)" >&2
   elif [ -z "$(review_failure_plan "$pr" "$all")" ]; then echo "PR #$pr: no failed review run found (nothing newer than the last failure by the review bot)"
   fi
-  rm -f "$all"; rmdir "$lock" 2>/dev/null || true
+  rm -f "$all"; run_lock_release "$lock"
 }
 
 cmd_peek() {
@@ -3476,17 +3563,19 @@ cmd_gc() { # [--yes] -> remove worktrees/branches/state for merged & closed PRs 
       local verr
       if verr="$(gh pr view "$pr" --repo "$(repo)" --json number 2>&1 >/dev/null)"; then continue; fi
       gh_err_not_pr "$verr" || { echo "#$pr: couldn't verify — skipping"; continue; }
+      if [ -f "$STATE_DIR/locks/$pr/owner" ] && run_lock_live "$pr"; then echo "#$pr (not a pull request): busy, skipping"; continue; fi
       planned=1
       echo "#$pr (not a pull request):"
       echo "  forget session/state"
       if [ -n "$yes" ]; then
-        rmdir "$STATE_DIR/locks/$pr" 2>/dev/null || true   # orphaned — no live run can hold a lock on a non-PR number
+        rm -f "$STATE_DIR/locks/$pr/owner" 2>/dev/null || true
+        rmdir "$STATE_DIR/locks/$pr" 2>/dev/null || true   # stale orphan — a live owner was skipped above
         forget_pr "$pr"
       fi
       continue
     fi
     [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ] || continue
-    [ -d "$STATE_DIR/locks/$pr" ] && { echo "#$pr: busy, skipping"; continue; }
+    run_lock_live "$pr" && { echo "#$pr: busy, skipping"; continue; }
     wt="$(map_get "$pr" worktree)"; branch="$(map_get "$pr" branch)"; planned=1
     echo "#$pr ($state):"
     if [ -n "$wt" ] && [ -d "$wt" ] && [ "$wt" != "$rd" ]; then
@@ -4223,7 +4312,11 @@ status_model_lookup() { # pr session_id [pre-read devin default] -> observed mod
                         # none is recorded) so a foreign session can't cross-associate.
                         # refresh_status_models bounds the whole phase, so a hung or
                         # failed source keeps prior evidence and can't stall records.
-  if [ -n "$MODEL" ]; then printf '%s' "$MODEL" | tr -d '[:cntrl:]'; printf '\n'; return 0; fi
+  local pin
+  if [ -n "$MODEL" ]; then
+    pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
+    [ -n "$pin" ] && { printf '%s\n' "$pin"; return 0; }
+  fi
   local probe="${PR_AGENT_MODEL_LOOKUP:-}"
   if [ -n "$probe" ]; then "$probe" "$1" "${2:-}" 2>/dev/null || true; return 0; fi
   local mdl ctx ctx_real
@@ -4240,10 +4333,11 @@ status_model_lookup() { # pr session_id [pre-read devin default] -> observed mod
 }
 
 status_models_collect() { # -> "pr model" lines for every record carrying a session_id.
-                          # MODEL short-circuits lookup before the probe/db evidence;
-                          # pinned rows still publish through this same bounded cache shape
-  local num sid mdl cli_default=''
-  if [ -z "$MODEL" ] && [ -z "${PR_AGENT_MODEL_LOOKUP:-}" ]; then
+                          # A non-empty sanitized MODEL short-circuits lookup before the
+                          # probe/db evidence; pinned rows still publish through this same bounded cache shape
+  local num sid mdl pin='' cli_default=''
+  [ -n "$MODEL" ] && pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
+  if [ -z "$pin" ] && [ -z "${PR_AGENT_MODEL_LOOKUP:-}" ]; then
     devin_default_model; cli_default="$DEVIN_CFG_MODEL"   # one config read per collect, not per row
   fi
   for num in $(status_prs); do
@@ -4344,10 +4438,8 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
     info="$(pr_info "$num")"; [ -n "$info" ] || info='{}'
     pending="$(awk -v n="$num" '$1 == n { print $2 }' "$STATUS_PENDING" 2>/dev/null || true)"
     sid="$(map_get "$num" session_id)"
-    if [ -n "$MODEL" ] && [ -n "$sid" ]; then
-      model="$model_pin"   # the pin is authoritative even when no cache has published yet
-    elif [ -n "$MODEL" ]; then
-      model=''   # no mapped session — layout's em-dash case
+    if [ -n "$model_pin" ]; then
+      if [ -n "$sid" ]; then model="$model_pin"; else model=''; fi   # no mapped session — layout's em-dash case
     else
       model="$(sed -n "s/^$num //p" "$STATUS_MODELS" 2>/dev/null | head -1 || true)"
       [ -n "$model" ] || model="$(map_get "$num" model)"   # cache miss → map evidence
