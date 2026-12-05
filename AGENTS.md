@@ -1,7 +1,7 @@
 # pr-agent — agent rules
 
 > Read this before editing. The whole tool is **one file**: `pr-agent`
-> (~4500 lines of bash). The canonical docs are `README.md` (usage) and
+> (~5300 lines of bash). The canonical docs are `README.md` (usage) and
 > `docs/ARCHITECTURE.md` (code map + flows) — read the architecture doc
 > before touching anything past line 100.
 
@@ -19,6 +19,8 @@
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle (local git only) |
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
+| `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, auto-merge fallback, capability/refusal parking and backoff, topology persistence/resume, sequential style, cascade verification/strays, executor-lock coverage/contention |
+| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
@@ -88,6 +90,8 @@ shellcheck pr-agent release 2>/dev/null || true # lint if available
 tests/smoke.sh                         # worktree-blocked lifecycle in a scratch repo (no gh)
 tests/stack-detect.sh                  # stacked-chain detection/gate/containment/report fixtures (stubbed gh)
 tests/stack-restack.sh                 # restack engine fixtures (scratch git remotes, stubbed gh, python3 interrupt fixture)
+tests/stack-merge.sh                   # merge orchestration/resume/refusal fixtures (stubbed gh)
+tests/stack-watch.sh                   # watcher stack automation + chain-owned sync exclusion fixtures
 tests/devin-preflight.sh               # need_devin fail-closed fixtures (stubbed gh/launchctl/nohup)
 tests/init-parser.sh                   # reviewer-bot input parser fixtures (no gh)
 tests/init-config.sh                   # targeted config-writer fixtures (no gh)
@@ -127,6 +131,8 @@ the intent.
   Userland is BSD: `date -j -f`, `stat -f`, `sed -E` — do not "port" to GNU.
 - `set -euo pipefail` is on. Every `$( )` substitution must be failure-safe —
   append `|| true` / `|| echo` where a nonzero exit is survivable.
+- Write unit separators as the escape `$'\x1f'`; never embed a literal control
+  byte in source. Do not substitute tab IFS — it collapses empty fields.
 - Functions are small and carry a one-line `# args -> result` contract comment.
   Section banners look like `# --- name --------`; keep new code inside the
   right banner (see the code map in `docs/ARCHITECTURE.md`).
@@ -376,14 +382,20 @@ the intent.
   the call stack unwinds, so cleanup vars a trap touches must be globals
   (`UPDATE_TMP`/`UPDATE_STAGED` in `cmd_update`). Signal traps (INT/TERM)
   fire inside the function and *do* see locals.
-- **Lock dirs and scratch worktrees acquired by a foreground command need
+- **Lock dirs and scratch worktrees acquired by a command or forked child need
   process-level cleanup.** Record acquisitions in globals as they happen
-  (`RST_LOCKS`/`RST_WT`), convert INT/TERM into ordinary exits, mask those
-  signals inside the EXIT trap so a repeated signal cannot re-enter, and let
-  the trap rmdir only recorded locks plus remove the scratch worktree — a
-  path captured with `wt="$(helper)"` must be republished to the global in
-  the parent shell and cleared after successful cleanup. Reference
-  implementation: `restack_run`; fixtures: `tests/stack-restack.sh`
+  (`RST_LOCKS`/`RST_WT`/`RST_STACK_LOCK`), convert INT/TERM into ordinary
+  exits, mask those signals inside the EXIT trap so a repeated signal cannot
+  re-enter, and let the trap rmdir only recorded locks plus remove the scratch
+  worktree — a path captured with `wt="$(helper)"` must be republished to the
+  global in the parent shell and cleared after successful cleanup. `RST_LOCKS`
+  is the member-lock record released after the rewrite leg; `RST_STACK_LOCK`
+  is the chain executor lock held across the whole `stack_merge_run`
+  orchestration. Prelocked children must keep the parent's exact acquisition
+  list (`PRAGENT_STACK_MEMBERS`) — never re-derive the release record from a
+  cache that may have drifted. Reference implementation: `stack_merge_run` +
+  `restack_run`; fixtures: `tests/stack-merge.sh` executor-lock checks,
+  `tests/stack-watch.sh` drift/refork checks, and `tests/stack-restack.sh`
   contention/interruption checks.
 - **A feature toggle must gate the read side, not just the writer.**
   `UPDATE_CHECK` originally only stopped `maybe_update_check` from refreshing
@@ -444,6 +456,14 @@ the intent.
   must be canonicalized to an absolute path or rejected; never assume PATH
   lookup yields `/…`. Reference implementation: `canonicalize_devin` in
   `pr-agent`; fixtures: `tests/devin-preflight.sh`.
+- **Parked resumable state must capture dispatch-affecting configuration.**
+  A park before the first merge leg still has to persist every input the
+  resume dispatch needs — the capability gate writes `stack_merge_style_used`
+  alongside `stack_members`, because an unset key would silently fall back to
+  tip-style for a sequential chain. Once written, in-flight topology/style
+  keys are authoritative: a re-park must not overwrite them from the current
+  env. Reference implementation: `stack_merge_run`; fixtures:
+  `tests/stack-merge.sh`'s gate-park resume.
 
 ## Commit style
 

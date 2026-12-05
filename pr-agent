@@ -38,9 +38,11 @@
 #                                   banner depends on merged PR N.
 #   pr-agent stack [-v] [--apply [chain-id]]
 #                                   Report stacked-PR chains: per-member merge readiness and the
-#                                   containment invariant (-v also shows chain keys). --apply restacks
-#                                   ready chains (rebase cascade, merge-carrying members preserved
-#                                   via merge rather than flattened, conflict merge fallback, atomic push).
+#                                   containment invariant (-v also shows chain keys). --apply runs
+#                                   ready chains end-to-end: restack (rebase cascade, merge-carrying
+#                                   members preserved via merge rather than flattened, conflict merge
+#                                   fallback, atomic push) → retarget tip → merge → verify the cascade
+#                                   (PR_AGENT_STACK_STYLE tip|sequential).
 #   pr-agent config                 Show effective settings
 #   pr-agent map                    Show the raw PR → session/worktree map
 #   pr-agent version                Print the installed version
@@ -96,6 +98,13 @@
 #                         review watcher skips. After a verified sync push, dep-gated
 #                         drafts ('do not review before #N' banner, all N merged) are
 #                         marked ready and unbannered. (default 0)
+#   PR_AGENT_STACK_MERGE  auto = each poll also advances in-flight stacked chains and executes
+#                         fully-ready ones end-to-end (restack → tip retarget → merge → cascade
+#                         verification). Off by default — zero behavior change. Requires the repo
+#                         to allow merge-commit merges. (default off)
+#   PR_AGENT_STACK_STYLE  tip (default) = retarget just the tip PR and let GitHub's merge cascade
+#                         absorb the chain; sequential = retarget + merge members bottom-up.
+#                         Sequential halts on repos requiring up-to-date branches. (default tip)
 #   PR_AGENT_TABLE_ROWS   PR records in the status table (default 0 = every
 #                         record renders; a positive N caps the list — whatever
 #                         doesn't fit falls to the frame clip)
@@ -183,7 +192,7 @@ mkdir -p "$STATE_DIR"/{locks,running,seen,feedback,logs}
 
 SETTING_NOTES=''   # "NAME:src" entries for rejected invalid numeric values — reported by config, source files untouched
 
-SETTINGS="INTERVAL PERM_MODE SANDBOX MODEL AUTHOR_FILTER PR_AUTHOR_FILTER BOTS TRIGGER MAX_FAILS MAX_ROUNDS STOP_ON_APPROVE CONCURRENCY CI_TRIGGER CONFLICT_TRIGGER NOTIFY RETRY RETRY_MAX RETRY_RE RETRY_MSG SKIP_RE BOT_STATUS_RE SETUP_CMD MAIN_SYNC TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES UPDATE_CHECK UPDATE_CHECK_EVERY STACK_STYLE"
+SETTINGS="INTERVAL PERM_MODE SANDBOX MODEL AUTHOR_FILTER PR_AUTHOR_FILTER BOTS TRIGGER MAX_FAILS MAX_ROUNDS STOP_ON_APPROVE CONCURRENCY CI_TRIGGER CONFLICT_TRIGGER NOTIFY RETRY RETRY_MAX RETRY_RE RETRY_MSG SKIP_RE BOT_STATUS_RE SETUP_CMD MAIN_SYNC TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES UPDATE_CHECK UPDATE_CHECK_EVERY STACK_STYLE STACK_MERGE"
 
 DISPLAY_SETTINGS="TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES"   # keys whose provenance persists via CFG_SRC_* markers — the only keys a marker may demote
 
@@ -304,6 +313,7 @@ load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE
   resolve_str  UPDATE_CHECK PR_AGENT_UPDATE_CHECK 1;        UPDATE_CHECK=$RES;    SRC_UPDATE_CHECK=$RES_SRC
   resolve_num  UPDATE_CHECK_EVERY PR_AGENT_UPDATE_CHECK_EVERY 86400; UPDATE_CHECK_EVERY=$RES; SRC_UPDATE_CHECK_EVERY=$RES_SRC
   resolve_enum STACK_STYLE PR_AGENT_STACK_STYLE tip tip sequential; STACK_STYLE=$RES; SRC_STACK_STYLE=$RES_SRC
+  resolve_enum STACK_MERGE PR_AGENT_STACK_MERGE off off auto; STACK_MERGE=$RES; SRC_STACK_MERGE=$RES_SRC
 }
 
 load_settings
@@ -1019,7 +1029,16 @@ sync_scan() { # mode(report|apply|watch) [dep-filter-pr] -> detect PRs behind ba
   base="$(default_base)"
   fetch_base "$base" || { [ "$mode" != "watch" ] && echo "sync: can't fetch origin/$base" >&2; return 1; }
   bsha="$(base_sha "$base")"; [ -n "$bsha" ] || return 1
+  # Chain-owned members are excluded in every mode, not only auto: an in-flight or parked cascade
+  # owns its members regardless of how it was started — a manual 'stack --apply' under the default
+  # off mode runs its merge legs without holding member locks, so this read-only scan is the only
+  # thing keeping main-sync out of a live cascade. Stale state is the operator's to clear ('reset').
+  local ifm_sync='' ifb_sync ifm_row chain_owned=''
+  while IFS=$'\x1f' read -r ifb_sync ifm_row; do
+    [ -n "$ifb_sync" ] && ifm_sync+="$ifm_row "
+  done < <(chain_frozen)
   for pr in $(scan_sync_candidates); do
+    case " $ifm_sync " in *" $pr "*) chain_owned+="$pr "; continue ;; esac   # the chain owns the member
     if [ "$(map_get "$pr" paused)" = "1" ]; then map_del "$pr" sync_pending; continue; fi
     [ -n "$depf" ] && { depf_match "$pr" "$depf" || continue; }
     head="$(branch_head "$pr")"; branch="$(pr_info "$pr" branch)"; key="$(sync_key "$head" "$bsha")"
@@ -1062,6 +1081,10 @@ sync_scan() { # mode(report|apply|watch) [dep-filter-pr] -> detect PRs behind ba
       fi
     fi
   done
+  # visibility: chain-owned members would otherwise vanish from sync coverage without a trace
+  if [ -n "$chain_owned" ] && [ "$mode" != "watch" ]; then
+    echo "sync: skipped chain member(s) ${chain_owned% } — owned by an in-flight/parked chain; resume with 'pr-agent stack --apply' or release with 'pr-agent reset'"
+  fi
   if [ "$mode" = "report" ] && [ "$shown" -eq 0 ]; then
     t="$(cat "$STATE_DIR/targets" 2>/dev/null || true)"
     if [ "$t" = "all" ] || [ -z "$t" ]; then what="$(scope_label)"; else what="watched PRs"; fi
@@ -1082,12 +1105,28 @@ chain_rows() { # -> \x1f rows from the prs cache: number, branch, base, head, st
          | join("\u001f")' "$PRS_CACHE" 2>/dev/null || true
 }
 
-chain_inflight() { # -> rows: bottom \x1f members for chains in merging|verifying|merge_blocked phase (read-only map scan)
+chain_inflight() { # -> rows: bottom \x1f members for chains in active merging|verifying phase (read-only map scan)
   [ -f "$MAP_FILE" ] || return 0
   jq -r '(.prs // {}) | to_entries[]
-         | select((.value.stack_phase // "") == "merging" or (.value.stack_phase // "") == "verifying" or (.value.stack_phase // "") == "merge_blocked")
+         | select((.value.stack_phase // "") == "merging" or (.value.stack_phase // "") == "verifying")
          | select((.value.stack_members // "") != "")
          | "\(.key)\u001f\(.value.stack_members)"' "$MAP_FILE" 2>/dev/null || true
+}
+
+chain_frozen() { # -> rows: bottom \x1f members for active or manually parked chains whose topology must stay frozen (read-only map scan)
+  [ -f "$MAP_FILE" ] || return 0
+  jq -r '(.prs // {}) | to_entries[]
+         | select((.value.stack_phase // "") == "merging" or (.value.stack_phase // "") == "verifying"
+                  or (.value.stack_phase // "") == "merge_blocked" or (.value.stack_phase // "") == "merge_refused")
+         | select((.value.stack_members // "") != "")
+         | "\(.key)\u001f\(.value.stack_members)"' "$MAP_FILE" 2>/dev/null || true
+}
+
+chain_merge_blocked_members() { # -> space-separated strays recorded on merge_blocked chains (read-only map scan)
+  [ -f "$MAP_FILE" ] || return 0
+  jq -r '(.prs // {}) | to_entries[]
+         | select((.value.stack_phase // "") == "merge_blocked")
+         | .value.stack_strays // ""' "$MAP_FILE" 2>/dev/null | tr '\n' ' ' || true
 }
 
 find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-numbers (bottom first, space separated) \x1f ineligibility-reason-or-empty
@@ -1096,18 +1135,18 @@ find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-n
   # branch). A component with neither is a single path or a single cycle — so clean
   # components emit path records (chains/orphans) and everything else one record per component.
   local db us; db="$(default_base)"; us=$'\x1f'
-  local inflight_members='' ifb ifm
+  local frozen_members='' ifb ifm
   while IFS="$us" read -r ifb ifm; do
-    [ -n "$ifb" ] && inflight_members+="$ifm "
-  done < <(chain_inflight)
+    [ -n "$ifb" ] && frozen_members+="$ifm "
+  done < <(chain_frozen)
   {
-  chain_rows | awk -v us="$us" -v db="$db" -v inflight="$inflight_members" '
+  chain_rows | awk -v us="$us" -v db="$db" -v frozen="$frozen_members" '
     function uf_find(x) { while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x] } return x }
     function uf_union(a, b) { ra = uf_find(a); rb = uf_find(b); if (ra != rb) uf[rb] = ra }
     function emit(id, members, reason) { printf "%s%s%s%s%s\n", id, us, members, us, reason }
     {
       split($0, f, us)
-      if (index(" " inflight, " " f[1] " ")) next   # in-flight member — topology frozen until merged
+      if (index(" " frozen, " " f[1] " ")) next   # frozen-chain member — topology held until merged or manually resolved
       if (f[5] != "OPEN") next          # closed/merged PRs break linkage
       if (f[10] == "true") next         # cross-repo PRs break linkage
       n++
@@ -1200,7 +1239,7 @@ find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-n
     }'
   while IFS="$us" read -r ifb ifm; do
     [ -n "$ifb" ] && printf '%s%s%s%s\n' "$ifb" "$us" "$ifm" "$us"
-  done < <(chain_inflight)
+  done < <(chain_frozen)
   } | sort -n
 }
 
@@ -1325,7 +1364,7 @@ chain_gate_verdict() { # gate-output member -> the member's verdict field from c
   printf '%s\n' "$1" | awk -v us="$us" -v id="$2" '{ split($0, f, us); if (f[1] == id) print f[2] }'
 }
 
-RST_WT='' RST_LOCKS=()   # restack_run's live scratch worktree + acquired lock dirs — globals because EXIT traps can't see locals
+RST_WT='' RST_LOCKS=() RST_STACK_LOCK=''   # live scratch worktree + owned member/chain lock records — globals because EXIT traps can't see locals
 
 restack_release_locks() { # -> rmdir every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
   local m
@@ -1335,10 +1374,14 @@ restack_release_locks() { # -> rmdir every lock recorded in RST_LOCKS, then clea
   RST_LOCKS=()
 }
 
-restack_trap_cleanup() { # EXIT trap for restack_run — remove the scratch worktree and release locks still recorded as ours
+restack_trap_cleanup() { # EXIT trap for stack executors/restack_run/stack_fork_child — remove the scratch worktree and release locks still recorded as ours
   trap '' INT TERM 2>/dev/null || true   # cleanup runs to completion — a second signal can't re-enter or strand locks
   restack_cleanup "$RST_WT"
   restack_release_locks
+  if [ -n "$RST_STACK_LOCK" ]; then
+    rmdir "$STATE_DIR/locks/$RST_STACK_LOCK" 2>/dev/null || true
+    RST_STACK_LOCK=''
+  fi
   return 0
 }
 
@@ -1562,48 +1605,73 @@ restack_fail_count() { # bottom key -> register one failure for this key, print 
   printf '%s\n' "$n"
 }
 
-restack_run() { # chain-id -> acquire ordered locks, run restack_run_locked, release unconditionally (normally or via the EXIT trap)
+restack_run() { # chain-id -> acquire ordered member locks, run restack_run_locked, release them (the chain executor lock outlives the rewrite leg)
   # rc 0 restacked (or already current); 2 deferred (locks held / agents live / stale — retry next
   # time, not a failure); 1 hard failure (counted toward backoff); 3 merge-conflict halt (blocked).
-  local id="$1" bottom="$1" members m rc=0 sorted
+  local id="$1" bottom="$1" members m rc=0 sorted held_members=''
   members="$(chain_members "$id")"
   [ -n "$members" ] || { echo "  restack: no such chain" >&2; return 1; }
+  if [ "${PRAGENT_STACK_PRELOCKED:-}" = "1" ]; then
+    held_members="${PRAGENT_STACK_MEMBERS:-}"   # empty fails closed through the membership comparison below
+  fi
 
-  # defer on live agents or already-held member locks — never interrupt a review round mid-flight (D6)
+  # defer on live agents or foreign-held member locks — never interrupt a review round mid-flight
+  # (D6). In a prelocked child the parent-acquired member list is authoritative: those locks are
+  # ours, while a drifted-in member with a held lock still defers.
   for m in $members; do
     if [ -f "$STATE_DIR/running/$m" ]; then
       echo "  restack deferred: PR #$m has an agent running"
       return 2
     fi
     if [ -d "$STATE_DIR/locks/$m" ]; then
-      echo "  restack deferred: PR #$m is busy"
-      return 2
+      case " $held_members " in
+        *" $m "*) ;;   # ours — synchronously acquired by the watch parent before fork
+        *)
+          echo "  restack deferred: PR #$m is busy"
+          return 2 ;;
+      esac
     fi
   done
 
   # bash does not run EXIT traps on fatal-signal deaths — convert INT/TERM to ordinary exits so
-  # restack_trap_cleanup can drop the scratch worktree and every lock recorded in RST_LOCKS.
+  # restack_trap_cleanup can drop the scratch worktree and every lock recorded as ours.
   trap restack_trap_cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  # acquire locks in ascending PR order, rolling back partial acquisitions on contention
+  # acquire member locks in ascending PR order, rolling back partial acquisitions on contention.
+  # Prelocked children inherit the parent's synchronous acquisition: nothing to mkdir, and the
+  # caller's exact member list is the release record so a mid-scan membership drift can't leak a
+  # departed member's lock. The chain lock lives in RST_STACK_LOCK across the merge legs.
   sorted="$(printf '%s\n' $members | sort -n | tr '\n' ' ')"
-  RST_LOCKS=()
-  if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
-    echo "  restack deferred: another restack is in flight"
-    return 2
-  fi
-  RST_LOCKS=("stack-$bottom")
-  local contention='' busy=''
-  for m in $sorted; do
-    if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then RST_LOCKS+=("$m")
-    else contention=1; busy="$m"; break; fi
-  done
-  if [ -n "$contention" ]; then
-    restack_release_locks
-    echo "  restack deferred: PR #$busy is busy"
-    return 2
+  if [ "${PRAGENT_STACK_PRELOCKED:-}" = "1" ]; then
+    RST_STACK_LOCK="stack-$bottom"
+    if [ "$held_members" != "$members" ]; then
+      echo "  restack deferred: chain membership changed while locked — re-run"
+      return 2
+    fi
+    RST_LOCKS=()
+    local pm
+    for pm in $held_members; do RST_LOCKS+=("$pm"); done
+  else
+    RST_LOCKS=()
+    if [ "${RST_STACK_LOCK:-}" != "stack-$bottom" ]; then
+      if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
+        echo "  restack deferred: another stack executor is in flight"
+        return 2
+      fi
+      RST_STACK_LOCK="stack-$bottom"
+    fi
+    local contention='' busy=''
+    for m in $sorted; do
+      if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then RST_LOCKS+=("$m")
+      else contention=1; busy="$m"; break; fi
+    done
+    if [ -n "$contention" ]; then
+      restack_release_locks
+      echo "  restack deferred: PR #$busy is busy"
+      return 2
+    fi
   fi
 
   restack_run_locked "$id" || rc=$?
@@ -1773,7 +1841,13 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
   restack_cleanup "$wt"
 
   map_set "$bottom" stack_key "$key"
-  map_set "$bottom" stack_restacked_key "$key"
+  # $key was computed over pre-rewrite heads, but the push just changed every rewritten head —
+  # stamping it here would miss the skip gate once (one idempotent no-op restack) before the
+  # no-op path re-stamps. Recompute over a post-push cache so the skip hits immediately; fall
+  # back to the pre-rewrite key when the refresh fails (the extra no-op cycle is harmless).
+  local postkey=''
+  if refresh_prs 0 >/dev/null 2>&1; then postkey="$(stack_key "$id" 2>/dev/null || true)"; fi
+  map_set "$bottom" stack_restacked_key "${postkey:-$key}"
   map_set "$bottom" stack_phase restacked
   map_del "$bottom" stack_fails; map_del "$bottom" stack_fail_key
   map_del "$bottom" stack_blocked_key; map_del "$bottom" stack_commented_key
@@ -1801,10 +1875,88 @@ pr_live_base() { # pr -> baseRefName from a fresh gh pr view, empty on error
   gh pr view "$1" --repo "$(repo)" --json baseRefName -q .baseRefName 2>/dev/null || true
 }
 
+pr_auto_merge_armed() { # pr -> 0 when GitHub reports an auto-merge request on the PR
+  [ "$(gh pr view "$1" --repo "$(repo)" --json autoMergeRequest -q '.autoMergeRequest != null' 2>/dev/null || true)" = "true" ]
+}
+
+merge_refusal_countable() { # pr pinned-sha [refresh] -> 0 when a merge refusal is not explained by pending checks or armed auto-merge
+  if [ "${3:-}" = "refresh" ]; then refresh_prs 0 >/dev/null 2>&1 || return 1; fi
+  local ci mg curhead; ci="$(pr_info "$1" ci)"; mg="$(pr_info "$1" mergeable)"; curhead="$(pr_info "$1" head)"
+  [ -n "$curhead" ] && [ -n "$2" ] && [ "$curhead" != "$2" ] && return 0 # a moved head makes the pinned refusal permanent
+  [ -n "$ci" ] || return 1          # stale/missing cache evidence stays neutral
+  [ "$ci" = "pending" ] && return 1 # checks-in-progress are the intended retry case
+  [ "$ci" = "fail" ] && return 0    # failed checks need a head change — an armed auto-merge can't land them
+  [ "$mg" = "UNKNOWN" ] && return 1 # GitHub is still computing post-retarget mergeability
+  pr_auto_merge_armed "$1" && return 1
+  return 0
+}
+
+stack_merge_fail_count() { # bottom key -> register one merge refusal for this key, print the new count
+  local bottom="$1" key="$2" n
+  if [ "$(map_get "$bottom" stack_merge_fail_key)" = "$key" ]; then
+    n=$(( $(map_num "$bottom" stack_merge_fails) + 1 ))
+  else n=1; fi
+  map_set "$bottom" stack_merge_fail_key "$key"
+  map_set "$bottom" stack_merge_fails "$n"
+  printf '%s\n' "$n"
+}
+
+stack_merge_clear_refusals() { # bottom -> clear merge-refusal backoff state after accepted progress
+  local bottom="$1"
+  map_del "$bottom" stack_merge_fail_key; map_del "$bottom" stack_merge_fails
+  map_del "$bottom" stack_merge_commented_key
+}
+
+merge_refusal_backoff() { # bottom key label -> rc 0 still retryable, 1 after marking the chain merge_refused
+  local bottom="$1" key="$2" label="$3" n body
+  n="$(stack_merge_fail_count "$bottom" "$key")"
+  if [ "$n" -lt "$MAX_FAILS" ]; then
+    echo "  merge: $label refused ($n/$MAX_FAILS) — will retry"
+    return 0
+  fi
+  map_set "$bottom" stack_phase merge_refused
+  echo "  merge blocked: $label reached $MAX_FAILS counted refusals — manual resolution needed, then re-run 'pr-agent stack --apply'"
+  if [ "$(map_get "$bottom" stack_merge_commented_key)" != "$key" ]; then
+    body="Stacked merge blocked: merging \`$label\` reached $MAX_FAILS counted refusals. Automation stopped retrying to avoid spinning on a permanent protection/head-pin refusal. Resolve the refusal, then re-run \`pr-agent stack --apply\` — the resume re-pins the current head."
+    gh pr comment "$bottom" --repo "$(repo)" --body "$body" >>"$LOG_FILE" 2>&1 || true
+    map_set "$bottom" stack_merge_commented_key "$key"
+  fi
+  notify "chain #$bottom" "Merge refused ${MAX_FAILS}x — needs you"
+  return 1
+}
+
+merge_commits_allowed() { # -> 0 unless merge-commit merging is confirmed disallowed; a cached negative re-probes once so a stale cache never hard-refuses
+  local caps amc
+  caps="$(repo_merge_caps 2>/dev/null || true)"
+  amc="$(printf '%s' "$caps" | awk '{print $1}')"
+  if [ "$amc" = "false" ]; then
+    caps="$(repo_merge_caps refresh 2>/dev/null || true)"
+    amc="$(printf '%s' "$caps" | awk '{print $1}')"
+  fi
+  [ "$amc" != "false" ]   # an unreadable probe stays neutral — the merge attempt itself re-probes
+}
+
+merge_park_hard() { # bottom label -> park as merge_refused on a permanent capability refusal; one deduped comment + notify; rc 1
+  # Permanent refusals need no backoff counter: merge-commit capability is deterministic until the
+  # repo settings change, so the chain parks on the first confirmed refusal instead of spinning.
+  local bottom="$1" label="$2" body
+  map_set "$bottom" stack_phase merge_refused
+  echo "  merge blocked: $label — this repo doesn't allow merge-commit merges; stacked automation can't run here (squash/rebase merging breaks the cascade)"
+  echo "  enable merge-commit merging or resolve the chain manually, then re-run 'pr-agent stack --apply'"
+  if [ "$(map_get "$bottom" stack_merge_commented_key)" != "hard" ]; then
+    body="Stacked merge blocked: this repository doesn't allow merge-commit merges, and squash/rebase merging breaks the stacked cascade. Enable merge-commit merging in the repository settings or resolve the chain manually, then re-run \`pr-agent stack --apply\`."
+    gh pr comment "$bottom" --repo "$(repo)" --body "$body" >>"$LOG_FILE" 2>&1 || true
+    map_set "$bottom" stack_merge_commented_key hard
+  fi
+  notify "chain #$bottom" "Merge impossible in this repo — needs you"
+  return 1
+}
+
 merge_try_tip() { # tip sha -> rc 0 armed-or-merged, 1 retry-later, 2 hard refusal (merge commits disallowed)
   # auto-merge first when the repo allows it — GitHub owns the post-restack CI wait (D8);
   # a clean-status rejection (or any --auto failure) falls straight back to a direct merge attempt.
   local tip="$1" sha="$2" caps amc aam
+  merge_commits_allowed || return 2
   caps="$(repo_merge_caps)" || caps=''
   amc="$(printf '%s' "$caps" | awk '{print $1}')"
   aam="$(printf '%s' "$caps" | awk '{print $2}')"
@@ -1837,7 +1989,7 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
   base="$(default_base)"
   phase="$(map_get "$bottom" stack_phase)"
   case "$phase" in
-    merging|verifying|merge_blocked)
+    merging|verifying|merge_blocked|merge_refused)
       members="$(map_get "$bottom" stack_members)" ;;
   esac
   [ -n "$members" ] || members="$(chain_members "$id")"
@@ -1849,10 +2001,14 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
     tipsha="$(map_get "$bottom" stack_tip_sha)"
     origbase="$(map_get "$bottom" stack_orig_tip_base)"
   else
-    # first entry: capture the live tip sha + base — nothing is persisted or mutated yet
+    # first entry (or merge_refused resume): capture the live tip sha — the resume re-pins the
+    # current head — but never overwrite the persisted original base: it records where the tip
+    # pointed before the first retarget, and a merge_refused resume re-reads the already-retargeted
+    # base, which would corrupt the unwind recipe with a self-referential edit.
     tip="$(printf '%s' "$members" | awk '{print $NF}')"
     tipsha="$(pr_info "$tip" head)"
-    origbase="$(pr_info "$tip" base)"
+    origbase="$(map_get "$bottom" stack_orig_tip_base)"
+    [ -n "$origbase" ] || origbase="$(pr_info "$tip" base)"
     [ -n "$tipsha" ] || { echo "  merge halted: tip #$tip head unknown — cache stale"; return 1; }
   fi
 
@@ -1897,7 +2053,18 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
     map_set "$bottom" stack_orig_tip_base "$origbase"
     map_set "$bottom" stack_merge_style_used tip
     map_set "$bottom" stack_phase merging
-    curb="$origbase"
+    if [ "$phase" = "merge_refused" ]; then
+      # the retarget preceded the refusal, so the live base no longer matches origbase — re-read
+      # it like any other resume instead of trusting the captured pre-retarget value
+      curb="$(pr_live_base "$tip")"
+      if [ -z "$curb" ]; then
+        [ "$mode" = "watch" ] && return 2
+        echo "  merge: could not read #$tip base — re-run 'pr-agent stack --apply' to retry"
+        return 2
+      fi
+    else
+      curb="$origbase"
+    fi
   else
     curb="$(pr_live_base "$tip")"
     if [ -z "$curb" ]; then
@@ -1928,11 +2095,16 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
 
   local trc=0
   merge_try_tip "$tip" "$tipsha" || trc=$?
+  if [ "$trc" -eq 0 ]; then stack_merge_clear_refusals "$bottom"; fi
   if [ "$trc" -eq 2 ]; then
-    echo "  merge halted: merge refused for #$tip"
+    # permanent refusal — park instead of leaving phase=merging to re-fork every watch cycle
+    merge_park_hard "$bottom" "#$tip"
     return 1
   fi
   if [ "$trc" -eq 1 ]; then
+    if merge_refusal_countable "$tip" "$tipsha" refresh; then
+      merge_refusal_backoff "$bottom" "tip:$tip:$tipsha" "#$tip" || return 1
+    fi
     if [ "$mode" = "watch" ]; then
       return 2   # retry next cycle — never sleep-poll inside the watcher
     fi
@@ -1958,7 +2130,7 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
     if [ "$trc" -eq 1 ]; then
       trc=0; merge_try_tip "$tip" "$tipsha" >/dev/null 2>&1 || trc=$?
       if [ "$trc" -eq 2 ]; then
-        echo "  merge halted: merge refused for #$tip"
+        merge_park_hard "$bottom" "#$tip"
         return 1
       fi
     fi
@@ -1974,13 +2146,13 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
   phase="$(map_get "$bottom" stack_phase)"
   local members=''
   case "$phase" in
-    merging|verifying|merge_blocked)
+    merging|verifying|merge_blocked|merge_refused)
       members="$(map_get "$bottom" stack_members)" ;;
   esac
   [ -n "$members" ] || members="$(chain_members "$id")"
   map_set "$bottom" stack_members "$members"
   map_set "$bottom" stack_merge_style_used sequential
-  map_set "$bottom" stack_phase merging
+  map_set "$bottom" stack_phase merging   # persist before the first retarget/merge attempt — watch rc-2 resumes in-flight
   for m in $members; do
     ms="$(pr_live_state "$m")"
     [ "$ms" = "MERGED" ] && continue
@@ -2011,17 +2183,19 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
     fi
     rc=0
     merge_try_tip "$m" "$cursha" || rc=$?
+    if [ "$rc" -eq 0 ]; then stack_merge_clear_refusals "$bottom"; fi
     if [ "$rc" -eq 2 ]; then
-      echo "  merge halted: merge refused for #$m"
+      merge_park_hard "$bottom" "#$m"
       return 1
     fi
     if [ "$rc" -ne 0 ]; then
+      if merge_refusal_countable "$m" "$cursha" refresh; then
+        merge_refusal_backoff "$bottom" "seq:$m:$cursha" "#$m" || return 1
+      fi
       [ "$mode" = "watch" ] && return 2
       echo "  merge: waiting for #$m …"
     fi
-    if [ "$mode" = "watch" ]; then
-      return 2
-    fi
+    if [ "$mode" = "watch" ]; then return 2; fi
     local deadline=$(( $(date +%s) + 600 )) st
     while [ "$(date +%s)" -lt "$deadline" ]; do
       st="$(pr_live_state "$m")"
@@ -2033,7 +2207,7 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
       if [ "$rc" -ne 0 ]; then
         rc=0; merge_try_tip "$m" "$cursha" >/dev/null 2>&1 || rc=$?
         if [ "$rc" -eq 2 ]; then
-          echo "  merge halted: merge refused for #$m"
+          merge_park_hard "$bottom" "#$m"
           return 1
         fi
       fi
@@ -2059,7 +2233,7 @@ merge_verify_cascade() { # chain-id mode -> verify persisted members reached MER
   local id="$1" mode="$2" bottom="$1" phase members='' m st allm=1 strays='' unknown='' started now elapsed
   phase="$(map_get "$bottom" stack_phase)"
   case "$phase" in
-    merging|verifying|merge_blocked)
+    merging|verifying|merge_blocked|merge_refused)
       members="$(map_get "$bottom" stack_members)" ;;
   esac
   [ -n "$members" ] || members="$(chain_members "$id")"
@@ -2086,6 +2260,7 @@ merge_verify_cascade() { # chain-id mode -> verify persisted members reached MER
     map_set "$bottom" stack_phase merged
     map_set "$bottom" stack_merged_at "$(date +%s)"
     map_del "$bottom" stack_verify_started_at
+    stack_merge_clear_refusals "$bottom"
     local nmem=0 m2
     for m2 in $members; do nmem=$(( nmem + 1 )); done
     echo "  cascade: all $nmem members merged into $(default_base)"
@@ -2118,9 +2293,10 @@ merge_verify_cascade() { # chain-id mode -> verify persisted members reached MER
   return 1
 }
 
-stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if needed) → pre-merge gate → style dispatch → verification
+stack_merge_run_locked() { # chain-id mode(manual|watch) -> orchestration: restack (if needed) → pre-merge gate → style dispatch → verification
   # rc 0 complete-or-progressing, 1 halted, 2 retry-later/deferred. Resumes from stack_phase rather
   # than restarting: restacked skips restack, merging/verifying skip straight to the merge legs.
+  # Caller must hold the chain executor lock (stack_merge_run is that locking boundary).
   local id="$1" mode="$2" bottom="$1" phase rrc=0 mrc=0
   phase="$(map_get "$bottom" stack_phase)"
 
@@ -2145,12 +2321,19 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
         rrc=0
         restack_run "$bottom" || rrc=$?
         if [ "$rrc" -ne 0 ]; then return "$rrc"; fi
+        # merge_refused is the parked terminal state, not a pre-restack progress marker: a
+        # successful re-restack must not erase it or unfreeze the persisted chain topology.
+        if [ "$phase" = "merge_refused" ] && [ "$(map_get "$bottom" stack_phase)" = "restacked" ]; then
+          map_set "$bottom" stack_phase merge_refused
+        fi
       fi ;;
   esac
 
   # step 2: pre-merge verification — before any merge action, never before the restack itself
   if [ "$(map_get "$bottom" stack_phase)" != "merging" ] && [ "$(map_get "$bottom" stack_phase)" != "verifying" ]; then
-    if [ "$mode" = "manual" ]; then refresh_prs 0 >/dev/null 2>&1 || true; fi
+    # a just-finished restack may have rewritten the remote heads — the merge pin must come
+    # from a post-restack cache in watch mode too, not only in manual runs
+    refresh_prs 0 >/dev/null 2>&1 || true
     local gate m gv bad=''
     gate="$(chain_gate "$bottom" pre-merge)"
     for m in $(chain_members "$bottom"); do
@@ -2171,11 +2354,17 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
       echo "  merge halted: containment no longer holds — concurrent push?"
       return 1
     fi
-    local caps amc
-    caps="$(repo_merge_caps)" || caps=''
-    amc="$(printf '%s' "$caps" | awk '{print $1}')"
-    if [ "$amc" = "false" ]; then
-      echo "  merge halted: this repo doesn't allow merge-commit merges; stacked automation can't run here (squash/rebase merging breaks the cascade)"
+    if ! merge_commits_allowed; then
+      # permanent refusal surfaces before any mutation — persist the topology so the park freezes
+      # the chain out of rediscovery instead of re-forking this same halt every watch cycle. The
+      # style freezes alongside it: without this key a sequential chain's resume would dispatch
+      # on an unset stack_merge_style_used and silently merge tip-style. An existing key is
+      # authoritative — re-parks while merges remain disabled must not overwrite it.
+      map_set "$bottom" stack_members "$(chain_members "$bottom")"
+      local parked_style
+      parked_style="$(map_get "$bottom" stack_merge_style_used)"
+      [ -n "$parked_style" ] || map_set "$bottom" stack_merge_style_used "$STACK_STYLE"
+      merge_park_hard "$bottom" "chain #$bottom"
       return 1
     fi
   fi
@@ -2185,7 +2374,7 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
     verifying)
       merge_verify_cascade "$bottom" "$mode" || mrc=$?
       ;;
-    merging)
+    merging|merge_refused)
       if [ "$(map_get "$bottom" stack_merge_style_used)" = "sequential" ]; then
         merge_sequential "$bottom" "$mode" || mrc=$?
       else
@@ -2203,6 +2392,128 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
       ;;
   esac
   return "$mrc"
+}
+
+stack_merge_run() { # chain-id mode(manual|watch) -> hold the chain executor lock across the whole orchestration, then release it when this process owns it
+  # The lock is the mutual-exclusion boundary for every mutation phase, not just the rewrite leg:
+  # merging/verifying resumes must defer when a manual apply or watch child is already executing.
+  # Prelocked watch children inherit the parent-acquired lock and leave release to their EXIT trap.
+  local id="$1" mode="$2" bottom="$1" rc=0 owner=''
+  if [ "${PRAGENT_STACK_PRELOCKED:-}" != "1" ]; then
+    owner=1
+    trap restack_trap_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ "${RST_STACK_LOCK:-}" != "stack-$bottom" ] || [ ! -d "$STATE_DIR/locks/stack-$bottom" ]; then
+      if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
+        echo "  stack deferred: another stack executor is in flight for chain #$bottom"
+        return 2
+      fi
+      RST_STACK_LOCK="stack-$bottom"
+    fi
+  fi
+
+  stack_merge_run_locked "$id" "$mode" || rc=$?
+
+  if [ -n "$owner" ]; then
+    rmdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || true
+    [ "${RST_STACK_LOCK:-}" = "stack-$bottom" ] && RST_STACK_LOCK=''
+  fi
+  return "$rc"
+}
+
+chain_idle() { # members... -> 0 when no member has a live running/ marker or a held locks/<pr> (D6)
+  local m
+  for m in "$@"; do
+    [ -f "$STATE_DIR/running/$m" ] && return 1
+    [ -d "$STATE_DIR/locks/$m" ] && return 1
+  done
+  return 0
+}
+
+stack_acquire_locks() { # bottom members... -> synchronously acquire locks/stack-<bottom> + sorted member locks; rollback + rc 1 on contention
+  local bottom="$1"; shift
+  local m sorted acquired=''
+  sorted="$(printf '%s\n' "$@" | sort -n | tr '\n' ' ')"
+  mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || return 1
+  for m in $sorted; do
+    if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then
+      acquired+="$m "
+    else
+      rmdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || true
+      local a
+      for a in $acquired; do rmdir "$STATE_DIR/locks/$a" 2>/dev/null || true; done
+      return 1
+    fi
+  done
+  return 0
+}
+
+stack_fork_child() { # bottom members... -> the forked watch-mode unit: restack + merge step, lock hygiene by trap
+  # owns the parent-acquired locks: member locks release inside restack right after repair when a
+  # restack runs, and the exit trap sweeps anything left (early deferral paths and no-restack
+  # transitions) plus the stack lock — a crashed child can't hold the chain hostage past the
+  # watcher's own startup lock sweep. PRAGENT_STACK_MEMBERS is the parent's exact acquisition
+  # list: cache drift must never rewrite the release record or the chain being executed.
+  local bottom="$1" m held; shift
+  held="$*"
+  RST_LOCKS=()
+  for m in "$@"; do RST_LOCKS+=("$m"); done
+  RST_STACK_LOCK="stack-$bottom"
+  trap restack_trap_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  PRAGENT_STACK_PRELOCKED=1 PRAGENT_STACK_MEMBERS="$held" stack_merge_run "$bottom" watch || true
+}
+
+stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bounded by CONCURRENCY
+  # Runs before sync_scan in the watch loop so a ready chain claims its bottom PR before main-sync
+  # can spawn a redundant agent session. Everything is non-blocking: one transition per chain per
+  # cycle, never a sleep-poll — CONCURRENCY slots stay free for normal review rounds.
+  [ "$STACK_MERGE" = "auto" ] || return 0
+  local us=$'\x1f' ifb ifm line id members reason m gv ready key halted_members
+
+  # 1. advance active in-flight chains first — one non-blocking transition each
+  while IFS="$us" read -r ifb ifm; do
+    [ -n "$ifb" ] || continue
+    [ -d "$STATE_DIR/locks/stack-$ifb" ] && continue   # a child is already working it
+    stack_acquire_locks "$ifb" $ifm || continue
+    while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
+    ( stack_fork_child "$ifb" $ifm ) &
+  done < <(chain_inflight)
+
+  # 2. discover ready chains over the cycle's already-refreshed cache
+  local rows; rows="$(find_chains)"
+  [ -n "$rows" ] || return 0
+  halted_members="$(chain_merge_blocked_members)"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    IFS="$us" read -r id members reason <<<"$line"
+    [ -z "$reason" ] || continue          # ineligible structures are report concerns, not watch spam
+    # a halted cascade is manual-resolution state — never re-enter it through fresh discovery,
+    # including when a merged bottom makes the surviving strays re-chain under a new bottom
+    local intersects=''
+    for m in $members; do
+      case " $halted_members " in *" $m "*) intersects=1; break ;; esac
+    done
+    [ -z "$intersects" ] || continue
+    case "$(map_get "$id" stack_phase)" in merge_blocked|merge_refused) continue ;; esac
+    # backoff: blocked keys skip automatic execution — manual --apply is the retry path
+    key="$(stack_key "$id" 2>/dev/null || true)"
+    if [ -n "$key" ] && [ "$key" = "$(map_get "$id" stack_blocked_key)" ]; then continue; fi
+    ready=1
+    local gate; gate="$(chain_gate "$id" pre-restack)"
+    for m in $members; do
+      gv="$(chain_gate_verdict "$gate" "$m")"
+      case "$gv" in ok*) ;; *) ready=0 ;; esac
+    done
+    [ "$ready" -eq 1 ] || continue
+    chain_idle $members || continue       # a live agent or held lock anywhere defers the whole chain
+    while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
+    stack_acquire_locks "$id" $members || continue   # synchronous — no TOCTOU before the fork
+    log "stack #$id: auto-merging ready chain ($STACK_STYLE style)"
+    ( stack_fork_child "$id" $members ) &
+  done <<<"$rows"
 }
 
 stack_print_chain() { # id members reason verbose -> print one chain's report block (gate, table, containment)
@@ -2309,7 +2620,7 @@ cmd_stack() { # [--apply [chain-id]] [-v] -> report stacked chains + readiness, 
     local gate ready=1 gv phase0
     phase0="$(map_get "$id" stack_phase)"
     case "$phase0" in
-      merging|verifying|merge_blocked) ready=1 ;;
+      merging|verifying|merge_blocked|merge_refused) ready=1 ;;
       *)
         gate="$(chain_gate "$id" pre-restack)"
         for m in $members; do
@@ -2588,6 +2899,7 @@ watch_loop() {
         while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
         ( check_pr "$pr" "$sig" || true ) &
       done
+      if [ "$STACK_MERGE" = "auto" ]; then stack_scan watch || true; fi
       if [ "$MAIN_SYNC" = "1" ]; then sync_scan watch || true; fi
     elif [ "$gh_down" -eq 0 ]; then
       gh_down=1; log "WARNING can't reach GitHub (gh auth status?) — retrying every ${INTERVAL}s"
@@ -4957,6 +5269,7 @@ case "${1:-}" in
              map_del "$1" sync_done_key; map_del "$1" sync_fail_key; map_set "$1" sync_fails 0; map_del "$1" sync_unblock
              map_del "$1" stack_key; map_del "$1" stack_restacked_key; map_del "$1" stack_fail_key; map_del "$1" stack_fails
              map_del "$1" stack_blocked_key; map_del "$1" stack_commented_key; map_del "$1" stack_rebase_failed_key
+             map_del "$1" stack_merge_fail_key; map_del "$1" stack_merge_fails; map_del "$1" stack_merge_commented_key
              map_del "$1" stack_repair_blocked; map_del "$1" stack_phase
              map_del "$1" stack_members; map_del "$1" stack_tip_pr; map_del "$1" stack_tip_sha
              map_del "$1" stack_orig_tip_base; map_del "$1" stack_merge_style_used

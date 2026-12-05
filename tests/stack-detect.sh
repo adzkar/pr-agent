@@ -20,14 +20,14 @@ trap 'rm -rf "$T"' EXIT
 us=$'\x1f'
 
 # --- extraction: the detection functions + the deps they call ----------------------
-sed -n '/^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
+sed -n '/^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
         /^chain_row_field()/,/^}/p;/^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p
         /^chain_gate_verdict()/,/^}/p;/^chain_containment()/,/^}/p;/^stack_key()/,/^}/p
         /^stack_print_chain()/,/^}/p
-        /^targets()/,/^}/p;/^me()/,/^}/p;/^repo_dir()/,/^}/p;/^default_base()/,/^}/p
-        /^base_sha()/,/^}/p;/^map_init()/,/^}/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
+        /^targets()/,/^}/p;/^me()/p;/^repo_dir()/p;/^default_base()/,/^}/p
+        /^base_sha()/,/^}/p;/^map_init()/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
   pr-agent >"$T/funcs.sh"
-for f in chain_rows find_chains chain_members chain_gate chain_containment stack_key; do
+for f in chain_rows chain_frozen find_chains chain_members chain_gate chain_containment stack_key; do
   check "extracted $f" "1" "$(grep -c "^$f()" "$T/funcs.sh")"
 done
 
@@ -66,6 +66,18 @@ D="$T/fx-linear"; mkstate "$D" main "10 11 19 20"
 check "linear chain of 3, members bottom-first" "10${us}10 11 19${us}" "$("$T/run.sh" "$D" find_chains)"
 check "single unstacked PR #20 not reported" "1" "$("$T/run.sh" "$D" find_chains | grep -c '^' || true)"
 check "chain_members 10" "10 11 19" "$("$T/run.sh" "$D" chain_members 10)"
+
+D="$T/fx-frozen"; mkstate "$D" main "10 11 19"
+{
+  prj 10 feat/a main h10 OPEN false APPROVED MERGEABLE pass false alice
+  prj 11 feat/b feat/a h11 OPEN false APPROVED MERGEABLE pass false alice
+  prj 19 feat/c main h19 OPEN false APPROVED MERGEABLE pass false alice
+} >"$D/prs.jsonl"
+cat >"$D/map.json" <<'EOF'
+{"prs":{"10":{"stack_phase":"merge_refused","stack_members":"10 11 19"}}}
+EOF
+check "parked chain topology reconstructed" "10${us}10 11 19${us}" "$("$T/run.sh" "$D" find_chains)"
+check "parked chain_members use frozen topology" "10 11 19" "$("$T/run.sh" "$D" chain_members 10)"
 
 D="$T/fx-two"; mkstate "$D" main "10 11 20 21 30 31"
 {
