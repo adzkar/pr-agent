@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # PTY fixtures for `status -w` — drives the tool on a real pty via
 # tests/status_pty.py: key navigation, bounds, terminal sizes, resize,
-# NO_COLOR, termios restoration, garbage input, and the instrumented bound
-# that navigation/resize never re-gathers. Also covers the non-tty `status -w`
+# NO_COLOR, termios restoration, garbage input, a MODEL pin in the first
+# loading frame, and the instrumented bound that navigation/resize never
+# re-gathers. Also covers the non-tty `status -w`
 # fallback (one readable snapshot, no cursor-control bytes).
 # Run from anywhere: tests/status_pty.sh  (needs python3)
 set -euo pipefail
@@ -56,7 +57,7 @@ EOF
 chmod +x "$T/bin/gh"
 
 # model-source probe stub: the PR_AGENT_MODEL_LOOKUP seam — hangs when
-# MODEL_PROBE_SLEEP is set so scenario 13 can pin a stalled model source
+# MODEL_PROBE_SLEEP is set so the hung-model scenario can pin a stalled source
 cat >"$T/bin/model-probe" <<'EOF'
 #!/usr/bin/env bash
 [ -n "${MODEL_PIDFILE:-}" ] && echo "$$" >>"$MODEL_PIDFILE"
@@ -78,7 +79,13 @@ printf '%s\n' "$f"
 EOF
 chmod +x "$T/bin/mktemp"
 
+mkdir -p "$T/home"
+export HOME="$T/home"   # hermetic: no developer Devin config leaks into model evidence
+export PR_AGENT_SESSIONS_DB="$T/no-sessions.db"   # hermetic: no live sessions-index probes
 export PR_AGENT_STATE_DIR="$STATE" PR_AGENT_REPO='test/pty' PR_AGENT_UPDATE_CHECK=0
+unset PR_AGENT_MODEL          # no ambient pin leaks into model evidence
+unset PR_AGENT_DEVIN_CONFIG   # nor an ambient Devin config override
+unset XDG_CONFIG_HOME         # nor an ambient XDG config relocation
 export PATH="$T/bin:$PATH"
 
 pass=0; fail=0

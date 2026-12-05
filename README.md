@@ -10,7 +10,7 @@ starting cold.
 
 ## Requirements
 
-- macOS (uses BSD `date -j`, `stat -f`, `osascript`, `launchctl`)
+- macOS (uses BSD `date -j`, `stat -f`, `lockf`, `osascript`, `launchctl`)
 - `bash`, `git`, `jq`
 - [`gh`](https://cli.github.com) — authenticated
 - Devin CLI in `PATH` as `devin` (or point `DEVIN_BIN` at it) — `pr-agent on`
@@ -110,13 +110,16 @@ chains end-to-end:
 2. **Merge** — in the default tip style, the tip PR is retargeted onto the default base (exactly
    one edit) and merged with `--match-head-commit` pinning the reviewed sha; sequential style
    retargets and merges members bottom-up. Auto-merge is armed when the repo allows it, with an
-   immediate direct-merge fallback. The cascade is then verified: every member must reach
-   MERGED. **Requires the repo to allow merge-commit merges** — squash/rebase merging breaks the
-   cascade, so a repo without it is a permanent refusal: the chain parks in `merge_refused` (one
-   explanatory comment, automation stopped) until the setting changes and a manual `--apply`
-   re-runs — a stale cached capability never blocks the resume, it is re-probed fresh.
+   immediate direct-merge fallback; once armed for the pinned head it is polled rather than
+   re-armed. The cascade is then verified: every member must reach MERGED. **Requires the repo
+   to allow merge-commit merges** — squash/rebase merging breaks the cascade, so a repo without
+   it is a permanent refusal: the chain parks in `merge_refused` (one explanatory comment,
+   automation stopped) until the setting changes and a manual `--apply` re-runs — a stale
+   cached capability never blocks the resume, it is re-probed fresh.
 3. **Resume** — everything is keyed and persisted before mutation, so re-running `--apply`
-   after a halt picks up where it stopped rather than restarting.
+   after a halt picks up where it stopped rather than restarting. If a parked chain was
+   resolved manually (for example, its tip merged by hand), the resume recognizes the completed
+   merge and verifies the cascade instead of re-running a stale member gate.
 
 Configuration:
 
@@ -139,14 +142,17 @@ Caveats worth knowing:
   protection/head-pin refusal leaves the chain in `merge_refused` and automation parked until a
   manual `--apply` — no silent retry spin.
 - In the watcher, chains defer while another stack executor is active or any member has an agent
-  running or a lock held, and a ready chain wins over `main-sync` on its bottom PR — no wasted
-  sync sessions.
+  running or a lock held by a live owner, and a ready chain wins over `main-sync` on its bottom
+  PR — no wasted sync sessions. Executor/member locks carry owner metadata: dead-owner stale
+  locks are reclaimed instead of blocking forever, while watcher startup leaves live manual
+  applies and still-running agents untouched.
 - **Chain members are excluded from `main-sync` while the chain owns them.** Any member of a
   chain with persisted in-flight (`merging`/`verifying`) or parked (`merge_blocked`/
   `merge_refused`) state is skipped by sync in every mode, including `STACK_MERGE=off` — the
   merge legs of a manual `--apply` run without holding member locks, so this scan is what keeps
   a concurrent watcher from merging `origin/<base>` into a member mid-cascade and breaking the
-  head pin. Skips are printed in `sync` report/apply output. Resume the chain with
+  head pin. Skips are printed in `sync` report/apply output and clear a stale
+  `sync_pending` dashboard marker. Resume the chain with
   `pr-agent stack --apply`; if the state is stranded (interrupted run you don't intend to
   finish), `pr-agent reset <bottom-pr>` clears it and sync coverage resumes. If you never run
   the stack commands, no such state exists and sync behavior is unchanged.
@@ -207,14 +213,22 @@ recent activity  (full log: pr-agent logs · agent transcript: pr-agent logs N)
   `PR_AGENT_ACTIVITY_LINES`.
 - **recent activity** tails the deduplicated event log; the last line is a
   contextual "what now" hint with the command to run.
-- `MODEL` is the model selected for each PR's agent session, read from the
-  Devin CLI's sessions index — a router choice like `adaptive` is shown as
-  `adaptive`, `unknown` means a session is mapped but has no readable
-  evidence, and `—` means no session exists. Evidence refreshes on a bounded
-  background pass (`PR_AGENT_MODEL_TIMEOUT`, default 10s); when it lapses the
-  last observed value stays — the column never guesses. `LAST RUN` and
-  `SESSION` are optional: they join the grid only when they fully fit in the
-  spare width after the core columns.
+- `MODEL` shows a non-empty `PR_AGENT_MODEL`/`CFG_MODEL` pin for every
+  mapped session when one is configured (control bytes are stripped for
+  display, and the header echoes `· model <pin>`); rows without a mapped
+  session id still show `—`.
+  Without a pin, print-mode sessions follow the Devin CLI's current default,
+  so the column reads `agent.model` offline from the Devin user config —
+  `$XDG_CONFIG_HOME/devin/config.json`, or `~/.config/devin/config.json`
+  when XDG is unset — including the CLI's JSONC comments and trailing
+  commas. If that config is missing or unreadable it falls back to
+  per-session evidence from the Devin sessions index —
+  `unknown` means a session is mapped but no source has readable evidence.
+  Router choices like `adaptive` stay `adaptive`; the column never infers a
+  concrete model. Evidence refreshes on a bounded background pass
+  (`PR_AGENT_MODEL_TIMEOUT`, default 10s); when it lapses the last observed
+  value stays. `LAST RUN` and `SESSION` are optional: they join the grid only
+  when they fully fit in the spare width after the core columns.
 - On a very small terminal (under ~30 columns or 8 rows) the dashboard
   degrades to a compact safe state instead of a clipped grid.
 - In `-w`, `↑`/`↓` or `k`/`j` and `←`/`→` or `h`/`l` scroll each axis,
@@ -258,7 +272,12 @@ invocation only.
 including resumes, so saving it later also applies to the next run of a
 session created before the pin. Leaving it empty preserves the Devin CLI's
 own resolution. Identifiers are passed verbatim — short aliases can float,
-and reasoning suffixes such as `-high` are part of the identifier.
+and reasoning suffixes such as `-high` are part of the identifier. Unpinned
+sessions inherit Devin's own resolution chain, including an exported
+`DEVIN_MODEL`; an explicit `PR_AGENT_MODEL` pin wins because it is passed as
+the CLI flag. Because process environment is not stable evidence later, the
+unpinned status display reads the CLI config file rather than trying to
+reconstruct a watcher's inherited `DEVIN_MODEL`.
 
 | Var | Default | Meaning |
 | --- | --- | --- |
@@ -293,7 +312,8 @@ and reasoning suffixes such as `-high` are part of the identifier.
 | `PR_AGENT_GATHER_TIMEOUT` | `60` | Seconds a `status -w` background refresh may run before it's killed and the dashboard keeps the last snapshot (marked stale) |
 | `PR_AGENT_PENDING_TIMEOUT` | `15` | Seconds each PR's pending-feedback fetch may take inside a status gather |
 | `PR_AGENT_MODEL_TIMEOUT` | `10` | Seconds the whole session-model refresh may take inside a status gather |
-| `PR_AGENT_SESSIONS_DB` | `$XDG_DATA_HOME/devin/cli/sessions.db` | Devin sessions index the status `MODEL` column reads (read-only) |
+| `PR_AGENT_DEVIN_CONFIG` | `$XDG_CONFIG_HOME/devin/config.json` (`~/.config/devin/config.json` when unset) | Devin CLI config the status `MODEL` column reads for the live unpinned default (read-only) |
+| `PR_AGENT_SESSIONS_DB` | `$XDG_DATA_HOME/devin/cli/sessions.db` | Devin sessions index used as fallback `MODEL` evidence when the CLI config is unreadable (read-only) |
 | `PR_AGENT_UPDATE_CHECK` | `1` | Check for newer releases in the background; notice appears on a later run (`0` disables the check and any pending notice) |
 | `PR_AGENT_UPDATE_CHECK_EVERY` | `86400` | Seconds between release checks |
 | `PR_AGENT_REPO` | — | `owner/name` to act on when not inside the repo |
