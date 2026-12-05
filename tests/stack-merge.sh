@@ -99,6 +99,9 @@ case "$1/$2" in
     if [ -f "$W/record_phase_on_merge" ]; then
       python3 -c "import json;print(json.load(open('$W/state/repos/test__chain/map.json'))['prs'].get('10',{}).get('stack_phase',''))" >"$W/phase_at_merge" 2>/dev/null || true
     fi
+    if [ -f "$W/record_lock_on_merge" ]; then
+      [ -d "$W/state/repos/test__chain/locks/stack-10" ] && echo held >"$W/lock_at_merge" || echo free >"$W/lock_at_merge"
+    fi
     case "$*" in
       *--auto*) [ "${GH_SHIM_AUTO_FAIL:-0}" = "1" ] && exit 1 ;;
     esac
@@ -169,6 +172,30 @@ check "merge method is --merge"        "1"   "$(countf -- '--merge' "$W/mutation
 check "auto attempted before direct"   "1"   "$(countf -- '--auto --merge' "$W/mutations.log")"
 check "tip sha pinned"                 "1"   "$(grep -c "match-head-commit $(git -C "$R" rev-parse origin/feat/c)" "$W/mutations.log" 2>/dev/null || echo 0)"
 check "phase merged recorded"          "merged" "$(python3 -c "import json;print(json.load(open('$W/state/repos/test__chain/map.json'))['prs']['10'].get('stack_phase',''))")"
+
+echo "stack-merge: manual executor lock covers the merge legs and releases at return"
+
+W23="$(mkworld w23)"
+FIX23="$T/fix23.jsonl"; fix3 "$FIX23"
+seed "$W23" '{"prs":{"10":{"stack_phase":"restacked","stack_key":"k","stack_restacked_key":"k"}}}'
+touch "$W23/record_lock_on_merge"
+( sleep 4; flip "$W23" 10 11 ) &
+out="$(run_apply "$W23" "$FIX23")"
+check_in "locked manual run still merges" "$out" "chain #10 complete"
+check "chain lock held during merge leg"  "held" "$(cat "$W23/lock_at_merge" 2>/dev/null || echo missing)"
+check "chain lock released after return"  "0" "$(ls "$W23/state/repos/test__chain/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo "stack-merge: manual resume defers to a held executor lock"
+
+W24="$(mkworld w24)"
+FIX24="$T/fix24.jsonl"; fix3 "$FIX24"
+seed "$W24" '{"prs":{"10":{"stack_phase":"merging","stack_members":"10 11 19","stack_merge_style_used":"tip"}}}'
+mkdir -p "$W24/state/repos/test__chain/locks/stack-10"
+out="$(run_apply "$W24" "$FIX24")"
+check_in "held executor deferral reported" "$out" "another stack executor is in flight"
+check "no retarget while executor held"    "0" "$(countf '^edit' "$W24/mutations.log")"
+check "no merge while executor held"       "0" "$(countf '^merge' "$W24/mutations.log")"
+check "foreign executor lock untouched"    "1" "$([ -d "$W24/state/repos/test__chain/locks/stack-10" ] && echo 1 || echo 0)"
 
 echo "stack-merge: auto-merge clean-status rejection falls back to direct"
 

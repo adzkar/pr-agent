@@ -1361,7 +1361,7 @@ chain_gate_verdict() { # gate-output member -> the member's verdict field from c
   printf '%s\n' "$1" | awk -v us="$us" -v id="$2" '{ split($0, f, us); if (f[1] == id) print f[2] }'
 }
 
-RST_WT='' RST_LOCKS=() RST_STACK_LOCK=''   # restack_run's live scratch worktree + owned lock dirs — globals because EXIT traps can't see locals
+RST_WT='' RST_LOCKS=() RST_STACK_LOCK=''   # live scratch worktree + owned member/chain lock records — globals because EXIT traps can't see locals
 
 restack_release_locks() { # -> rmdir every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
   local m
@@ -1371,7 +1371,7 @@ restack_release_locks() { # -> rmdir every lock recorded in RST_LOCKS, then clea
   RST_LOCKS=()
 }
 
-restack_trap_cleanup() { # EXIT trap for restack_run/stack_fork_child — remove the scratch worktree and release locks still recorded as ours
+restack_trap_cleanup() { # EXIT trap for stack executors/restack_run/stack_fork_child — remove the scratch worktree and release locks still recorded as ours
   trap '' INT TERM 2>/dev/null || true   # cleanup runs to completion — a second signal can't re-enter or strand locks
   restack_cleanup "$RST_WT"
   restack_release_locks
@@ -1602,23 +1602,31 @@ restack_fail_count() { # bottom key -> register one failure for this key, print 
   printf '%s\n' "$n"
 }
 
-restack_run() { # chain-id -> acquire ordered locks, run restack_run_locked, release unconditionally (normally or via the EXIT trap)
+restack_run() { # chain-id -> acquire ordered member locks, run restack_run_locked, release them (the chain executor lock outlives the rewrite leg)
   # rc 0 restacked (or already current); 2 deferred (locks held / agents live / stale — retry next
   # time, not a failure); 1 hard failure (counted toward backoff); 3 merge-conflict halt (blocked).
-  local id="$1" bottom="$1" members m rc=0 sorted
+  local id="$1" bottom="$1" members m rc=0 sorted held_members=''
   members="$(chain_members "$id")"
   [ -n "$members" ] || { echo "  restack: no such chain" >&2; return 1; }
+  if [ "${PRAGENT_STACK_PRELOCKED:-}" = "1" ]; then
+    held_members="${PRAGENT_STACK_MEMBERS:-}"   # empty fails closed through the membership comparison below
+  fi
 
-  # defer on live agents or already-held member locks — never interrupt a review round mid-flight
-  # (D6). When the parent pre-acquired (PRAGENT_STACK_PRELOCKED) the member locks are ours.
+  # defer on live agents or foreign-held member locks — never interrupt a review round mid-flight
+  # (D6). In a prelocked child the parent-acquired member list is authoritative: those locks are
+  # ours, while a drifted-in member with a held lock still defers.
   for m in $members; do
     if [ -f "$STATE_DIR/running/$m" ]; then
       echo "  restack deferred: PR #$m has an agent running"
       return 2
     fi
-    if [ "${PRAGENT_STACK_PRELOCKED:-}" != "1" ] && [ -d "$STATE_DIR/locks/$m" ]; then
-      echo "  restack deferred: PR #$m is busy"
-      return 2
+    if [ -d "$STATE_DIR/locks/$m" ]; then
+      case " $held_members " in
+        *" $m "*) ;;   # ours — synchronously acquired by the watch parent before fork
+        *)
+          echo "  restack deferred: PR #$m is busy"
+          return 2 ;;
+      esac
     fi
   done
 
@@ -1628,23 +1636,29 @@ restack_run() { # chain-id -> acquire ordered locks, run restack_run_locked, rel
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  # acquire locks in ascending PR order, rolling back partial acquisitions on contention.
-  # Prelocked children inherit the parent's synchronous acquisition: nothing to mkdir. Member
-  # locks join RST_LOCKS for the post-restack release; the stack lock stays in RST_STACK_LOCK
-  # until process exit so a duplicate child can't start while the merge legs are still running.
+  # acquire member locks in ascending PR order, rolling back partial acquisitions on contention.
+  # Prelocked children inherit the parent's synchronous acquisition: nothing to mkdir, and the
+  # caller's exact member list is the release record so a mid-scan membership drift can't leak a
+  # departed member's lock. The chain lock lives in RST_STACK_LOCK across the merge legs.
   sorted="$(printf '%s\n' $members | sort -n | tr '\n' ' ')"
-  RST_LOCKS=()
-  RST_STACK_LOCK=''
   if [ "${PRAGENT_STACK_PRELOCKED:-}" = "1" ]; then
-    local pm
-    for pm in $sorted; do RST_LOCKS+=("$pm"); done
     RST_STACK_LOCK="stack-$bottom"
-  else
-    if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
-      echo "  restack deferred: another restack is in flight"
+    if [ "$held_members" != "$members" ]; then
+      echo "  restack deferred: chain membership changed while locked — re-run"
       return 2
     fi
-    RST_LOCKS=("stack-$bottom")
+    RST_LOCKS=()
+    local pm
+    for pm in $held_members; do RST_LOCKS+=("$pm"); done
+  else
+    RST_LOCKS=()
+    if [ "${RST_STACK_LOCK:-}" != "stack-$bottom" ]; then
+      if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
+        echo "  restack deferred: another stack executor is in flight"
+        return 2
+      fi
+      RST_STACK_LOCK="stack-$bottom"
+    fi
     local contention='' busy=''
     for m in $sorted; do
       if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then RST_LOCKS+=("$m")
@@ -2276,9 +2290,10 @@ merge_verify_cascade() { # chain-id mode -> verify persisted members reached MER
   return 1
 }
 
-stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if needed) → pre-merge gate → style dispatch → verification
+stack_merge_run_locked() { # chain-id mode(manual|watch) -> orchestration: restack (if needed) → pre-merge gate → style dispatch → verification
   # rc 0 complete-or-progressing, 1 halted, 2 retry-later/deferred. Resumes from stack_phase rather
   # than restarting: restacked skips restack, merging/verifying skip straight to the merge legs.
+  # Caller must hold the chain executor lock (stack_merge_run is that locking boundary).
   local id="$1" mode="$2" bottom="$1" phase rrc=0 mrc=0
   phase="$(map_get "$bottom" stack_phase)"
 
@@ -2376,6 +2391,34 @@ stack_merge_run() { # chain-id mode(manual|watch) -> orchestration: restack (if 
   return "$mrc"
 }
 
+stack_merge_run() { # chain-id mode(manual|watch) -> hold the chain executor lock across the whole orchestration, then release it when this process owns it
+  # The lock is the mutual-exclusion boundary for every mutation phase, not just the rewrite leg:
+  # merging/verifying resumes must defer when a manual apply or watch child is already executing.
+  # Prelocked watch children inherit the parent-acquired lock and leave release to their EXIT trap.
+  local id="$1" mode="$2" bottom="$1" rc=0 owner=''
+  if [ "${PRAGENT_STACK_PRELOCKED:-}" != "1" ]; then
+    owner=1
+    trap restack_trap_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ "${RST_STACK_LOCK:-}" != "stack-$bottom" ] || [ ! -d "$STATE_DIR/locks/stack-$bottom" ]; then
+      if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
+        echo "  stack deferred: another stack executor is in flight for chain #$bottom"
+        return 2
+      fi
+      RST_STACK_LOCK="stack-$bottom"
+    fi
+  fi
+
+  stack_merge_run_locked "$id" "$mode" || rc=$?
+
+  if [ -n "$owner" ]; then
+    rmdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || true
+    [ "${RST_STACK_LOCK:-}" = "stack-$bottom" ] && RST_STACK_LOCK=''
+  fi
+  return "$rc"
+}
+
 chain_idle() { # members... -> 0 when no member has a live running/ marker or a held locks/<pr> (D6)
   local m
   for m in "$@"; do
@@ -2407,15 +2450,17 @@ stack_fork_child() { # bottom members... -> the forked watch-mode unit: restack 
   # owns the parent-acquired locks: member locks release inside restack right after repair when a
   # restack runs, and the exit trap sweeps anything left (early deferral paths and no-restack
   # transitions) plus the stack lock — a crashed child can't hold the chain hostage past the
-  # watcher's own startup lock sweep.
-  local bottom="$1" m; shift
+  # watcher's own startup lock sweep. PRAGENT_STACK_MEMBERS is the parent's exact acquisition
+  # list: cache drift must never rewrite the release record or the chain being executed.
+  local bottom="$1" m held; shift
+  held="$*"
   RST_LOCKS=()
   for m in "$@"; do RST_LOCKS+=("$m"); done
   RST_STACK_LOCK="stack-$bottom"
   trap restack_trap_cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  PRAGENT_STACK_PRELOCKED=1 stack_merge_run "$bottom" watch || true
+  PRAGENT_STACK_PRELOCKED=1 PRAGENT_STACK_MEMBERS="$held" stack_merge_run "$bottom" watch || true
 }
 
 stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bounded by CONCURRENCY

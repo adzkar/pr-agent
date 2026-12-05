@@ -11,6 +11,9 @@ check() { # name want got -> report
   if [ "$2" = "$3" ]; then echo "  ok   $1"
   else echo "  FAIL $1 — want '$2' got '$3'"; fail=1; fi
 }
+check_in() { # name haystack needle -> report
+  case "$2" in *"$3"*) echo "  ok   $1" ;; *) echo "  FAIL $1 — missing '$3' in: $2"; fail=1 ;; esac
+}
 
 T="$(mktemp -d /tmp/pr-agent-stack-watch.XXXXXX)"
 trap 'rm -rf "$T"' EXIT
@@ -18,7 +21,7 @@ trap 'rm -rf "$T"' EXIT
 # --- extraction ------------------------------------------------------------------------
 
 sed -n '/^RST_WT=/p
-        /^restack_release_locks()/,/^}/p;/^restack_trap_cleanup()/,/^}/p;/^restack_cleanup()/,/^}/p
+        /^restack_release_locks()/,/^}/p;/^restack_trap_cleanup()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_run()/,/^}/p
         /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
         /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p;/^chain_gate_verdict()/,/^}/p;/^stack_key()/,/^}/p
         /^chain_idle()/,/^}/p;/^stack_acquire_locks()/,/^}/p
@@ -129,6 +132,16 @@ check "no fork with held lock"        "" "$out"
 check "stack lock rolled back"        "0" "$([ -d "$SD4/locks/stack-10" ] && echo 1 || echo 0)"
 check "no stray member lock grabbed"  "0" "$([ -d "$SD4/locks/10" ] && echo 1 || echo 0)"
 
+echo "stack-watch: held executor lock blocks in-flight refork"
+
+SD4D="$(mkh s4d)"
+echo '{"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"}}}' >"$SD4D/map.json"
+mkdir -p "$SD4D/locks/stack-10"   # live executor mid-merge-leg: member locks already released
+out="$(runscan "$SD4D" STACK_MERGE=auto)"
+check "in-flight chain not reforked"      "" "$out"
+check "member locks not grabbed on refork" "0" "$([ -d "$SD4D/locks/10" ] && echo 1 || echo 0)"
+check "foreign executor lock left intact"  "1" "$([ -d "$SD4D/locks/stack-10" ] && echo 1 || echo 0)"
+
 echo "stack-watch: forked child releases pre-acquired locks at exit"
 
 SD4B="$(mkh s4b)"
@@ -159,6 +172,55 @@ env -i PATH=/usr/bin:/bin STATE_DIR="$SD4C" bash -c '
 check "member locks release before merge leg" "1" "$(cat "$SD4C/mid_members" 2>/dev/null || echo 0)"
 check "chain lock survives into merge leg"    "1" "$(cat "$SD4C/mid_stack" 2>/dev/null || echo 0)"
 check "chain lock releases at child exit"     "0" "$(ls "$SD4C/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo "stack-watch: prelocked membership drift keeps the parent's lock record"
+
+SD4E="$(mkh s4e)"
+mkdir -p "$SD4E/locks/10" "$SD4E/locks/11" "$SD4E/locks/stack-10"
+out="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SD4E" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  chain_members() { echo "10 12"; }   # cache drifted after the parent locked 10 11
+  restack_run_locked() { echo ran >"$STATE_DIR/rewrite-ran"; return 0; }
+  stack_merge_run() { restack_run "$1"; }
+  stack_fork_child 10 10 11
+' 2>&1)"
+check_in "membership drift defers the rewrite" "$out" "membership changed while locked"
+check "drifted rewrite never ran"          "0" "$([ -f "$SD4E/rewrite-ran" ] && echo 1 || echo 0)"
+check "departed parent-held lock released" "0" "$([ -d "$SD4E/locks/11" ] && echo 1 || echo 0)"
+check "no lock leaked after drift"         "0" "$(ls "$SD4E/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo "stack-watch: prelocked child accepts an unchanged member list"
+
+SD4F="$(mkh s4f)"
+mkdir -p "$SD4F/locks/10" "$SD4F/locks/11" "$SD4F/locks/stack-10"
+env -i PATH=/usr/bin:/bin STATE_DIR="$SD4F" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  chain_members() { echo "10 11"; }
+  restack_run_locked() { echo ran >"$STATE_DIR/rewrite-ran"; return 0; }
+  stack_merge_run() { restack_run "$1"; }
+  stack_fork_child 10 10 11
+'
+check "unchanged prelocked rewrite ran" "1" "$([ -f "$SD4F/rewrite-ran" ] && echo 1 || echo 0)"
+check "prelocked child released every lock" "0" "$(ls "$SD4F/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo "stack-watch: drifted-in foreign member lock is never released"
+
+SD4G="$(mkh s4g)"
+mkdir -p "$SD4G/locks/10" "$SD4G/locks/11" "$SD4G/locks/12" "$SD4G/locks/stack-10"
+out="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SD4G" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  chain_members() { echo "10 12"; }   # 12 drifted in while its own executor holds locks/12
+  restack_run_locked() { echo ran >"$STATE_DIR/rewrite-ran"; return 0; }
+  stack_merge_run() { restack_run "$1"; }
+  stack_fork_child 10 10 11
+' 2>&1)"
+check_in "foreign drifted member defers" "$out" "PR #12 is busy"
+check "foreign-drift rewrite never ran"   "0" "$([ -f "$SD4G/rewrite-ran" ] && echo 1 || echo 0)"
+check "foreign drifted lock preserved"    "1" "$([ -d "$SD4G/locks/12" ] && echo 1 || echo 0)"
+check "only the foreign lock remains"     "1" "$(ls "$SD4G/locks" 2>/dev/null | wc -l | tr -d ' ')"
 
 echo "stack-watch: blocked key skips automation"
 
