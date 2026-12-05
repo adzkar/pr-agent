@@ -3208,6 +3208,7 @@ cmd_init() { # [--model MODEL|inherit] [bot-logins|none…] -> targeted config w
     if ! model_norm="$(normalize_model_input "$model_input")"; then return 1; fi
     if [ -z "$model_norm" ]; then
       model_action=skip
+      echo "empty model input — skipping model change" >&2
     elif [ "$model_norm" = "inherit" ]; then
       model_action=delete
     else
