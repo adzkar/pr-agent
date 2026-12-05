@@ -143,6 +143,10 @@ the intent.
 
 ## Traps that have bitten before
 
+- **`docs/ARCHITECTURE.md` line ranges drift the moment `pr-agent` changes.**
+  Refresh the code-map ranges after editing the script (`grep -n '^# --- ' pr-agent`) —
+  each section ends one line before the next banner, and even a one-line insertion
+  shifts every later section.
 - **`watch_loop` re-`cd`s every cycle, on purpose.** The `cd "$(repo_dir)"`
   at loop entry covers a deleted *launch* dir; repeating it at the top of
   `while` covers `repo_dir` itself being deleted mid-run — forked jobs in
