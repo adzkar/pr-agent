@@ -192,7 +192,8 @@ cat >"$H/.config/devin/config.json" <<'EOF'
     "model": "jsonc-default" // inline comment
   },
   /* block
-     comment */
+     comment *
+/
   "mcpServers": {
     "remote": {
       "url": "https://mcp.example.com//not-a-comment",
@@ -252,9 +253,16 @@ check "pin skips the probe seam"    ""                  "$(cat "$G/probe.called"
 check "pin returned with no db"     "pin-x"             "$(mdl 2)"
 check "pin reaches header extras"   "true" "$(jq -r '.cfg.extras | contains("· model pin-x")' "$SNAP")"
 check "pin cache line"              "2 pin-x"           "$(awk '$1 == 2' "$D/status_models")"
+
+SNAP="$(mktemp "$G/snap.XXXXXX")"
+PR_AGENT_MODEL=$'pin\x1f-model' ./pr-agent _gather 0 >"$SNAP"
+check "pin control bytes stripped"  "pin-model"         "$(mdl 2)"
+check "pin header strips control bytes" "true" "$(jq -r '.cfg.extras | contains("· model pin-model")' "$SNAP")"
+check "pin cache strips control bytes" "2 pin-model"    "$(awk '$1 == 2' "$D/status_models")"
+
 check "unmapped snapshot model empty" ""                "$(mdl 1)"
 FRAME="$(./pr-agent _layout "$SNAP" 160)"
-check_in "pinned model renders"        "$FRAME" "pin-x"
+check_in "pinned model renders"        "$FRAME" "pin-model"
 check_in "unmapped record keeps em dash" "$FRAME" "—"
 
 echo

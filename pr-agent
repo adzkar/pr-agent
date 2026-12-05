@@ -4101,12 +4101,22 @@ jsonc_strip_comments() { # file -> JSONC on stdout with comments as whitespace, 
                          # quotes, literal /*…*/) survives; bare awk keeps this BSD-only.
                          # stdin (not an argv operand) keeps even a `-…` relative path safe.
   awk '
-    {
-      for (i = 1; i <= length($0); i++) {
-        ch = substr($0, i, 1)
-        nxt = substr($0, i + 1, 1)
+    { text = text $0 "\n" }
+    END {
+      n = length(text)
+      for (i = 1; i <= n; i++) {
+        ch = substr(text, i, 1)
+        nxt = substr(text, i + 1, 1)
         if (in_block) {
-          if (ch == "*" && nxt == "/") { in_block = 0; i++ }
+          if (ch == "*") {
+            j = i + 1
+            look = substr(text, j, 1)
+            while (look == " " || look == "\t" || look == "\n" || look == "\r") {
+              j++
+              look = substr(text, j, 1)
+            }
+            if (look == "/") { in_block = 0; i = j }
+          }
           continue
         }
         if (in_string) {
@@ -4117,11 +4127,14 @@ jsonc_strip_comments() { # file -> JSONC on stdout with comments as whitespace, 
           continue
         }
         if (ch == "\"") { in_string = 1; printf "%s", ch; continue }
-        if (ch == "/" && nxt == "/") break
+        if (ch == "/" && nxt == "/") {
+          while (i <= n && substr(text, i, 1) != "\n") i++
+          i--
+          continue
+        }
         if (ch == "/" && nxt == "*") { printf " "; in_block = 1; i++; continue }
         printf "%s", ch
       }
-      printf "\n"
     }
   ' <"$1"
 }
@@ -4210,7 +4223,7 @@ status_model_lookup() { # pr session_id [pre-read devin default] -> observed mod
                         # none is recorded) so a foreign session can't cross-associate.
                         # refresh_status_models bounds the whole phase, so a hung or
                         # failed source keeps prior evidence and can't stall records.
-  if [ -n "$MODEL" ]; then printf '%s\n' "$MODEL"; return 0; fi
+  if [ -n "$MODEL" ]; then printf '%s' "$MODEL" | tr -d '[:cntrl:]'; printf '\n'; return 0; fi
   local probe="${PR_AGENT_MODEL_LOOKUP:-}"
   if [ -n "$probe" ]; then "$probe" "$1" "${2:-}" 2>/dev/null || true; return 0; fi
   local mdl ctx ctx_real
@@ -4301,7 +4314,7 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   refresh_status_models "$1"
   refresh_blocked_flags
 
-  local now running=0 pid='' launchd=0 cyc=0 last_cycle=0 t watch_lbl reacts extras=''
+  local now running=0 pid='' launchd=0 cyc=0 last_cycle=0 t watch_lbl reacts extras='' model_pin=''
   local gh_err=0 upd num recs act info pending marker apid started agent astarted skip lrun sid
   now="$(date +%s)"
   if is_running; then running=1; pid="$(cat "$PID_FILE" 2>/dev/null)"; fi
@@ -4312,7 +4325,8 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   if [ "$t" = "all" ] || [ -z "$t" ]; then watch_lbl="$(scope_label)"; else watch_lbl="$(hash_list "$t")"; fi
   if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$EBOTS" ] && reacts+=" + $EBOTS"; fi
   [ "$SANDBOX" = "1" ] && extras+=" · sandbox"
-  [ -n "$MODEL" ] && extras+=" · model $MODEL"
+  [ -n "$MODEL" ] && model_pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
+  [ -n "$model_pin" ] && extras+=" · model $model_pin"
   [ "$CI_TRIGGER" = "1" ] && extras+=" · CI"
   [ "$CONFLICT_TRIGGER" = "1" ] && extras+=" · conflicts"
   [ "$MAIN_SYNC" = "1" ] && extras+=" · main-sync"
@@ -4331,7 +4345,7 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
     pending="$(awk -v n="$num" '$1 == n { print $2 }' "$STATUS_PENDING" 2>/dev/null || true)"
     sid="$(map_get "$num" session_id)"
     if [ -n "$MODEL" ] && [ -n "$sid" ]; then
-      model="$MODEL"   # the pin is authoritative even when no cache has published yet
+      model="$model_pin"   # the pin is authoritative even when no cache has published yet
     elif [ -n "$MODEL" ]; then
       model=''   # no mapped session — layout's em-dash case
     else
@@ -4397,7 +4411,7 @@ status_skeleton() { # -> the "loading" snapshot: live watcher/cfg reads, empty
                     # normal layout path so the first frame is immediate instead
                     # of waiting on the gather worker. Read-only like the layout
                     # side — the field set mirrors status_gather's jq emission.
-  local now running=0 pid='' launchd=0 cyc=0 last_cycle=0 t watch_lbl reacts extras=''
+  local now running=0 pid='' launchd=0 cyc=0 last_cycle=0 t watch_lbl reacts extras='' model_pin=''
   local gh_err=0 upd
   now="$(date +%s)"
   if is_running; then running=1; pid="$(cat "$PID_FILE" 2>/dev/null)"; fi
@@ -4408,7 +4422,8 @@ status_skeleton() { # -> the "loading" snapshot: live watcher/cfg reads, empty
   if [ "$t" = "all" ] || [ -z "$t" ]; then watch_lbl="$(scope_label)"; else watch_lbl="$(hash_list "$t")"; fi
   if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$EBOTS" ] && reacts+=" + $EBOTS"; fi
   [ "$SANDBOX" = "1" ] && extras+=" · sandbox"
-  [ -n "$MODEL" ] && extras+=" · model $MODEL"
+  [ -n "$MODEL" ] && model_pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
+  [ -n "$model_pin" ] && extras+=" · model $model_pin"
   [ "$CI_TRIGGER" = "1" ] && extras+=" · CI"
   [ "$CONFLICT_TRIGGER" = "1" ] && extras+=" · conflicts"
   [ "$MAIN_SYNC" = "1" ] && extras+=" · main-sync"
