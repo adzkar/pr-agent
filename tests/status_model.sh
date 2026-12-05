@@ -3,10 +3,12 @@
 # Drives _gather against a scratch state dir + stubbed gh with a real sqlite
 # sessions index and an isolated HOME. Asserts: exact session-id + worktree
 # fallback matching, selected-model/router truthfulness ('adaptive' stays
-# 'adaptive'), live CLI-default precedence and drift refresh, pin authority
+# 'adaptive'), live CLI-default precedence and drift refresh (including XDG
+# relocation and JSONC comment/trailing-comma tolerance), pin authority
 # (including probe-seam skip + header extras), model-switch/session-reset
-# refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, safe
-# unknowns for missing/corrupt/old-schema sources, and read-only acquisition.
+# refresh, canonicalized dirs, repo-dir fallback,
+# cross-repo isolation, safe unknowns for missing/corrupt/old-schema sources,
+# and read-only acquisition.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -46,7 +48,21 @@ chmod +x "$G/gh"
 export PATH="$G:$PATH"
 unset PR_AGENT_MODEL_LOOKUP   # these fixtures exercise the real adapter, not the probe seam
 unset PR_AGENT_MODEL          # nor an ambient pin — pin cases pass it explicitly below
+unset PR_AGENT_DEVIN_CONFIG   # nor an ambient config override — the isolated HOME is authoritative
+unset XDG_CONFIG_HOME         # nor an ambient XDG relocation — XDG cases pass it explicitly below
 export PR_AGENT_MODEL_TIMEOUT=60   # these fixtures test correctness, not the refresh bound
+
+echo "status_model: JSONC normalization is string- and path-safe"
+
+sed -n '/^jsonc_strip_comments()/,/^}/p' ./pr-agent >"$G/jsonc-strip.fn"
+sed -n '/^jsonc_strip_trailing_commas()/,/^}/p' ./pr-agent >>"$G/jsonc-strip.fn"
+printf '%s\n' '{"agent":{"model":"dash-config",},}' >"$G/-jsonc-dash"
+JSONC_DASH="$(cd "$G" && . ./jsonc-strip.fn && jsonc_strip_comments -jsonc-dash | jsonc_strip_trailing_commas | jq -r '.agent.model' || true)"
+check "dash-prefixed config path read" "dash-config" "$JSONC_DASH"
+printf '%s\n' '{"agent":{"model":"x"},"flag":tr/*x*/ue}' >"$G/jsonc-invalid"
+JSONC_BAD="$(cd "$G" && . ./jsonc-strip.fn && jsonc_strip_comments jsonc-invalid || true)"
+case "$JSONC_BAD" in *"tr ue"*) got=kept-separate;; *) got="$JSONC_BAD";; esac
+check "block comment remains whitespace" "kept-separate" "$got"
 
 # WT_LINK exercises the pwd -P rescue: the map holds the symlinked spelling
 # while the sessions index records the canonical dir
@@ -97,7 +113,7 @@ mdl() { jq -r --argjson n "$1" '.prs[] | select(.n == $n) | .model' "$SNAP"; }
 echo "status_model: verified rows report the session's selected model or router"
 
 dbsum="$(md5 -q "$DB")"
-SNAP="$(mktemp)"
+SNAP="$(mktemp "$G/snap.XXXXXX")"
 ./pr-agent _gather 0 >"$SNAP"
 check "snapshot parses"           "1"   "$(jq -e 'type == "object"' "$SNAP" >/dev/null && echo 1 || echo 0)"
 check "fixed model reported"      "swe-2-max"         "$(mdl 2)"
@@ -119,11 +135,11 @@ check_in "long model id reachable"   "$FRAME" "swe-2-ultra-max-experimental-2000
 echo "status_model: switches and resets refresh with the source"
 
 sqlite3 "$DB" "UPDATE sessions SET model = 'claude-opus-5-5-max' WHERE id = 'sess-switch'"
-SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
 check "model switch reflected"    "claude-opus-5-5-max" "$(mdl 8)"
 
 jq '.prs["8"].session_id = "sess-gone"' "$D/map.json" >"$D/map.tmp" && mv "$D/map.tmp" "$D/map.json"
-SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
 check "session reset drops model" ""                  "$(mdl 8)"
 
 echo "status_model: unusable sources degrade to unknown — never a stall, never a write"
@@ -147,7 +163,7 @@ echo "status_model: the live Devin CLI default answers before sessions evidence"
 
 mkdir -p "$H/.config/devin"
 printf '%s\n' '{"agent":{"model":"cli-default"}}' >"$H/.config/devin/config.json"
-SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
 check "cli default reported"        "cli-default"       "$(mdl 2)"
 check "cli default covers foreign row" "cli-default"    "$(mdl 4)"
 check "cli default covers empty evidence" "cli-default" "$(mdl 5)"
@@ -155,41 +171,69 @@ check "cli default covers repo fallback" "cli-default"  "$(mdl 7)"
 check "cli default cache line"      "2 cli-default"     "$(awk '$1 == 2' "$D/status_models")"
 
 printf '%s\n' '{"agent":{"model":"adaptive"}}' >"$H/.config/devin/config.json"
-SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
 check "live default drift refresh"  "adaptive"          "$(mdl 2)"
 check "router default stays adaptive" "adaptive"        "$(mdl 3)"
+
+mkdir -p "$G/xdg/devin"
+printf '%s\n' '{"agent":{"model":"xdg-default"}}' >"$G/xdg/devin/config.json"
+SNAP="$(mktemp "$G/snap.XXXXXX")"
+XDG_CONFIG_HOME="$G/xdg" ./pr-agent _gather 0 >"$SNAP"
+check "XDG config home default reported" "xdg-default" "$(mdl 2)"
 
 PR_AGENT_DEVIN_CONFIG="$G/no-such-devin-config" ./pr-agent _gather 0 >"$SNAP"
 check "explicit missing config override falls back" "swe-2-max" "$(mdl 2)"
 
+cat >"$H/.config/devin/config.json" <<'EOF'
+// user config
+{
+  // Agent behavior
+  "agent": {
+    "model": "jsonc-default" // inline comment
+  },
+  /* block
+     comment */
+  "mcpServers": {
+    "remote": {
+      "url": "https://mcp.example.com//not-a-comment",
+      "note": "escaped \" // still inside the string",
+      "block": "/* not a comment inside a string */",
+    },
+  },
+}
+EOF
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
+check "JSONC config default reported" "jsonc-default" "$(mdl 2)"
+check "JSONC config covers foreign row" "jsonc-default" "$(mdl 4)"
+
 echo "status_model: unreadable CLI config falls back to sessions evidence"
 
 printf '%s\n' 'this is not json' >"$H/.config/devin/config.json"
-SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
 check "malformed config falls back" "swe-2-max"         "$(mdl 2)"
 check "malformed keeps router evidence" "adaptive"      "$(mdl 3)"
 printf '%s\n' '{}' >"$H/.config/devin/config.json"
-SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
 check "missing key falls back"      "swe-2-max"         "$(mdl 2)"
 check "missing key keeps repo evidence" "gpt-6-luna-medium" "$(mdl 7)"
 
 jq -n '{agent:{model:"weird\u001fmodel"}}' >"$H/.config/devin/config.json"
-SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
 check "config control bytes stripped" "weirdmodel"      "$(mdl 2)"
 jq -n '{agent:{model:"line1\nline2"}}' >"$H/.config/devin/config.json"
-SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
 check "config newline truncated like sqlite evidence" "line1" "$(mdl 2)"
 
 printf '%s\n' '{"agent":{"model":"cli-default"}}' >"$H/.config/devin/config.json"
 chmod 000 "$H/.config/devin/config.json"
-SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
 chmod 600 "$H/.config/devin/config.json"
 check "unreadable config falls back" "swe-2-max"        "$(mdl 2)"
 
 echo "status_model: a MODEL pin is authoritative and skips evidence probes"
 
 printf '%s\n' '# pr-agent config v2' 'CFG_MODEL=saved-pin' >"$D/config"
-SNAP="$(mktemp)"; ./pr-agent _gather 0 >"$SNAP"
+SNAP="$(mktemp "$G/snap.XXXXXX")"; ./pr-agent _gather 0 >"$SNAP"
 check "saved pin reported"          "saved-pin"         "$(mdl 2)"
 check "saved pin reaches header"    "true" "$(jq -r '.cfg.extras | contains("· model saved-pin")' "$SNAP")"
 
@@ -200,7 +244,7 @@ printf 'probe-model\n'
 EOF
 chmod +x "$G/probe"
 rm -f "$G/probe.called"
-SNAP="$(mktemp)"
+SNAP="$(mktemp "$G/snap.XXXXXX")"
 PR_AGENT_MODEL=pin-x PR_AGENT_MODEL_LOOKUP="$G/probe" PR_AGENT_SESSIONS_DB="$G/no-such-pin.db" ./pr-agent _gather 0 >"$SNAP"
 check "env pin beats saved pin"     "pin-x"             "$(mdl 2)"
 check "pin covers reset session"    "pin-x"             "$(mdl 8)"

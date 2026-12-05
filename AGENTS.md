@@ -1,7 +1,7 @@
 # pr-agent — agent rules
 
 > Read this before editing. The whole tool is **one file**: `pr-agent`
-> (~5250 lines of bash). The canonical docs are `README.md` (usage) and
+> (~5300 lines of bash). The canonical docs are `README.md` (usage) and
 > `docs/ARCHITECTURE.md` (code map + flows) — read the architecture doc
 > before touching anything past line 100.
 
@@ -35,7 +35,7 @@
 | `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, pinned full/loading header extras, layout purity, incomplete-snapshot rejection, concurrent gathers |
 | `tests/status_grid.sh` | Handcrafted-snapshot fixtures driving `_layout` — logical-grid geometry (measured columns, TITLE allocation, optional LAST RUN/SESSION, pinned `TITLE_W`), bounded projection + `hoff`, blank-cell continuations, unicode/ANSI cells, compact tiny-terminal state |
 | `tests/status_nav.sh` | Extracted-function fixtures for the `-w` machinery — the `status_key` byte→key decoder (CSI/SS3, partial sequences, unknown-final requeue), `key_nav` clamps, `status_anchor` re-anchoring across rebuilds/evictions/resizes, `status_meta` geometry + record anchors |
-| `tests/status_model.sh` | Scratch-state + real-sqlite + isolated-HOME fixtures for the MODEL source chain — pin authority/probe skip/header extras, live Devin-config default precedence and drift, exact sid+worktree sessions fallback matching, router truthfulness (`adaptive` stays `adaptive`), switch/reset refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, missing/corrupt/old-schema/`sqlite3`-less sources degrade to `unknown`, read-only acquisition |
+| `tests/status_model.sh` | Scratch-state + real-sqlite + isolated-HOME fixtures for the MODEL source chain — pin authority/probe skip/header extras, live Devin-config default precedence and drift including XDG relocation plus JSONC comment/trailing-comma tolerance, exact sid+worktree sessions fallback matching, router truthfulness (`adaptive` stays `adaptive`), switch/reset refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, missing/corrupt/old-schema/`sqlite3`-less sources degrade to `unknown`, read-only acquisition |
 | `tests/status_pty.sh` + `tests/status_pty.py` | Real-PTY end-to-end for `status -w` — seeded scratch state (ten wrap-length records, one CJK) + stubbed `gh`/`mktemp`; two-axis navigation and bounds, frame physically bounded at every size, compact safe state, alt-screen/cursor/termios restoration on `q`, SIGINT, SIGTERM, and input EOF, `NO_COLOR`, garbage input, garbage `-w` intervals, `TERM=dumb` capability loss, legacy saved caps honored under `-w`, redirected-stdio single-snapshot checks, quit during persistent gather failure, mid-gather-SIGINT tempfile cleanup, worker bound-out keeps the stale snapshot, sustained key bursts can't postpone the refresh deadline, a MODEL pin appears in the first loading frame, a hung model probe can't stall records, tempfile-leak asserts, and the "navigation never gathers" bound |
 | `tests/upgrade.sh` | Upgrade-survival fixtures — a headerless pre-v2 config resolves saved/inert-marked values and stays byte-identical through `config`/`status`, old map/seen/log/session state survives gather + layout, a simulated older watcher's writes coexist (only the allowed blocked-flag maintenance differs), and a real `v0.3.0` binary rolled back onto post-upgrade state keeps working |
 | `AGENTS.md` | This file |
@@ -79,7 +79,8 @@ and checks the snapshot contract + layout purity; `tests/status_grid.sh` drives
 `_layout` over handcrafted snapshots and checks grid geometry + projection;
 `tests/status_model.sh` drives `_gather` over a real sqlite sessions index and
 an isolated HOME, checking the MODEL source chain's pin/default/fallback
-precedence, matching, truthfulness, and failure fallbacks;
+precedence, XDG/JSONC config tolerance, matching, truthfulness, and failure
+fallbacks;
 `tests/upgrade.sh` runs a pre-milestone install's config + state + a rolled-back
 release through the new status. Minimum checks:
 
@@ -451,6 +452,12 @@ the intent.
   must be canonicalized to an absolute path or rejected; never assume PATH
   lookup yields `/…`. Reference implementation: `canonicalize_devin` in
   `pr-agent`; fixtures: `tests/devin-preflight.sh`.
+- **Devin CLI config files are JSONC, not strict JSON.** Offline config
+  reads must honor `XDG_CONFIG_HOME` and strip `//`/`/*…*/` comments plus
+  trailing commas string-aware before `jq` — a naive `s|//.*||` corrupts
+  URLs and comment-looking text inside strings. Reference implementation:
+  `jsonc_strip_comments` + `jsonc_strip_trailing_commas`; fixtures:
+  `tests/status_model.sh`.
 
 ## Commit style
 
