@@ -128,9 +128,15 @@ if jq -e '.prs["55"]' "$D/map.json" >/dev/null 2>&1; then echo "  ok   unverifia
 else echo "  FAIL gc forgot a key it couldn't verify"; fail=1; fi
 
 check "setup: legacy _tell mints key"   0 "$(try _tell 66 "$D/prompt.md")"
-mkdir "$D/locks/66"                            # stale lock left by a crashed pre-upgrade run
+mkdir "$D/locks/66"                            # ownerless lock still inside its creation window
 rc=0; out="$(./pr-agent gc --yes 2>&1)" || rc=$?
-check "gc --yes rc with locked phantom" 0 "$rc"
+check "gc --yes rc with fresh locked phantom" 0 "$rc"
+if jq -e '.prs["66"]' "$D/map.json" >/dev/null 2>&1; then echo "  ok   fresh ownerless lock shields the phantom"
+else echo "  FAIL gc forgot beneath a fresh ownerless lock"; fail=1; fi
+[ -d "$D/locks/66" ] && echo "  ok   fresh ownerless lock left alone" || { echo "  FAIL fresh ownerless lock broken"; fail=1; }
+touch -t 202001010000 "$D/locks/66"            # aged ownerless locks are stale evidence
+rc=0; out="$(./pr-agent gc --yes 2>&1)" || rc=$?
+check "gc --yes rc with stale locked phantom" 0 "$rc"
 if jq -e '.prs["66"]' "$D/map.json" >/dev/null 2>&1; then echo "  FAIL locked phantom survived gc --yes"; fail=1
 else echo "  ok   stale lock didn't shield the phantom"; fi
 [ -d "$D/locks/66" ] && { echo "  FAIL stale lock dir left behind"; fail=1; } || echo "  ok   stale lock dir dropped"
