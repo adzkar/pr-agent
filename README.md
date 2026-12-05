@@ -83,7 +83,7 @@ shows where every PR stands.
 | `pr-agent reset-rounds N` | Reset PR N's round counter — lifts the `PR_AGENT_MAX_ROUNDS` auto-run limit, keeps the session |
 | `pr-agent gc [--yes]` | Clean up worktrees/branches/state of merged & closed PRs and stale non-PR state |
 | `pr-agent sync [--apply [N]]` | Report open PRs whose branch is behind their base; `--apply` merges the base into them via their agent sessions. Optional N: only PRs whose "do not review" banner depends on merged PR N. |
-| `pr-agent stack [-v] [--apply [chain-id]]` | Report stacked-PR chains: a chain is a linear sequence of open same-repo PRs where each PR's base is the previous PR's head branch, bottoming out at the default base. Shows per-member merge readiness (draft/paused/review/conflicts/watch scope), the containment invariant (whether every member head is an ancestor of the tip — i.e. a restack is needed), and ineligible structures (forked/duplicate-head/cyclic/orphaned). `-v` also prints the chain key. `--apply` restacks and merges every ready chain (or the given one): rebases the chain bottom-up onto the destination tip in a detached scratch worktree, falls back to a merge cascade on rebase conflicts, pushes all rewritten branches in one atomic force-with-lease batch, and repairs clean member worktrees (already-current chains skip rewriting; conflicting chains halt safely with nothing pushed). Once restacking converges, re-verifies the pre-merge gate, containment, and merge-commit capability, then merges via `PR_AGENT_STACK_STYLE` (`tip` default: retargets only the tip onto the default base and merges with `--match-head-commit`, auto-merge first with direct fallback, verifying every intermediate cascades to `MERGED`; `sequential`: retargets and merges bottom-up), resuming cleanly from persisted in-flight state if interrupted. See **Stacked PRs** below. |
+| `pr-agent stack [-v] [--apply [chain-id]]` | Report stacked-PR chains: a chain is a linear sequence of open same-repo PRs where each PR's base is the previous PR's head branch, bottoming out at the default base. Shows per-member merge readiness (draft/paused/review/conflicts/watch scope), the containment invariant (whether every member head is an ancestor of the tip — i.e. a restack is needed), and ineligible structures (forked/duplicate-head/cyclic/orphaned). `-v` also prints the chain key. `--apply` restacks and merges every ready chain (or the given one): rebases merge-free members bottom-up onto the destination tip in a detached scratch worktree, preserves merge-carrying members by merging the rewritten parent into them rather than flattening their history, falls back to a merge cascade on rebase conflicts, pushes all rewritten branches in one atomic force-with-lease batch, and repairs clean member worktrees. Already-current chains skip rewriting; conflicting chains halt safely with nothing pushed. Once restacking converges, re-verifies the pre-merge gate, containment, and merge-commit capability, then merges via `PR_AGENT_STACK_STYLE` (`tip` default: retargets only the tip onto the default base and merges with `--match-head-commit`, auto-merge first with direct fallback, verifying every intermediate cascades to `MERGED`; `sequential`: retargets and merges bottom-up), resuming cleanly from persisted in-flight state if interrupted. See **Stacked PRs** below. |
 | `pr-agent config` | Show effective settings and where each came from (env/saved/default) |
 | `pr-agent map` | Show the raw PR → session/worktree map (JSON) |
 | `pr-agent version` | Print the installed version |
@@ -97,17 +97,20 @@ Graphite-style tooling produce. `pr-agent stack` reports every chain in the watc
 per-member readiness and the containment invariant; `pr-agent stack --apply` executes ready
 chains end-to-end:
 
-1. **Restack** — each member is rebased onto its parent's rewritten tip in a detached scratch
-   worktree (never touching your checkout or per-PR worktrees), falling back to a merge cascade
-   when a rebase leg conflicts. All rewritten branches push in a single `--atomic` batch with
-   per-branch `--force-with-lease` — the only force-push the tool ever performs — so a concurrent
-   push or a mid-cascade failure leaves the remote completely untouched, never half-restacked.
-   Members already containing their parent are skipped (a bottom branch carrying a main-sync
-   merge commit is never flattened), and clean member worktrees fast-forward to the rewritten
-   refs afterwards; dirty trees and unpushed local commits are left byte-untouched.
-2. **Merge** — the tip PR is retargeted onto the default base (exactly one edit) and merged with
-   `--match-head-commit` pinning the reviewed sha. Auto-merge is armed when the repo allows it,
-   with an immediate direct-merge fallback. The cascade is then verified: every member must reach
+1. **Restack** — merge-free members are rebased onto their parent's rewritten tip in a detached
+   scratch worktree (never touching your checkout or per-PR worktrees). Members whose replay
+   range contains merge commits instead receive a merge of the rewritten parent, preserving
+   merge topology rather than flattening it; a rebase-leg conflict falls back to a merge
+   cascade. All rewritten branches push in a single `--atomic` batch with per-branch
+   `--force-with-lease` — the only force-push the tool ever performs — so a concurrent push or
+   a mid-cascade failure leaves the remote completely untouched, never half-restacked. Members
+   already containing their parent are skipped (a bottom branch carrying a main-sync merge
+   commit is never flattened), and clean member worktrees fast-forward to the rewritten refs
+   afterwards; dirty trees and unpushed local commits are left byte-untouched.
+2. **Merge** — in the default tip style, the tip PR is retargeted onto the default base (exactly
+   one edit) and merged with `--match-head-commit` pinning the reviewed sha; sequential style
+   retargets and merges members bottom-up. Auto-merge is armed when the repo allows it, with an
+   immediate direct-merge fallback. The cascade is then verified: every member must reach
    MERGED. **Requires the repo to allow merge-commit merges** — squash/rebase merging breaks the
    cascade, so a repo without it is a permanent refusal: the chain parks in `merge_refused` (one
    explanatory comment, automation stopped) until the setting changes and a manual `--apply`

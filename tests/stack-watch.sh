@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fixtures for the watcher automation layer (#62). Extracted-function harness: the scan machinery
-# runs for real over fixture caches and scratch state; the forked child and the heavy merge engine
-# are spies/stubs. Covers settings resolution, scan gating (idle/blocked/scope/lock rules),
-# synchronous lock acquisition with rollback, and the sync_scan in-flight exclusion.
+# runs for real over fixture caches and scratch state; the heavy merge engine is stubbed. Covers
+# settings resolution, scan gating (idle/blocked/scope/lock rules), synchronous lock acquisition
+# with rollback, forked-child lock ownership/cleanup, and the sync_scan in-flight exclusion.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,10 +17,12 @@ trap 'rm -rf "$T"' EXIT
 
 # --- extraction ------------------------------------------------------------------------
 
-sed -n '/^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
+sed -n '/^RST_WT=/p
+        /^restack_release_locks()/,/^}/p;/^restack_trap_cleanup()/,/^}/p;/^restack_cleanup()/,/^}/p
+        /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
         /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p;/^chain_gate_verdict()/,/^}/p;/^stack_key()/,/^}/p
-        /^chain_idle()/,/^}/p;/^stack_acquire_locks()/,/^}/p;/^stack_release_pr_locks()/,/^}/p
-        /^stack_scan()/,/^}/p;/^scan_sync_candidates()/,/^}/p;/^sync_scan()/,/^}/p
+        /^chain_idle()/,/^}/p;/^stack_acquire_locks()/,/^}/p
+        /^stack_fork_child()/,/^}/p;/^stack_scan()/,/^}/p;/^scan_sync_candidates()/,/^}/p;/^sync_scan()/,/^}/p
         /^targets()/,/^}/p;/^me()/p;/^repo()/p;/^repo_dir()/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
         /^branch_head()/,/^}/p;/^sync_key()/,/^}/p;/^pr_behind_base()/,/^}/p;/^fetch_base()/,/^}/p
         /^depf_match()/,/^}/p;/^unblock_pending()/,/^}/p;/^apply_unblock()/,/^}/p;/^scope_label()/,/^}/p
@@ -126,6 +128,37 @@ out="$(runscan "$SD4" STACK_MERGE=auto)"
 check "no fork with held lock"        "" "$out"
 check "stack lock rolled back"        "0" "$([ -d "$SD4/locks/stack-10" ] && echo 1 || echo 0)"
 check "no stray member lock grabbed"  "0" "$([ -d "$SD4/locks/10" ] && echo 1 || echo 0)"
+
+echo "stack-watch: forked child releases pre-acquired locks at exit"
+
+SD4B="$(mkh s4b)"
+mkdir -p "$SD4B/locks/10" "$SD4B/locks/11" "$SD4B/locks/stack-10"
+env -i PATH=/usr/bin:/bin STATE_DIR="$SD4B" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  stack_merge_run() { return 0; }   # no-restack transition: everything stays owned by the exit trap
+  stack_fork_child 10 10 11
+'
+check "no-restack child releases every lock" "0" "$(ls "$SD4B/locks" 2>/dev/null | wc -l | tr -d ' ')"
+
+echo "stack-watch: post-restack merge leg retains only the chain lock"
+
+SD4C="$(mkh s4c)"
+mkdir -p "$SD4C/locks/10" "$SD4C/locks/11" "$SD4C/locks/stack-10"
+env -i PATH=/usr/bin:/bin STATE_DIR="$SD4C" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  stack_merge_run() {
+    restack_release_locks   # what restack_run does once the rewrite leg finishes
+    [ -d "$STATE_DIR/locks/stack-10" ] && echo 1 >"$STATE_DIR/mid_stack"
+    [ ! -d "$STATE_DIR/locks/10" ] && [ ! -d "$STATE_DIR/locks/11" ] && echo 1 >"$STATE_DIR/mid_members"
+    return 0
+  }
+  stack_fork_child 10 10 11
+'
+check "member locks release before merge leg" "1" "$(cat "$SD4C/mid_members" 2>/dev/null || echo 0)"
+check "chain lock survives into merge leg"    "1" "$(cat "$SD4C/mid_stack" 2>/dev/null || echo 0)"
+check "chain lock releases at child exit"     "0" "$(ls "$SD4C/locks" 2>/dev/null | wc -l | tr -d ' ')"
 
 echo "stack-watch: blocked key skips automation"
 

@@ -39,8 +39,10 @@
 #   pr-agent stack [-v] [--apply [chain-id]]
 #                                   Report stacked-PR chains: per-member merge readiness and the
 #                                   containment invariant (-v also shows chain keys). --apply runs
-#                                   ready chains end-to-end: restack → retarget tip → merge → verify
-#                                   the cascade (PR_AGENT_STACK_STYLE tip|sequential).
+#                                   ready chains end-to-end: restack (rebase cascade, merge-carrying
+#                                   members preserved via merge rather than flattened, conflict merge
+#                                   fallback, atomic push) → retarget tip → merge → verify the cascade
+#                                   (PR_AGENT_STACK_STYLE tip|sequential).
 #   pr-agent config                 Show effective settings
 #   pr-agent map                    Show the raw PR → session/worktree map
 #   pr-agent version                Print the installed version
@@ -1159,8 +1161,8 @@ find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-n
       }
       for (b in bybase) {
         m = split(bybase[b], arr, " ")
-        for (j = 2; j <= m; j++) uf_union(arr[1], arr[j])       # siblings share a base
-        if (b in byhead) {                                      # parent <-> child linkage
+        if (b != db) for (j = 2; j <= m; j++) uf_union(arr[1], arr[j])   # non-default siblings are a fork
+        if (b != db && (b in byhead)) {                                  # parent <-> child linkage (the default base is external)
           pm = split(byhead[b], parr, " ")
           for (j = 1; j <= m; j++) for (k = 1; k <= pm; k++) uf_union(arr[j], parr[k])
         }
@@ -1179,12 +1181,17 @@ find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-n
       for (i = 1; i <= n; i++) {
         if (bs[i] != db || (i in visited)) continue   # `in` — reading visited[i] directly would autovivify the key in awk
         c = uf_find(i); if (c in creason) continue
-        mlen = 0; cur = i
+        mlen = 0; cur = i; cyclic = 0
         while (mlen <= n) {
-          mlen++; mem[mlen] = cur; visited[cur] = 1
+          if ((cur in inwalk) || (cur in visited)) { cyclic = 1; break }
+          mlen++; mem[mlen] = cur; inwalk[cur] = 1
+          if (br[cur] == db) { cyclic = 1; break }      # a default-branch head closes the walk through the bottom
           if ((cntbase[br[cur]] + 0) != 1) break        # 0 = tip; a fork is never in a clean comp
           split(bybase[br[cur]], carr, " "); cur = carr[1]
         }
+        for (j = 1; j <= mlen; j++) delete inwalk[mem[j]]
+        if (cyclic) { creason[c] = "cyclic"; continue }
+        for (j = 1; j <= mlen; j++) visited[mem[j]] = 1
         if (mlen >= 2) {
           members = ""
           for (j = 1; j <= mlen; j++) members = (j > 1 ? members " " : "") num[mem[j]]
@@ -1194,7 +1201,8 @@ find_chains() { # -> chain records, one per line: chain-id \x1f ordered-member-n
 
       # pass 2: tip-rooted downward walks in clean components -> orphaned linear segments
       for (i = 1; i <= n; i++) {
-        if ((i in visited) || (cntbase[br[i]] + 0) != 0) continue   # tips only: no children
+        istip = (br[i] == db || (cntbase[br[i]] + 0) == 0)   # the default base is external, not a child edge
+        if ((i in visited) || !istip) continue               # tips only: no children
         c = uf_find(i); if (c in creason) continue
         mlen = 0; cur = i; bottomed = 0; trunk = 0
         while (mlen <= n) {
@@ -1237,11 +1245,6 @@ chain_members() { # chain-id -> ordered member numbers bottom-first, space separ
   find_chains | awk -v us="$us" -v id="$1" '{ split($0, f, us); if (f[1] == id) { print f[2]; exit } }'
 }
 
-chain_row_field() { # pr field -> one field of the PR's prs.jsonl object (list cache only — never prs_extra)
-  jq -r --argjson n "$1" --arg f "$2" 'select(.number == $n) | (.[$f] // "" | tostring)' \
-    "$PRS_CACHE" 2>/dev/null | head -1 || true
-}
-
 chain_member_rows() { # members... -> \x1f rows (number, branch, base, head, ci) in the given member order, one awk pass
   local us=$'\x1f'
   chain_rows | awk -v us="$us" -v members="$*" '
@@ -1259,7 +1262,7 @@ chain_gate() { # chain-id [pre-restack|pre-merge] -> per-member readiness rows: 
   members="$(chain_members "$id")"
   [ -n "$members" ] || return 0
   scope=" $(targets) "
-  paused=" $(jq -r '.prs | to_entries[]? | select((.value.paused // "") == "1") | .key' "$MAP_FILE" 2>/dev/null || true) "
+  paused=" $(jq -r '.prs | to_entries[]? | select((.value.paused // "") == "1") | .key' "$MAP_FILE" 2>/dev/null | tr '\n' ' ' || true) "
   chain_rows | awk -v us="$us" -v mode="$mode" -v members="$members" -v scope="$scope" -v paused="$paused" '
     BEGIN { nm = split(members, mn, " ") }
     {
@@ -1305,9 +1308,18 @@ chain_containment() { # chain-id -> prints the containment detail line; rc 0 hol
     [ -n "$br" ] && [ -n "$hd" ] || { echo "unknown — member #$num missing from the prs cache"; return 2; }
   done < <(chain_member_rows $members)
   [ "$i" -eq "$nm" ] || { echo "unknown — cache changed during read — re-run"; return 2; }
-  local -a refs=("$base")
+  local -a refs=("$base") specs=()
   for m in "${bs[@]}"; do refs+=("$m"); done
-  GIT_TERMINAL_PROMPT=0 git -C "$rd" fetch -q origin "${refs[@]}" 2>/dev/null || true
+  local r spec batch_ok=1
+  for r in "${refs[@]}"; do specs+=("+refs/heads/$r:refs/remotes/origin/$r"); done
+  GIT_TERMINAL_PROMPT=0 git -C "$rd" fetch -q origin "${specs[@]}" 2>/dev/null || batch_ok=0
+  if [ "$batch_ok" -eq 0 ]; then
+    for r in "${refs[@]}"; do
+      spec="+refs/heads/$r:refs/remotes/origin/$r"
+      GIT_TERMINAL_PROMPT=0 git -C "$rd" fetch -q origin "$spec" 2>/dev/null \
+        || { echo "unknown — origin/$r unfetchable"; return 2; }
+    done
+  fi
   local n=$i
   for i in $(seq 1 "$n"); do
     os[$i]="$(git -C "$rd" rev-parse --verify -q "origin/${bs[$i]}" 2>/dev/null || true)"
@@ -1349,7 +1361,28 @@ chain_gate_verdict() { # gate-output member -> the member's verdict field from c
   printf '%s\n' "$1" | awk -v us="$us" -v id="$2" '{ split($0, f, us); if (f[1] == id) print f[2] }'
 }
 
-restack_worktree() { # bottom -> create a per-run detached scratch worktree beside the repo, print its path (caller traps removal)
+RST_WT='' RST_LOCKS=() RST_STACK_LOCK=''   # restack_run's live scratch worktree + owned lock dirs — globals because EXIT traps can't see locals
+
+restack_release_locks() { # -> rmdir every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
+  local m
+  if [ "${#RST_LOCKS[@]}" -gt 0 ]; then
+    for m in "${RST_LOCKS[@]}"; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
+  fi
+  RST_LOCKS=()
+}
+
+restack_trap_cleanup() { # EXIT trap for restack_run/stack_fork_child — remove the scratch worktree and release locks still recorded as ours
+  trap '' INT TERM 2>/dev/null || true   # cleanup runs to completion — a second signal can't re-enter or strand locks
+  restack_cleanup "$RST_WT"
+  restack_release_locks
+  if [ -n "$RST_STACK_LOCK" ]; then
+    rmdir "$STATE_DIR/locks/$RST_STACK_LOCK" 2>/dev/null || true
+    RST_STACK_LOCK=''
+  fi
+  return 0
+}
+
+restack_worktree() { # bottom -> create a per-run detached scratch worktree beside the repo, print its path (caller owns removal)
   local rd parent base wt
   rd="$(repo_dir)"
   [ -n "$rd" ] || return 1
@@ -1363,10 +1396,13 @@ restack_worktree() { # bottom -> create a per-run detached scratch worktree besi
 }
 
 restack_cleanup() { # wt -> abort any in-progress rebase/merge and remove the scratch worktree
-  [ -n "${1:-}" ] && [ -d "$1" ] || return 0
-  git -C "$1" rebase --abort >/dev/null 2>&1 || true
-  git -C "$1" merge --abort >/dev/null 2>&1 || true
-  git -C "$(repo_dir)" worktree remove --force "$1" >/dev/null 2>&1 || rm -rf "$1" 2>/dev/null || true
+  if [ -n "${1:-}" ] && [ -d "$1" ]; then
+    git -C "$1" rebase --abort >/dev/null 2>&1 || true
+    git -C "$1" merge --abort >/dev/null 2>&1 || true
+    git -C "$(repo_dir)" worktree remove --force "$1" >/dev/null 2>&1 || rm -rf "$1" 2>/dev/null || true
+  fi
+  if [ -n "${1:-}" ] && [ "${RST_WT:-}" = "$1" ] && [ ! -d "$1" ]; then RST_WT=''; fi
+  return 0
 }
 
 restack_plan() { # chain-id -> plan rows: branch \x1f orig-sha \x1f parent-orig-sha \x1f cutoff-sha \x1f d0 ; rc 0 ok / 2 stale cache / 1 error
@@ -1412,9 +1448,29 @@ restack_plan() { # chain-id -> plan rows: branch \x1f orig-sha \x1f parent-orig-
   return 0
 }
 
-restack_rebase_chain() { # wt plan-rows -> result rows: branch \x1f orig \x1f result \x1f skipped|replayed \x1f count ; rc 0 clean / 3 conflict / 1 hard error
+restack_merge_member() { # wt branch os onto -> merge onto into os in a detached scratch, print the result sha; rc 0 clean / 3 conflict / 1 hard error
+  local wt="$1" br="$2" os="$3" onto="$4" rc=0 res
+  git -C "$wt" checkout -q --detach "$os" >/dev/null 2>&1 || return 1
+  GIT_MERGE_AUTOEDIT=no GIT_TERMINAL_PROMPT=0 git -C "$wt" merge --no-ff --no-edit "$onto" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ -f "$(git -C "$wt" rev-parse --git-path MERGE_HEAD 2>/dev/null)" ]; then
+      printf '%s\n' "$br" >"$wt/.restack-conflict" 2>/dev/null || true
+      git -C "$wt" merge --abort >/dev/null 2>&1 || true
+      return 3
+    fi
+    git -C "$wt" merge --abort >/dev/null 2>&1 || true
+    return 1
+  fi
+  res="$(git -C "$wt" rev-parse HEAD 2>/dev/null)"
+  [ -n "$res" ] || return 1
+  printf '%s\n' "$res"
+}
+
+restack_rebase_chain() { # wt plan-rows -> result rows: branch \x1f orig \x1f result \x1f skipped|replayed|merged \x1f count ; rc 0 clean / 3 conflict / 1 hard error
+  # Merge-carrying members are never flattened: when their replay range contains a merge commit,
+  # keep the member intact and merge the rewritten parent into it instead of rebasing that member.
   local wt="$1" plan="$2" us=$'\x1f'
-  local br os ps co d0 onto cutoff res mode count rc prevres='' prevorig=''
+  local br os ps co d0 onto cutoff res mode count rc merges prevres='' prevorig=''
   while IFS="$us" read -r br os ps co d0; do
     [ -n "$br" ] || continue
     if [ -z "$prevres" ]; then onto="$d0"; cutoff="$co"
@@ -1423,22 +1479,31 @@ restack_rebase_chain() { # wt plan-rows -> result rows: branch \x1f orig \x1f re
       res="$os"; mode=skipped; count=0
     else
       count="$(git -C "$wt" rev-list --count "$cutoff..$os" 2>/dev/null || echo 0)"
-      rc=0
-      GIT_TERMINAL_PROMPT=0 git -C "$wt" rebase --onto "$onto" "$cutoff" "$os" >/dev/null 2>&1 || rc=$?
-      if [ "$rc" -ne 0 ]; then
-        # plumbing state, never exit-code or message text: rebase state present -> genuine conflict
-        if [ -d "$(git -C "$wt" rev-parse --git-path rebase-merge 2>/dev/null)" ] \
-        || [ -d "$(git -C "$wt" rev-parse --git-path rebase-apply 2>/dev/null)" ]; then
-          printf '%s\n' "$br" >"$wt/.restack-conflict" 2>/dev/null || true
+      merges="$(git -C "$wt" rev-list --merges --count "$cutoff..$os" 2>/dev/null || echo 0)"
+      if [ "$merges" -gt 0 ]; then
+        count=1
+        rc=0
+        res="$(restack_merge_member "$wt" "$br" "$os" "$onto")" || rc=$?
+        [ "$rc" -eq 0 ] || return "$rc"
+        mode=merged
+      else
+        rc=0
+        GIT_TERMINAL_PROMPT=0 git -C "$wt" rebase --onto "$onto" "$cutoff" "$os" >/dev/null 2>&1 || rc=$?
+        if [ "$rc" -ne 0 ]; then
+          # plumbing state, never exit-code or message text: rebase state present -> genuine conflict
+          if [ -d "$(git -C "$wt" rev-parse --git-path rebase-merge 2>/dev/null)" ] \
+          || [ -d "$(git -C "$wt" rev-parse --git-path rebase-apply 2>/dev/null)" ]; then
+            printf '%s\n' "$br" >"$wt/.restack-conflict" 2>/dev/null || true
+            git -C "$wt" rebase --abort >/dev/null 2>&1 || true
+            return 3
+          fi
           git -C "$wt" rebase --abort >/dev/null 2>&1 || true
-          return 3
+          return 1
         fi
-        git -C "$wt" rebase --abort >/dev/null 2>&1 || true
-        return 1
+        res="$(git -C "$wt" rev-parse HEAD 2>/dev/null)"
+        [ -n "$res" ] || return 1
+        mode=replayed
       fi
-      res="$(git -C "$wt" rev-parse HEAD 2>/dev/null)"
-      [ -n "$res" ] || return 1
-      mode=replayed
     fi
     printf '%s%s%s%s%s%s%s%s%s\n' "$br" "$us" "$os" "$us" "$res" "$us" "$mode" "$us" "$count"
     prevres="$res"; prevorig="$os"
@@ -1456,20 +1521,9 @@ restack_merge_chain() { # wt plan-rows -> merge-mode result rows like the rebase
       res="$os"; mode=skipped; count=0
     else
       count=1
-      git -C "$wt" checkout -q --detach "$os" >/dev/null 2>&1 || return 1
       rc=0
-      GIT_MERGE_AUTOEDIT=no GIT_TERMINAL_PROMPT=0 git -C "$wt" merge --no-ff --no-edit "$onto" >/dev/null 2>&1 || rc=$?
-      if [ "$rc" -ne 0 ]; then
-        if [ -f "$(git -C "$wt" rev-parse --git-path MERGE_HEAD 2>/dev/null)" ]; then
-          printf '%s\n' "$br" >"$wt/.restack-conflict" 2>/dev/null || true
-          git -C "$wt" merge --abort >/dev/null 2>&1 || true
-          return 3
-        fi
-        git -C "$wt" merge --abort >/dev/null 2>&1 || true
-        return 1
-      fi
-      res="$(git -C "$wt" rev-parse HEAD 2>/dev/null)"
-      [ -n "$res" ] || return 1
+      res="$(restack_merge_member "$wt" "$br" "$os" "$onto")" || rc=$?
+      [ "$rc" -eq 0 ] || return "$rc"
       mode=merged
     fi
     printf '%s%s%s%s%s%s%s%s%s\n' "$br" "$us" "$os" "$us" "$res" "$us" "$mode" "$us" "$count"
@@ -1479,9 +1533,10 @@ restack_merge_chain() { # wt plan-rows -> merge-mode result rows like the rebase
 }
 
 restack_push() { # wt mode(rebase|merge) result-rows -> single atomic push of the changed branches; rc 0 ok (incl. nothing to do) / 1 push failed
-  # Rebase leg pins every rewritten branch with --force-with-lease=<branch>:<orig-sha>; a concurrent
-  # push on any branch rejects the whole batch, never a half-rewritten chain. Merge leg is plain
-  # atomic — fast-forward by construction since each merge commit's first parent is the old tip.
+  # Rebase-led cascades pin every changed branch with --force-with-lease=<branch>:<orig-sha> —
+  # rebased members because they are rewritten, merge-preserved members because the same lease is
+  # still the correct stale-remote guard. Merge leg is plain atomic — fast-forward by construction
+  # since each merge commit's first parent is the old tip.
   local wt="$1" mode="$2" rows="$3" us=$'\x1f'
   local br os res st co count
   local -a leases specs
@@ -1547,7 +1602,7 @@ restack_fail_count() { # bottom key -> register one failure for this key, print 
   printf '%s\n' "$n"
 }
 
-restack_run() { # chain-id -> acquire ordered locks, run restack_run_locked, release unconditionally
+restack_run() { # chain-id -> acquire ordered locks, run restack_run_locked, release unconditionally (normally or via the EXIT trap)
   # rc 0 restacked (or already current); 2 deferred (locks held / agents live / stale — retry next
   # time, not a failure); 1 hard failure (counted toward backoff); 3 merge-conflict halt (blocked).
   local id="$1" bottom="$1" members m rc=0 sorted
@@ -1567,36 +1622,44 @@ restack_run() { # chain-id -> acquire ordered locks, run restack_run_locked, rel
     fi
   done
 
+  # bash does not run EXIT traps on fatal-signal deaths — convert INT/TERM to ordinary exits so
+  # restack_trap_cleanup can drop the scratch worktree and every lock recorded as ours.
+  trap restack_trap_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
   # acquire locks in ascending PR order, rolling back partial acquisitions on contention.
-  # Prelocked children inherit the parent's synchronous acquisition: nothing to mkdir, and the
-  # stack lock stays out of the release set — the forked child's trap frees it at exit.
-  local -a acquired
+  # Prelocked children inherit the parent's synchronous acquisition: nothing to mkdir. Member
+  # locks join RST_LOCKS for the post-restack release; the stack lock stays in RST_STACK_LOCK
+  # until process exit so a duplicate child can't start while the merge legs are still running.
   sorted="$(printf '%s\n' $members | sort -n | tr '\n' ' ')"
+  RST_LOCKS=()
+  RST_STACK_LOCK=''
   if [ "${PRAGENT_STACK_PRELOCKED:-}" = "1" ]; then
-    acquired=()
     local pm
-    for pm in $sorted; do acquired+=("$pm"); done
+    for pm in $sorted; do RST_LOCKS+=("$pm"); done
+    RST_STACK_LOCK="stack-$bottom"
   else
     if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
       echo "  restack deferred: another restack is in flight"
       return 2
     fi
-    acquired=("stack-$bottom")
-    local contention=''
+    RST_LOCKS=("stack-$bottom")
+    local contention='' busy=''
     for m in $sorted; do
-      if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then acquired+=("$m")
-      else contention=1; break; fi
+      if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then RST_LOCKS+=("$m")
+      else contention=1; busy="$m"; break; fi
     done
     if [ -n "$contention" ]; then
-      for m in ${acquired[@]+"${acquired[@]}"}; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
-      echo "  restack deferred: PR #$m is busy"
+      restack_release_locks
+      echo "  restack deferred: PR #$busy is busy"
       return 2
     fi
   fi
 
   restack_run_locked "$id" || rc=$?
 
-  for m in ${acquired[@]+"${acquired[@]}"}; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
+  restack_release_locks
 
   # failure bookkeeping: deferrals are neutral; hard failures count per key toward the blocked key
   if [ "$rc" -eq 1 ]; then
@@ -1641,11 +1704,12 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
     return 1
   fi
 
-  wt="$(restack_worktree "$bottom")"
+  wt="$(restack_worktree "$bottom" || true)"
   if [ -z "$wt" ]; then
     echo "  restack failed: could not create scratch worktree"
     return 1
   fi
+  RST_WT="$wt"   # publish to the EXIT trap only after the stdout capture completes in this shell
 
   # committer identity is probed upfront: a missing identity fails mid-rebase with rebase state
   # left behind, which the plumbing check would misread as a conflict — fail fast instead.
@@ -1717,7 +1781,7 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
   fi
 
   # report per-member outcome, then repair member worktrees
-  local br os res st count bw=0 npushed=0 pos=0 num
+  local br os res st count bw=0 npushed=0 pos=0 num line nmerged=0
   while IFS="$us" read -r br os res st count; do
     [ -n "$br" ] && [ "${#br}" -gt "$bw" ] && bw=${#br}
   done < <(printf '%s\n' "$rows")
@@ -1730,14 +1794,24 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
     case "$st" in
       skipped)  printf '    #%-*s %-*s %s\n' 2 "$num" "$bw" "$br" "already contained" ;;
       replayed) printf '    #%-*s %-*s %s\n' 2 "$num" "$bw" "$br" "replayed $count commits" ;;
-      merged)   printf '    #%-*s %-*s %s\n' 2 "$num" "$bw" "$br" "merged (merge-cascade fallback)" ;;
+      merged)
+        if [ "$mode" = "rebase" ]; then
+          printf '    #%-*s %-*s %s\n' 2 "$num" "$bw" "$br" "merged to preserve merge commits"
+        else
+          printf '    #%-*s %-*s %s\n' 2 "$num" "$bw" "$br" "merged (merge-cascade fallback)"
+        fi ;;
     esac
   done
   while IFS="$us" read -r br os res st count; do
     [ -n "$br" ] && [ "$res" != "$os" ] && npushed=$(( npushed + 1 ))
+    [ "$st" = "merged" ] && nmerged=$(( nmerged + 1 ))
   done < <(printf '%s\n' "$rows")
   if [ "$mode" = "rebase" ]; then
-    echo "  pushed $npushed rewritten branches atomically (force-with-lease)"
+    if [ "$nmerged" -gt 0 ]; then
+      echo "  pushed $npushed rewritten branches atomically (force-with-lease; merge-carrying members preserved via merge)"
+    else
+      echo "  pushed $npushed rewritten branches atomically (force-with-lease)"
+    fi
   else
     echo "  pushed $npushed rewritten branches atomically (merge-cascade fallback — history will contain merge commits)"
   fi
@@ -2329,17 +2403,18 @@ stack_acquire_locks() { # bottom members... -> synchronously acquire locks/stack
   return 0
 }
 
-stack_release_pr_locks() { # members... -> release member locks/<pr> (the stack lock is the forked child's trap job)
-  local m
-  for m in "$@"; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
-}
-
 stack_fork_child() { # bottom members... -> the forked watch-mode unit: restack + merge step, lock hygiene by trap
-  # owns the parent-acquired locks: member locks release inside restack right after repair, and the
-  # exit trap sweeps anything left (early deferral paths skip the ordered release) plus the stack
-  # lock — a crashed child can't hold the chain hostage past the watcher's own startup lock sweep.
-  local bottom="$1"; shift
-  trap 'rmdir "$STATE_DIR/locks/stack-'"$bottom"'" 2>/dev/null || true; stack_release_pr_locks '"$*"'' EXIT
+  # owns the parent-acquired locks: member locks release inside restack right after repair when a
+  # restack runs, and the exit trap sweeps anything left (early deferral paths and no-restack
+  # transitions) plus the stack lock — a crashed child can't hold the chain hostage past the
+  # watcher's own startup lock sweep.
+  local bottom="$1" m; shift
+  RST_LOCKS=()
+  for m in "$@"; do RST_LOCKS+=("$m"); done
+  RST_STACK_LOCK="stack-$bottom"
+  trap restack_trap_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   PRAGENT_STACK_PRELOCKED=1 stack_merge_run "$bottom" watch || true
 }
 
@@ -2397,10 +2472,10 @@ stack_print_chain() { # id members reason verbose -> print one chain's report bl
   local id="$1" members="$2" reason="$3" verbose="$4" us=$'\x1f'
   local m nmem=0 bw=0 nw=0 gate ready=1
   local -a mbr mci
-  local num br bs2 hd ci i=0
+  local num br bs2 hd ci
   while IFS="$us" read -r num br bs2 hd ci; do
     [ -n "$num" ] || continue
-    i=$(( i + 1 )); mbr[$i]="$br"; mci[$i]="$ci"
+    mbr[$num]="$br"; mci[$num]="$ci"
     [ "${#br}" -gt "$bw" ] && bw=${#br}
   done < <(chain_member_rows $members)
   for m in $members; do
@@ -2423,13 +2498,11 @@ stack_print_chain() { # id members reason verbose -> print one chain's report bl
     forked*|cyclic*|duplicate*) ;;   # structural ineligibility prints no member table
     *)
       [ -z "$reason" ] || gate="$(chain_gate "$id" pre-restack)"
-      i=0
       for m in $members; do
-        i=$(( i + 1 ))
         local verdict extra=''
         verdict="$(chain_gate_verdict "$gate" "$m")"
-        case "${mci[$i]:-}" in fail|pending) extra="  ci:${mci[$i]}" ;; esac
-        printf '  #%-*s %-*s %s%s\n' "$nw" "$m" "$bw" "${mbr[$i]:-?}" "$verdict" "$extra"
+        case "${mci[$m]:-}" in fail|pending) extra="  ci:${mci[$m]}" ;; esac
+        printf '  #%-*s %-*s %s%s\n' "$nw" "$m" "$bw" "${mbr[$m]:-?}" "$verdict" "$extra"
       done ;;
   esac
   if [ -z "$reason" ]; then
@@ -2457,19 +2530,23 @@ cmd_stack() { # [--apply [chain-id]] [-v] -> report stacked chains + readiness, 
     esac
   done
   refresh_prs 0 || die "can't reach GitHub"
-  local rows us=$'\x1f' id members reason line
+  local rows us=$'\x1f' id members reason line shown=0
   rows="$(find_chains)"
   if [ -z "$rows" ]; then
     echo "no chains — no open PRs are stacked on each other"
     return 0
   fi
   if [ -z "$apply" ]; then
-    printf '%s\n' "$rows" | while IFS= read -r line; do
+    while IFS= read -r line; do
       [ -n "$line" ] || continue
       IFS="$us" read -r id members reason <<<"$line"
       [ -z "$target" ] || [ "$target" = "$id" ] || continue
+      shown=1
       stack_print_chain "$id" "$members" "$reason" "$verbose"
-    done
+    done < <(printf '%s\n' "$rows")
+    if [ -n "$target" ] && [ "$shown" -eq 0 ]; then
+      echo "no chain #$target — chain ids are bottom PR numbers"
+    fi
     if [ -n "$verbose" ] && [ -z "$(base_sha "$(default_base)" 2>/dev/null || true)" ]; then
       echo "note: destination SHA unresolved — chain keys are members-only"
     fi
