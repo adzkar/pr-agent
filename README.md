@@ -149,9 +149,11 @@ recent activity  (full log: pr-agent logs · agent transcript: pr-agent logs N)
   mapped session when one is configured (and the header echoes
   `· model <pin>`); rows without a mapped session id still show `—`.
   Without a pin, print-mode sessions follow the Devin CLI's current default,
-  so the column reads `agent.model` offline from
-  `~/.config/devin/config.json`. If that config is missing or unreadable it
-  falls back to per-session evidence from the Devin sessions index —
+  so the column reads `agent.model` offline from the Devin user config —
+  `$XDG_CONFIG_HOME/devin/config.json`, or `~/.config/devin/config.json`
+  when XDG is unset — including the CLI's JSONC comments and trailing
+  commas. If that config is missing or unreadable it falls back to
+  per-session evidence from the Devin sessions index —
   `unknown` means a session is mapped but no source has readable evidence.
   Router choices like `adaptive` stay `adaptive`; the column never infers a
   concrete model. Evidence refreshes on a bounded background pass
@@ -241,7 +243,7 @@ reconstruct a watcher's inherited `DEVIN_MODEL`.
 | `PR_AGENT_GATHER_TIMEOUT` | `60` | Seconds a `status -w` background refresh may run before it's killed and the dashboard keeps the last snapshot (marked stale) |
 | `PR_AGENT_PENDING_TIMEOUT` | `15` | Seconds each PR's pending-feedback fetch may take inside a status gather |
 | `PR_AGENT_MODEL_TIMEOUT` | `10` | Seconds the whole session-model refresh may take inside a status gather |
-| `PR_AGENT_DEVIN_CONFIG` | `~/.config/devin/config.json` | Devin CLI config the status `MODEL` column reads for the live unpinned default (read-only) |
+| `PR_AGENT_DEVIN_CONFIG` | `$XDG_CONFIG_HOME/devin/config.json` (`~/.config/devin/config.json` when unset) | Devin CLI config the status `MODEL` column reads for the live unpinned default (read-only) |
 | `PR_AGENT_SESSIONS_DB` | `$XDG_DATA_HOME/devin/cli/sessions.db` | Devin sessions index used as fallback `MODEL` evidence when the CLI config is unreadable (read-only) |
 | `PR_AGENT_UPDATE_CHECK` | `1` | Check for newer releases in the background; notice appears on a later run (`0` disables the check and any pending notice) |
 | `PR_AGENT_UPDATE_CHECK_EVERY` | `86400` | Seconds between release checks |
