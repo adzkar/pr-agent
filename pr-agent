@@ -3109,8 +3109,9 @@ ensure_bots_init() { # owner/name -> guarantee bot configuration before a watche
                      # no targets/config write may follow); noninteractive runs fail closed
                      # with remediation. The optional model prompt is collected before the
                      # bots write, then writes land bots-first. After either write the
-                     # in-process values are synced so cmd_on's save_config preserves the
-                     # just-written keys instead of stripping them
+                     # in-process MODEL/SRC_MODEL values are synced so cmd_on's save_config
+                     # preserves just-written keys instead of stripping them, and cannot
+                     # resurrect a just-deleted model pin
   bots_init_needed || return 0
   local rr="$1" norm candf model_out='' model_norm='' model_action=skip
   trap init_temp_cleanup EXIT   # caller-owned candidates-file cleanup — same guarantees as cmd_init
