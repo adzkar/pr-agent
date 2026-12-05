@@ -117,11 +117,11 @@
 #   PR_AGENT_REPO         owner/name to act on when not inside the repo
 #   PR_AGENT_STATE_DIR    State root (default ~/.local/state/pr-agent)
 #   DEVIN_BIN             Devin CLI binary (default devin)
-#   PR_AGENT_SESSIONS_DB  Devin sessions index the status MODEL column reads
-#                         (default $XDG_DATA_HOME/devin/cli/sessions.db) —
-#                         `adaptive` stays `adaptive`, `unknown` = mapped session
-#                         with no readable evidence, `—` = no session mapped;
-#                         evidence is a bounded refresh, last-observed on lapse
+#   PR_AGENT_DEVIN_CONFIG Devin user config read first for status MODEL (JSONC;
+#                         default $XDG_CONFIG_HOME/devin/config.json, else ~/.config/devin/config.json)
+#   PR_AGENT_SESSIONS_DB  fallback sessions index (default $XDG_DATA_HOME/devin/cli/sessions.db)
+#                         `adaptive` stays `adaptive`; `unknown` = mapped, no evidence,
+#                         `—` = no session; bounded refresh keeps last-observed evidence on lapse
 #
 # Examples:
 #   # one-off:
@@ -3780,7 +3780,73 @@ refresh_status_pending() { # ttl -> recount unprocessed feedback per open PR unl
 }
 
 devin_config_path() { # -> the Devin CLI config path read for model resolution
-  echo "${PR_AGENT_DEVIN_CONFIG:-$HOME/.config/devin/config.json}"
+  echo "${PR_AGENT_DEVIN_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/devin/config.json}"
+}
+
+jsonc_strip_comments() { # file -> JSONC on stdout with comments as whitespace, strings preserved
+                         # Devin CLI configs are JSONC. The scan is string-aware so
+                         # comment-looking text inside values ("https://…", escaped
+                         # quotes, literal /*…*/) survives; bare awk keeps this BSD-only.
+                         # stdin (not an argv operand) keeps even a `-…` relative path safe.
+  awk '
+    {
+      for (i = 1; i <= length($0); i++) {
+        ch = substr($0, i, 1)
+        nxt = substr($0, i + 1, 1)
+        if (in_block) {
+          if (ch == "*" && nxt == "/") { in_block = 0; i++ }
+          continue
+        }
+        if (in_string) {
+          printf "%s", ch
+          if (escaped) escaped = 0
+          else if (ch == "\\") escaped = 1
+          else if (ch == "\"") in_string = 0
+          continue
+        }
+        if (ch == "\"") { in_string = 1; printf "%s", ch; continue }
+        if (ch == "/" && nxt == "/") break
+        if (ch == "/" && nxt == "*") { printf " "; in_block = 1; i++; continue }
+        printf "%s", ch
+      }
+      printf "\n"
+    }
+  ' <"$1"
+}
+
+jsonc_strip_trailing_commas() { # stdin -> JSONC on stdout with trailing object/array commas removed
+                                # Devin's JSONC reader accepts trailing commas, which jq
+                                # rejects. Comments are already whitespace when this runs;
+                                # the scan remains string-aware so commas/braces inside
+                                # values are preserved byte-for-byte.
+  awk '
+    { text = text $0 "\n" }
+    END {
+      n = length(text)
+      for (i = 1; i <= n; i++) {
+        ch = substr(text, i, 1)
+        if (in_string) {
+          printf "%s", ch
+          if (escaped) escaped = 0
+          else if (ch == "\\") escaped = 1
+          else if (ch == "\"") in_string = 0
+          continue
+        }
+        if (ch == "\"") { in_string = 1; printf "%s", ch; continue }
+        if (ch == ",") {
+          j = i + 1
+          while (j <= n) {
+            look = substr(text, j, 1)
+            if (look != " " && look != "\t" && look != "\n" && look != "\r") break
+            j++
+          }
+          look = substr(text, j, 1)
+          if (look == "}" || look == "]") continue
+        }
+        printf "%s", ch
+      }
+    }
+  '
 }
 
 devin_default_model() { # -> DEVIN_CFG_MODEL: the Devin CLI's configured default
@@ -3794,7 +3860,10 @@ devin_default_model() { # -> DEVIN_CFG_MODEL: the Devin CLI's configured default
     DEVIN_CFG_PROBED=1
     DEVIN_CFG_MODEL=''
     if [ -f "$cfg" ]; then
-      DEVIN_CFG_MODEL="$(jq -r '.agent.model // empty | strings' "$cfg" 2>/dev/null | head -1 | tr -d '[:cntrl:]' || true)"
+      DEVIN_CFG_MODEL="$(jsonc_strip_comments "$cfg" 2>/dev/null \
+        | jsonc_strip_trailing_commas 2>/dev/null \
+        | jq -r '.agent.model // empty | strings' 2>/dev/null \
+        | head -1 | tr -d '[:cntrl:]' || true)"
     fi
   fi
   return 0

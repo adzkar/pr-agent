@@ -22,6 +22,8 @@ check_not_in() { # name needle haystack -> substring absent
 PR_AGENT_STATE_DIR="$(mktemp -d /tmp/pr-agent-snap-state.XXXXXX)"; export PR_AGENT_STATE_DIR
 export PR_AGENT_REPO=test/snap PR_AGENT_UPDATE_CHECK=0
 unset PR_AGENT_MODEL          # no ambient pin leaks into model evidence
+unset PR_AGENT_DEVIN_CONFIG   # nor an ambient Devin config override
+unset XDG_CONFIG_HOME         # nor an ambient XDG config relocation
 R="$(mktemp -d /tmp/pr-agent-snap-repo.XXXXXX)"
 G="$(mktemp -d /tmp/pr-agent-snap-gh.XXXXXX)"
 H="$(mktemp -d /tmp/pr-agent-snap-home.XXXXXX)"

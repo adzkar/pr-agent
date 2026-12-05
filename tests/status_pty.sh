@@ -57,7 +57,7 @@ EOF
 chmod +x "$T/bin/gh"
 
 # model-source probe stub: the PR_AGENT_MODEL_LOOKUP seam — hangs when
-# MODEL_PROBE_SLEEP is set so scenario 13 can pin a stalled model source
+# MODEL_PROBE_SLEEP is set so the hung-model scenario can pin a stalled source
 cat >"$T/bin/model-probe" <<'EOF'
 #!/usr/bin/env bash
 [ -n "${MODEL_PIDFILE:-}" ] && echo "$$" >>"$MODEL_PIDFILE"
@@ -84,6 +84,8 @@ export HOME="$T/home"   # hermetic: no developer Devin config leaks into model e
 export PR_AGENT_SESSIONS_DB="$T/no-sessions.db"   # hermetic: no live sessions-index probes
 export PR_AGENT_STATE_DIR="$STATE" PR_AGENT_REPO='test/pty' PR_AGENT_UPDATE_CHECK=0
 unset PR_AGENT_MODEL          # no ambient pin leaks into model evidence
+unset PR_AGENT_DEVIN_CONFIG   # nor an ambient Devin config override
+unset XDG_CONFIG_HOME         # nor an ambient XDG config relocation
 export PATH="$T/bin:$PATH"
 
 pass=0; fail=0

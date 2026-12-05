@@ -25,6 +25,8 @@ export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t \
 export PR_AGENT_SESSIONS_DB="/nonexistent-sessions.db"   # hermetic: no developer sessions.db leaks in
 unset PR_AGENT_MODEL_LOOKUP
 unset PR_AGENT_MODEL
+unset PR_AGENT_DEVIN_CONFIG   # nor an ambient Devin config override
+unset XDG_CONFIG_HOME         # nor an ambient XDG config relocation
 G="$(mktemp -d /tmp/pr-agent-upg-gh.XXXXXX)"
 R="$(mktemp -d /tmp/pr-agent-upg-repo.XXXXXX)"
 H="$(mktemp -d /tmp/pr-agent-upg-home.XXXXXX)"
