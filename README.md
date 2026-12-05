@@ -47,7 +47,7 @@ reopen it for the new renderer.
 
 ```sh
 cd your-repo
-pr-agent init          # first time only: pick your reviewer bots (detected from recent reviews)
+pr-agent init          # first time only: pick reviewer bots + optionally pin a Devin model
 pr-agent on            # watch your open non-draft PRs, poll every 2m
 pr-agent status -w     # live dashboard — arrow keys / jkhl scroll both axes, q or Ctrl-C to exit
 ```
@@ -58,6 +58,16 @@ prompts once per repo (interactive) or fails closed with remediation
 no watcher. Opt out explicitly with `pr-agent init none` or
 `PR_AGENT_BOTS=none`; a non-empty `PR_AGENT_AUTHOR` also bypasses the check.
 
+The same first-time setup offers an optional per-repo Devin model pin. Empty
+input keeps the supported inherit-the-CLI-default behavior; entering a model
+id saves it for every later agent invocation. The noninteractive forms are
+`pr-agent init --model <id>` (or `PR_AGENT_MODEL=<id> pr-agent init`) and
+`pr-agent init --model inherit` removes the pin. `inherit` is only a
+write-time keyword — unlike the bots `none` sentinel it is never a valid
+runtime setting. Init probes candidates against `devin` when possible;
+a probe that cannot reach a verdict (for example offline or an unresolvable
+binary) is noted and does not block setup.
+
 New feedback on a watched PR — a review, a line comment, or a comment starting
 with `/agent` — triggers an agent round in that PR's own worktree. `status`
 shows where every PR stands.
@@ -66,7 +76,7 @@ shows where every PR stands.
 
 | Command | What it does |
 | --- | --- |
-| `pr-agent init [bots \| none]` | Configure this repo's reviewer bots — comma-separated `[bot]` logins, or `none` to explicitly disable bot feedback. With no arguments (interactive terminal): detects reviewer bots from recent reviews and prompts. Writes only the repo's `CFG_BOTS` config. |
+| `pr-agent init [--model MODEL\|inherit] [bots \| none]` | Configure this repo's reviewer bots and optional Devin model pin. Bots are comma-separated `[bot]` logins, or `none` to explicitly disable bot feedback. With no arguments in an interactive terminal: detects reviewer bots and prompts for bots, then an optional model. `--model`/`PR_AGENT_MODEL` is the scriptable model-only path; `inherit` deletes the pin. Writes only targeted keys in the repo config. |
 | `pr-agent on [--launchd] [all \| N...]` | Start watching (default: your open non-draft PRs — `PR_AGENT_PR_AUTHOR` sets which authors, `@all` = everyone). `--launchd` runs under launchd so the watcher survives reboots/crashes. Requires reviewer-bot configuration — prompts once per repo when interactive, fails closed otherwise (see `init`). |
 | `pr-agent off [--now]` | Stop the watcher (`--now` also kills running agents) |
 | `pr-agent status [-w [SECS]]` | Dashboard (`-w`: live refresh, default 5s) |
@@ -204,9 +214,11 @@ own resolution. Identifiers are passed verbatim — short aliases can float,
 and reasoning suffixes such as `-high` are part of the identifier. Unpinned
 sessions inherit Devin's own resolution chain, including an exported
 `DEVIN_MODEL`; an explicit `PR_AGENT_MODEL` pin wins because it is passed as
-the CLI flag. Because process environment is not stable evidence later, the
-unpinned status display reads the CLI config file rather than trying to
-reconstruct a watcher's inherited `DEVIN_MODEL`.
+the CLI flag. `inherit` is a write-time keyword accepted by `init` to delete
+the pin, not a runtime model id: a stray exported `PR_AGENT_MODEL=inherit`
+is passed literally and Devin rejects it. Because process environment is not
+stable evidence later, the unpinned status display reads the CLI config file
+rather than trying to reconstruct a watcher's inherited `DEVIN_MODEL`.
 
 | Var | Default | Meaning |
 | --- | --- | --- |

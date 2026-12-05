@@ -7,10 +7,13 @@
 # that session (`devin -r`) so the agent keeps context across review rounds.
 #
 # Usage:
-#   pr-agent init [bots|none]         Configure this repo's reviewer bots — comma-separated
-#                                     [bot] logins, or 'none' to disable bot feedback.
-#                                     With no arguments: detects bots from recent reviews
-#                                     and prompts (interactive terminals only)
+#   pr-agent init [--model MODEL|inherit] [bots|none]
+#                                   Configure this repo's reviewer bots — comma-separated
+#                                     [bot] logins, or 'none' to disable bot feedback —
+#                                     and optionally its Devin model pin. With no arguments:
+#                                     detects bots and prompts for both (interactive only);
+#                                     explicit --model/PR_AGENT_MODEL writes just the model
+#                                     noninteractively. 'inherit' deletes the pin
 #   pr-agent on [--launchd] [all | N...]  Start watching (default: your open non-draft PRs —
 #                                         @all = everyone; --launchd survives reboot/crash)
 #   pr-agent off [--now]            Stop the watcher (--now also kills running agents)
@@ -57,7 +60,9 @@
 #   PR_AGENT_MODEL        devin --model for every agent invocation (default empty:
 #                         pass no flag). The pin applies to every later run,
 #                         including resumes of pre-existing sessions, and is
-#                         authoritative in the status MODEL column
+#                         authoritative in the status MODEL column. Save/remove it
+#                         with `pr-agent init --model MODEL` / `--model inherit`;
+#                         inherit is a write-time keyword, never a valid runtime id
 #   PR_AGENT_AUTHOR       Comma list; only react to these logins (default: anyone but you)
 #   PR_AGENT_BOTS         Comma list of [bot] logins to react to — or 'none' to
 #                         explicitly disable bot feedback (default: unset);
@@ -2796,14 +2801,31 @@ normalize_bots_input() { # raw-input candidates-file -> normalized comma list on
   printf '%s\n' "$out"
 }
 
+normalize_model_input() { # raw-input -> canonical model id on stdout; rc 1 + stderr on invalid.
+                          # Empty input is valid and canonicalizes empty — the caller's skip
+                          # signal. 'inherit' is a write-time keyword, canonicalized before the
+                          # id grammar so INHERIT can never become a runtime model id
+  local raw="$1" model_re='^[A-Za-z0-9][A-Za-z0-9._-]*$' LC_ALL=C
+  raw="${raw#"${raw%%[![:space:]]*}"}"; raw="${raw%"${raw##*[![:space:]]}"}"
+  [ -n "$raw" ] || { printf '\n'; return 0; }
+  case "$raw" in
+    [Ii][Nn][Hh][Ee][Rr][Ii][Tt]) printf 'inherit\n'; return 0 ;;
+  esac
+  [[ "$raw" =~ $model_re ]] || {
+    echo "invalid model '$raw' — use ASCII letters/digits plus '.', '_' or '-', starting with a letter or digit (or 'inherit')" >&2
+    return 1
+  }
+  printf '%s\n' "$raw"
+}
+
 save_config_value() { # NAME VALUE -> atomically replace CFG_<NAME>= in $STATE_DIR/config:
                       # anchored strip (foreign lines byte-preserved, duplicates collapse),
                       # missing config created with the v2 header, legacy headerless configs
                       # never modernized. rc 2 + stderr on misuse (bad NAME, empty VALUE —
-                      # the explicit empty state is 'none'). Never write empty values
+                      # empty values are not writable; delete the key instead)
   local n="$1" v="$2" cfg="$STATE_DIR/config" tmp
   [[ "$n" =~ ^[A-Z0-9_]+$ ]] || { echo "save_config_value: bad NAME '$n'" >&2; return 2; }
-  [ -n "$v" ] || { echo "save_config_value: empty VALUE for CFG_$n — the explicit empty state is 'none'" >&2; return 2; }
+  [ -n "$v" ] || { echo "save_config_value: empty VALUE for CFG_$n — empty values are not writable" >&2; return 2; }
   mkdir -p "$STATE_DIR"
   tmp="$(mktemp "$STATE_DIR/config.XXXXXX")"
   if [ -f "$cfg" ]; then
@@ -2815,10 +2837,34 @@ save_config_value() { # NAME VALUE -> atomically replace CFG_<NAME>= in $STATE_D
   mv -f "$tmp" "$cfg"
 }
 
+del_config_value() { # NAME -> atomically delete every anchored CFG_<NAME>= line from
+                     # $STATE_DIR/config; foreign lines are byte-preserved, no replacement is
+                     # appended, duplicate/legacy entries disappear with the key. Missing key
+                     # or file is a no-op success. rc 2 + stderr on misuse (bad NAME)
+  local n="$1" cfg="$STATE_DIR/config" tmp
+  [[ "$n" =~ ^[A-Z0-9_]+$ ]] || { echo "del_config_value: bad NAME '$n'" >&2; return 2; }
+  [ -f "$cfg" ] || return 0
+  grep -qE "^CFG_$n=" "$cfg" || return 0
+  tmp="$(mktemp "$STATE_DIR/config.XXXXXX")"
+  { grep -vE "^CFG_$n=" "$cfg" || true; } >"$tmp"
+  mv -f "$tmp" "$cfg"
+}
+
 INIT_TEMPS=()
 init_temp_cleanup() { # EXIT trap for cmd_init/ensure_bots_init — bash 3.2 traps can't read function locals
-  [ "${#INIT_TEMPS[@]}" -eq 0 ] || rm -f "${INIT_TEMPS[@]}" 2>/dev/null
+  [ "${#INIT_TEMPS[@]}" -eq 0 ] || rm -rf "${INIT_TEMPS[@]}" 2>/dev/null
   return 0
+}
+
+prepare_model_probe_root() { # -> parent-shell-owned scratch root for model probes. prompt_model
+                             # is stdout-captured, so a probe's own INIT_TEMPS append dies with
+                             # the command-substitution subshell; probes therefore mktemp inside
+                             # this registered root and the caller's EXIT trap reaps the tree
+  [ -n "${MODEL_PROBE_ROOT:-}" ] && return 0
+  local root
+  root="$(mktemp -d "${TMPDIR:-/tmp}/pr-agent-model-probes.XXXXXX")"
+  INIT_TEMPS+=("$root")
+  MODEL_PROBE_ROOT="$root"
 }
 
 resolve_init_repo() { # -> owner/name on stdout for init: PR_AGENT_REPO validated, else the local
@@ -2913,6 +2959,48 @@ warn_bots_entry() { # comma-list candidates-file -> stderr warnings (never block
   return 0
 }
 
+probe_model_candidate() { # candidate -> probe-only validity classification:
+                          # 1 when devin definitively prints an Unknown-model signature, 2 when
+                          # the probe cannot answer (binary unresolvable or bounded out), 0 when
+                          # it exits without that signature — including print-mode's expected
+                          # empty-prompt panic. This deliberately relies on the CLI's
+                          # pre-inference rejection being visible before that panic; it is
+                          # version-sensitive evidence, so inability to reach a verdict is
+                          # fail-open (accepted with a caller note), never a hard dependency.
+                          # Validation never consults the printed catalog. The child runs in
+                          # a fresh scratch cwd so a real devin cannot write sessions/state
+                          # beside the user's repo; the dir joins INIT_TEMPS
+  local cand="$1" probe_bin resolved canon dir rc=0 probe_root
+  [ -n "$cand" ] || return 2
+  case "$DEVIN_BIN" in
+    */*) [ -f "$DEVIN_BIN" ] && [ -x "$DEVIN_BIN" ] || return 2
+         probe_bin="$DEVIN_BIN"
+         case "$probe_bin" in
+           /*) ;;
+           *) canon="$(canonicalize_devin "$probe_bin" 2>/dev/null || true)"
+              [ -n "$canon" ] || return 2
+              probe_bin="$canon" ;;
+         esac ;;
+    *)   resolved="$(type -P "$DEVIN_BIN" 2>/dev/null || true)"
+         { [ -n "$resolved" ] && [ -f "$resolved" ] && [ -x "$resolved" ]; } || return 2
+         probe_bin="$resolved"
+         case "$probe_bin" in
+           /*) ;;
+           *) canon="$(canonicalize_devin "$probe_bin" 2>/dev/null || true)"
+              [ -n "$canon" ] || return 2
+              probe_bin="$canon" ;;
+         esac ;;
+  esac
+  probe_root="${MODEL_PROBE_ROOT:-${TMPDIR:-/tmp}}"
+  dir="$(mktemp -d "$probe_root/pr-agent-model-probe.XXXXXX")" || return 2
+  INIT_TEMPS+=("$dir")
+  ( cd "$dir" && run_bounded 5 "$probe_bin" --model "$cand" -p "" ) \
+    >"$dir/probe.out" 2>"$dir/probe.err" || rc=$?
+  if grep -q 'Unknown model' "$dir/probe.err" 2>/dev/null; then return 1; fi
+  [ "$rc" -eq 124 ] && return 2
+  return 0
+}
+
 prompt_reviewer_bots() { # candidates-file -> normalized bot list on stdout; all chatter on stderr.
                          # rc 1 on abort: empty input, q/quit, Ctrl-C, EOF. Invalid input re-prompts
   local candf="$1" ncand=0 input norm trimmed i login total prs lastdate states
@@ -2935,9 +3023,8 @@ prompt_reviewer_bots() { # candidates-file -> normalized bot list on stdout; all
     fi
   } >&2
   while :; do
-    printf '%s' "reviewer bots> " >&2
     input=''
-    if ! IFS= read -r input; then echo "aborted — nothing saved" >&2; return 1; fi   # EOF
+    if ! IFS= read -r -p "reviewer bots> " input; then echo "aborted — nothing saved" >&2; return 1; fi   # EOF
     trimmed="${input#"${input%%[![:space:]]*}"}"; trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
     case "$trimmed" in
       [Qq]|[Qq][Uu][Ii][Tt]) echo "aborted — nothing saved" >&2; return 1 ;;
@@ -2947,6 +3034,54 @@ prompt_reviewer_bots() { # candidates-file -> normalized bot list on stdout; all
       printf '%s' "$norm"; return 0
     fi
     echo "try again — or q to abort" >&2
+  done
+}
+
+prompt_model() { # -> normalized model id or 'inherit' on stdout; all chatter on stderr.
+                 # rc 1 means skip (empty input, q/quit, EOF). Invalid grammar and
+                 # definitively-unknown probe results re-prompt; unverifiable probes are
+                 # accepted with a note because validation is best-effort, never a hard
+                 # network dependency. Ctrl-C is fatal through the caller's INT trap —
+                 # because callers collect before writing, it leaves zero partial config
+  local input norm trimmed cli_default prov prc=0
+  devin_default_model
+  cli_default="${DEVIN_CFG_MODEL:-unknown}"
+  {
+    echo "Agent sessions can be pinned to a Devin model for this repo."
+    if [ -n "$MODEL" ]; then
+      case "$SRC_MODEL" in
+        env)   prov=environment ;;
+        saved) prov='saved repo config' ;;
+        *)     prov="$SRC_MODEL" ;;
+      esac
+      echo "Current model pin: $MODEL ($prov)"
+    else
+      echo "Current model pin: none — sessions inherit the Devin CLI default."
+    fi
+    echo "Devin CLI default: $cli_default"
+    echo "That default can drift with interactive model switching unless this repo pins a model."
+    echo "Enter a model id, 'inherit' to remove the pin, or empty to skip."
+  } >&2
+  while :; do
+    input=''
+    if ! IFS= read -r -p "model> " input; then echo "skipped — no model change" >&2; return 1; fi   # EOF
+    trimmed="${input#"${input%%[![:space:]]*}"}"; trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    case "$trimmed" in
+      [Qq]|[Qq][Uu][Ii][Tt]) echo "skipped — no model change" >&2; return 1 ;;
+    esac
+    [ -n "$trimmed" ] || { echo "skipped — no model change" >&2; return 1; }
+    if ! norm="$(normalize_model_input "$input")"; then
+      echo "try again — or empty to skip" >&2
+      continue
+    fi
+    [ "$norm" = "inherit" ] && { printf '%s' "$norm"; return 0; }
+    prc=0; probe_model_candidate "$norm" || prc=$?
+    case "$prc" in
+      0) printf '%s' "$norm"; return 0 ;;
+      1) echo "devin does not know model '$norm' — try again, or empty to skip" >&2 ;;
+      *) echo "note: couldn't verify '$norm' with devin — saving it anyway" >&2
+         printf '%s' "$norm"; return 0 ;;
+    esac
   done
 }
 
@@ -2972,10 +3107,12 @@ bots_init_needed() { # -> rc 0 when neither bot config nor an author allowlist e
 ensure_bots_init() { # owner/name -> guarantee bot configuration before a watcher starts:
                      # interactive runs prompt once per repo (an abort stops the launch —
                      # no targets/config write may follow); noninteractive runs fail closed
-                     # with remediation. After an interactive save the in-process values are
-                     # synced so cmd_on's save_config re-pins CFG_BOTS instead of stripping it
+                     # with remediation. The optional model prompt is collected before the
+                     # bots write, then writes land bots-first. After either write the
+                     # in-process values are synced so cmd_on's save_config preserves the
+                     # just-written keys instead of stripping them
   bots_init_needed || return 0
-  local rr="$1" norm candf
+  local rr="$1" norm candf model_out='' model_norm='' model_action=skip
   trap init_temp_cleanup EXIT   # caller-owned candidates-file cleanup — same guarantees as cmd_init
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -2992,43 +3129,146 @@ ensure_bots_init() { # owner/name -> guarantee bot configuration before a watche
     return 1
   fi
   rm -f "$candf"
+
+  # An exported PR_AGENT_MODEL is already the answer: cmd_on's save_config will pin it.
+  # Otherwise ask the optional question. Empty/q/EOF skips without blocking the launch;
+  # Ctrl-C is fatal here, before either config write, by the trap above.
+  [ "$SRC_MODEL" = "env" ] || prepare_model_probe_root
+  if [ "$SRC_MODEL" != "env" ] && model_out="$(prompt_model)"; then
+    model_norm="$model_out"
+    if [ "$model_norm" = "inherit" ]; then model_action=delete
+    elif [ -n "$model_norm" ]; then model_action=save; fi
+  fi
+
   save_config_value BOTS "$norm" || return 1
   BOTS="$norm"; SRC_BOTS=saved; EBOTS="$(effective_bots)"
   echo "reviewer bots: $norm" >&2
+  case "$model_action" in
+    save)
+      save_config_value MODEL "$model_norm" || return 1
+      MODEL="$model_norm"; SRC_MODEL=saved
+      echo "model pin: $MODEL" >&2 ;;
+    delete)
+      del_config_value MODEL || return 1
+      MODEL=''; SRC_MODEL=default
+      echo "model pin removed — sessions inherit the Devin CLI default" >&2 ;;
+  esac
 }
 
-cmd_init() { # [bot-logins|none…] -> write the current repo's CFG_BOTS; the ONLY state file
-             # init ever writes is config. Positional arguments join with commas;
-             # no args + a tty runs detection + the interactive prompt
+cmd_init() { # [--model MODEL|inherit] [bot-logins|none…] -> targeted config writes only.
+             # Positional bot arguments join with commas. A model flag/env input is a
+             # scriptable noninteractive path (it never prompts); with no positional bots,
+             # no model input, and a tty, detection + both prompts run interactively.
+             # Interactive outcomes collect first, then bots write, then model write/delete —
+             # Ctrl-C at either prompt therefore leaves zero config writes
   trap init_temp_cleanup EXIT
   trap 'exit 130' INT   # bash does not run EXIT traps on fatal-signal deaths —
   trap 'exit 143' TERM  # converting to a normal exit keeps the temp cleanup guaranteed
-  local rr norm joined candf
+  local rr norm joined candf positional_count=0 interactive=0 wrote=0
+  local model_flag='' model_flag_set=0 model_input='' model_source=''
+  local model_norm='' model_action=skip model_out='' prc=0 usage
+  usage="usage: pr-agent init [--model MODEL|inherit] [bot-logins|none…]"
   rr="$(resolve_init_repo)"
   if [ "$SRC_BOTS" = "env" ]; then
     echo "warning: PR_AGENT_BOTS is set in the environment ('$BOTS') — it overrides the saved value while set" >&2
   elif [ "$SRC_BOTS" = "saved" ]; then
     echo "current reviewer bots: $BOTS — replacing" >&2
   fi
-  if [ $# -gt 0 ]; then
-    joined="$1"; shift
-    while [ $# -gt 0 ]; do joined+=",$1"; shift; done
+  if [ "$SRC_MODEL" = "env" ] && [ -n "${CFG_MODEL:-}" ] && [ "$CFG_MODEL" != "$MODEL" ]; then
+    echo "warning: PR_AGENT_MODEL is set in the environment ('$MODEL') — it overrides the saved value while set" >&2
+  fi
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --model)
+        [ $# -ge 2 ] || die "$usage"
+        model_flag="$2"; model_flag_set=1; shift 2 ;;
+      --model=*)
+        model_flag="${1#--model=}"; model_flag_set=1; shift ;;
+      --*)
+        die "unknown init option '$1' — $usage" ;;
+      *)
+        if [ "$positional_count" -eq 0 ]; then joined="$1"; else joined+=",$1"; fi
+        positional_count=$((positional_count + 1)); shift ;;
+    esac
+  done
+
+  # Positional bots normalize before any model probe/write. warn_bots_entry's
+  # best-effort network lookups stay after every input has validated.
+  if [ "$positional_count" -gt 0 ]; then
     if ! norm="$(normalize_bots_input "$joined" /dev/null)"; then return 1; fi
+  fi
+
+  if [ "$model_flag_set" -eq 1 ]; then
+    model_input="$model_flag"; model_source=flag
+  elif [ -n "${PR_AGENT_MODEL:-}" ]; then
+    model_input="$PR_AGENT_MODEL"; model_source=env
+  fi
+  if [ -n "$model_source" ]; then
+    if ! model_norm="$(normalize_model_input "$model_input")"; then return 1; fi
+    if [ -z "$model_norm" ]; then
+      model_action=skip
+      echo "empty model input — skipping model change" >&2
+    elif [ "$model_norm" = "inherit" ]; then
+      model_action=delete
+    else
+      prepare_model_probe_root
+      prc=0; probe_model_candidate "$model_norm" || prc=$?
+      case "$prc" in
+        0) model_action=save ;;
+        1) echo "devin reported Unknown model for '$model_norm' — not saving" >&2; return 1 ;;
+        *) echo "note: couldn't verify '$model_norm' with devin — saving it anyway" >&2
+           model_action=save ;;
+      esac
+    fi
+  fi
+
+  if [ "$positional_count" -gt 0 ]; then
     warn_bots_entry "$norm" ""
-  else
+  elif [ -z "$model_source" ]; then
     init_tty || die "no bot logins given and stdin is not a terminal — pass them explicitly: pr-agent init 'averrooes[bot]' (or 'pr-agent init none')"
+    interactive=1
+  fi
+
+  if [ "$interactive" -eq 1 ]; then
     candf="$(mktemp "${TMPDIR:-/tmp}/pr-agent-init-cands.XXXXXX")"
     INIT_TEMPS+=("$candf")
     if ! norm="$(select_reviewer_bots "$rr" "$candf")"; then rm -f "$candf"; return 1; fi
     rm -f "$candf"
+    prepare_model_probe_root
+    if model_out="$(prompt_model)"; then
+      model_norm="$model_out"
+      if [ "$model_norm" = "inherit" ]; then model_action=delete; else model_action=save; fi
+    fi
   fi
-  save_config_value BOTS "$norm" || return 1
-  case "$norm" in
-    none) echo "bot feedback disabled for $rr (explicit 'none' saved to repo config)" ;;
-    *)    echo "reviewer bots for $rr: $norm — saved to repo config" ;;
+
+  # Every prompt/probe has completed. Only now may either targeted write land.
+  if [ "$positional_count" -gt 0 ] || [ "$interactive" -eq 1 ]; then
+    save_config_value BOTS "$norm" || return 1
+    wrote=1
+    case "$norm" in
+      none) echo "bot feedback disabled for $rr (explicit 'none' saved to repo config)" ;;
+      *)    echo "reviewer bots for $rr: $norm — saved to repo config" ;;
+    esac
+  fi
+  case "$model_action" in
+    save)
+      save_config_value MODEL "$model_norm" || return 1
+      wrote=1
+      echo "model pin for $rr: $model_norm — saved to repo config"
+      if [ -n "${PR_AGENT_MODEL:-}" ] && [ "$PR_AGENT_MODEL" != "$model_norm" ]; then
+        echo "warning: PR_AGENT_MODEL='$PR_AGENT_MODEL' remains in the environment and overrides repo config while set — unset it" >&2
+      fi ;;
+    delete)
+      del_config_value MODEL || return 1
+      wrote=1
+      echo "model pin removed for $rr — sessions inherit the Devin CLI default"
+      if [ -n "${PR_AGENT_MODEL:-}" ]; then
+        echo "warning: PR_AGENT_MODEL='$PR_AGENT_MODEL' remains in the environment and overrides repo config while set — unset it" >&2
+      fi ;;
   esac
-  if is_running || [ -f "$LAUNCHD_PLIST" ]; then
-    echo "warning: a watcher is active — restart it (pr-agent off, then pr-agent on) for the new value to take effect" >&2
+  if [ "$wrote" -eq 1 ] && { is_running || [ -f "$LAUNCHD_PLIST" ]; }; then
+    echo "warning: a watcher is active — restart it (pr-agent off, then pr-agent on) for the new values/model pin to take effect" >&2
   fi
 }
 

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """PTY driver for `pr-agent init` — spawns the command on a real pty and
-exercises the interactive prompt: candidate selection, mixed input, typo
-re-prompting, and the abort paths (blank, q, Ctrl-C, EOF) with their
-zero-write/temp-leak guarantees. Usage: init_pty.py REPO_ROOT STUB_BIN SCRATCH_REPO
+exercises the interactive prompts: bot candidate selection, mixed input, typo
+re-prompting, the optional model pin step (valid/invalid/unknown/skip/inherit),
+collect-then-write Ctrl-C behavior at either prompt, and the first-run `on`
+gate's in-process config sync. Usage: init_pty.py REPO_ROOT STUB_BIN SCRATCH_REPO
 
 Prints one `ok`/`FAIL` line per assertion; exit status 1 on any failure."""
+import json
 import os
 import pty
 import select
@@ -106,25 +108,41 @@ def reaped(p, pid, secs):
     return None
 
 
-def cfg_bots(state):
+def cfg_value(state, name):
     cfg = os.path.join(state, "repos", "test__ptyrepo", "config")
     if not os.path.exists(cfg):
         return None
+    var = "CFG_" + name
     out = subprocess.run(
-        ["/bin/bash", "-c", '. "%s" 2>/dev/null; printf "%%s" "$CFG_BOTS"' % cfg],
+        ["/bin/bash", "-c", '. "$1" 2>/dev/null; printf "%s" "${!2}"', "_", cfg, var],
         capture_output=True, text=True)
     return out.stdout
 
 
-def scenario(name, send, expect, subcmd="init"):
-    """One pty run: fresh state/TMPDIR/HOME, wait for the prompt, assert the
-    candidates file is staged in TMPDIR, write send, assert rc/config/leaks.
-    subcmd is the pr-agent verb."""
+def cfg_bots(state):
+    return cfg_value(state, "BOTS")
+
+
+def scenario(name, send, expect, subcmd="init", wait2=None, send2=None,
+             precfg=None, extraenv=None, devin_model=None, expect_prompt=True):
+    """One pty run: fresh state/TMPDIR/HOME. By default wait for the bots
+    prompt and assert the candidates file is staged in TMPDIR; expect_prompt=False
+    instead asserts that prompt never appears (the scriptable model-only path).
+    Write send (optionally a second input after wait2), then assert rc/config/leaks."""
     state = tempfile.mkdtemp(prefix="initpty-state.")
     tmpd = tempfile.mkdtemp(prefix="initpty-tmp.")
     home = tempfile.mkdtemp(prefix="initpty-home.")
     ghlog = os.path.join(state, "gh.log")
     try:
+        if precfg is not None:
+            repo_state = os.path.join(state, "repos", "test__ptyrepo")
+            os.makedirs(repo_state, exist_ok=True)
+            open(os.path.join(repo_state, "config"), "w").write(precfg)
+        if devin_model is not None:
+            cfgdir = os.path.join(home, ".config", "devin")
+            os.makedirs(cfgdir, exist_ok=True)
+            open(os.path.join(cfgdir, "config.json"), "w").write(
+                '{"agent":{"model":' + json.dumps(devin_model) + '}}')
         env = dict(os.environ)
         env.update({
             "PR_AGENT_STATE_DIR": state,
@@ -134,25 +152,36 @@ def scenario(name, send, expect, subcmd="init"):
             "PATH": STUBBIN + ":" + env.get("PATH", ""),
             "GH_STUB_LOG": ghlog,
         })
-        env.pop("PR_AGENT_REPO", None)
+        for key in ("PR_AGENT_REPO", "PR_AGENT_MODEL", "PR_AGENT_BOTS",
+                    "PR_AGENT_AUTHOR", "DEVIN_BIN", "DEVIN_MODEL",
+                    "PR_AGENT_DEVIN_CONFIG"):
+            env.pop(key, None)
+        env.update(extraenv or {})
         p = Pty()
         pid = p.spawn("cd %s && exec %s %s" % (shlex.quote(SCRATCH), shlex.quote(TOOL), subcmd), env)
-        if not p.pump_until(b"reviewer bots> ", 10):
-            bad(name + ": prompt appears", "no prompt within 10s — got: %r" % p.buf[-300:])
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
-            os.waitpid(pid, 0)
-            p.close()
-            return
-        staged = [f for f in os.listdir(tmpd) if f.startswith("pr-agent-init-cands.")]
-        if len(staged) == 1:
-            ok(name + ": candidates staged in TMPDIR")
-        else:
-            bad(name + ": candidates staged in TMPDIR", "want one pr-agent-init-cands.* file, got %r" % staged)
+        if expect_prompt:
+            if not p.pump_until(b"reviewer bots> ", 10):
+                bad(name + ": prompt appears", "no prompt within 10s — got: %r" % p.buf[-300:])
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+                os.waitpid(pid, 0)
+                p.close()
+                return
+            staged = [f for f in os.listdir(tmpd) if f.startswith("pr-agent-init-cands.")]
+            if len(staged) == 1:
+                ok(name + ": candidates staged in TMPDIR")
+            else:
+                bad(name + ": candidates staged in TMPDIR", "want one pr-agent-init-cands.* file, got %r" % staged)
         if send:
             os.write(p.master, send)
+        if wait2 is not None:
+            if p.pump_until(wait2, 6):
+                if send2:
+                    os.write(p.master, send2)
+            else:
+                bad(name + ": second prompt appears", "missing %r in %r" % (wait2, p.buf[-400:]))
         rc = reaped(p, pid, 10)
         p.pump(0.3)
         p.close()
@@ -164,6 +193,11 @@ def scenario(name, send, expect, subcmd="init"):
             except OSError:
                 pass
             return
+        if not expect_prompt:
+            if b"reviewer bots> " in p.buf:
+                bad(name + ": no bots prompt", "prompt appeared")
+            else:
+                ok(name + ": no bots prompt")
         want_rc = expect["rc"]
         if rc == want_rc:
             ok(name + ": rc %d" % want_rc)
@@ -180,6 +214,12 @@ def scenario(name, send, expect, subcmd="init"):
                 ok(name + ": nothing saved")
             else:
                 bad(name + ": nothing saved", "config exists: %r" % cfg_bots(state))
+        if "model" in expect:
+            got = cfg_value(state, "MODEL")
+            if got == expect["model"]:
+                ok(name + ": saved model")
+            else:
+                bad(name + ": saved model", "want %r got %r" % (expect["model"], got))
         for pat in expect.get("out", []):
             if pat.encode() in p.buf:
                 ok(name + ": shows " + pat[:40])
@@ -225,31 +265,32 @@ def scenario(name, send, expect, subcmd="init"):
 
 print("init-pty: interactive prompt on a real pty", flush=True)
 
-scenario("candidate selection", b"1\n", {
-    "rc": 0, "cfg": "averrooes[bot]",
-    "out": ["Reviewer bots seen in recent reviews", "averrooes[bot]", "other-review[bot]"],
+scenario("candidate selection", b"1\n\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "",
+    "out": ["Reviewer bots seen in recent reviews", "averrooes[bot]", "other-review[bot]",
+            "Devin CLI default: cli-default", "model> "],
     "ghlog": ["graphql"],
     # the picked login was observed in reviews — no existence lookup for it
     "noghlog": ["users/averrooes"],
-})
+}, devin_model="cli-default")
 
-scenario("mixed numeric and manual", b"1,manual[bot]\n", {
-    "rc": 0, "cfg": "averrooes[bot],manual[bot]",
+scenario("mixed numeric and manual", b"1,manual[bot]\n\n", {
+    "rc": 0, "cfg": "averrooes[bot],manual[bot]", "model": "",
     # manual entries do get the existence check
     "ghlog": ["users/manual[bot]"],
 })
 
-scenario("manual entry only", b"typed[bot]\n", {
-    "rc": 0, "cfg": "typed[bot]",
+scenario("manual entry only", b"typed[bot]\n\n", {
+    "rc": 0, "cfg": "typed[bot]", "model": "",
 })
 
-scenario("typo re-prompts then succeeds", b"not a login!!\n2\n", {
-    "rc": 0, "cfg": "other-review[bot]",
+scenario("typo re-prompts then succeeds", b"not a login!!\n2\n\n", {
+    "rc": 0, "cfg": "other-review[bot]", "model": "",
     "out": ["invalid login", "try again"],
 })
 
-scenario("none disables", b"none\n", {
-    "rc": 0, "cfg": "none",
+scenario("none disables", b"none\n\n", {
+    "rc": 0, "cfg": "none", "model": "",
 })
 
 scenario("blank aborts", b"\n", {
@@ -272,13 +313,86 @@ scenario("eof aborts", b"\x04", {
     "rc": 1,
 })
 
+scenario("valid model pin saves", b"1\nswe-2-1-max\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "swe-2-1-max",
+    "out": ["model> ", "model pin for test/ptyrepo"],
+})
+
+scenario("invalid model re-prompts then accepts", b"1\nbad model!!\nswe\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "swe",
+    "out": ["invalid model", "try again"],
+})
+
+scenario("unknown model probe re-prompts then accepts", b"1\nbogus\nswe\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "swe",
+    "out": ["devin does not know model 'bogus'", "try again"],
+})
+
+scenario("unverifiable model probe accepts with note", b"1\nswe\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "swe",
+    "out": ["couldn't verify 'swe' with devin", "saving it anyway"],
+}, extraenv={"DEVIN_BIN": "definitely-not-a-real-devin-binary"})
+
+scenario("model q skips but bots save", b"1\nq\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "",
+    "out": ["skipped"],
+})
+
+scenario("eof at model prompt skips", b"1\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "",
+}, wait2=b"model> ", send2=b"\x04")
+
+scenario("inherit removes existing pin", b"1\ninherit\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "",
+    "out": ["Current model pin: old-pin", "model pin removed"],
+}, precfg="# pr-agent config v2\nCFG_MODEL=old-pin\n")
+
+scenario("ctrl-c at model prompt writes nothing", b"1\n", {
+    "rc": 130,
+}, wait2=b"model> ", send2=b"\x03")
+
+scenario("model flag on tty is model-only", None, {
+    "rc": 0, "cfg": "", "model": "swe",
+    "out": ["model pin for test/ptyrepo"],
+    "ghlog": [], "noghlog": ["graphql"],
+}, subcmd="init --model swe", expect_prompt=False)
+
+scenario("env model on tty is model-only", None, {
+    "rc": 0, "cfg": "", "model": "env-pin",
+    "out": ["model pin for test/ptyrepo"],
+    "ghlog": [], "noghlog": ["graphql"],
+}, subcmd="init", extraenv={"PR_AGENT_MODEL": "env-pin"}, expect_prompt=False)
+
 print("init-pty: on integration", flush=True)
 
-scenario("on: selection then launch", b"1\n", {
-    "rc": 0, "cfg": "averrooes[bot]",
+scenario("on: selection then launch", b"1\n\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "",
     "files": ["targets", "pid"],
     "out": ["watching"],
 }, subcmd="on")
+
+scenario("on: model pin survives save_config", b"1\nswe\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "swe",
+    "files": ["targets", "pid"],
+    "out": ["watching"],
+}, subcmd="on")
+
+scenario("on: inherit deletion survives save_config", b"1\ninherit\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "",
+    "files": ["targets", "pid"],
+    "out": ["watching"],
+}, subcmd="on", precfg="# pr-agent config v2\nCFG_MODEL=old-pin\n")
+
+scenario("on: env model bypasses the prompt", b"1\n", {
+    "rc": 0, "cfg": "averrooes[bot]", "model": "env-pin",
+    "files": ["targets", "pid"],
+    "out": ["watching"],
+}, subcmd="on", extraenv={"PR_AGENT_MODEL": "env-pin"})
+
+scenario("on: ctrl-c at model prompt writes nothing", b"1\n", {
+    "rc": 130,
+    "nofiles": ["targets", "pid"],
+}, subcmd="on", wait2=b"model> ", send2=b"\x03")
 
 scenario("on: abort stops the launch", b"q\n", {
     "rc": 1,
