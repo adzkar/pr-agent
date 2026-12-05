@@ -115,6 +115,17 @@ out="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SD0" bash -c '
 ')"
 check "claimed lock owner stays live" "live" "$out"
 
+echo "stack-watch: a failed owner claim fails closed without deleting the lock dir"
+
+SD0B="$(mkh s0b)"
+out="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SD0B" bash -c '
+  . "'"$T"'/funcs.sh"
+  sh() { return 1; }
+  if run_lock_acquire x; then echo acquired; else echo failed; fi
+')"
+check "failed claim rejects acquisition" "failed" "$out"
+check "failed claim leaves lock evidence intact" "1" "$([ -d "$SD0B/locks/x" ] && echo 1 || echo 0)"
+
 echo "stack-watch: releases never remove a re-acquired foreign lock"
 
 SD0A="$(mkh s0a)"

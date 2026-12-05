@@ -403,7 +403,7 @@ run_lock_live() { # name -> 0 when locks/<name> belongs to a live owner or is st
 run_lock_claim() { # name -> record the current process as the owner of an already-held lock
   local l="$STATE_DIR/locks/$1"
   [ -d "$l" ] || return 1
-  sh -c 'echo $PPID' >"$l/owner" 2>/dev/null || printf '%s\n' "$$" >"$l/owner" 2>/dev/null
+  sh -c 'echo $PPID' >"$l/owner" 2>/dev/null
 }
 
 run_lock_owned() { # name -> 0 when locks/<name>/owner names the current shell process
@@ -426,14 +426,12 @@ run_lock_acquire() { # name -> acquire locks/<name>, breaking dead-owner or aged
   local l="$STATE_DIR/locks/$1"
   if mkdir "$l" 2>/dev/null; then
     if run_lock_claim "$1"; then return 0; fi
-    rmdir "$l" 2>/dev/null || true
     return 1
   fi
   run_lock_live "$1" && return 1
   run_lock_break "$1" || return 1
   mkdir "$l" 2>/dev/null || return 1
   if run_lock_claim "$1"; then return 0; fi
-  rmdir "$l" 2>/dev/null || true
   return 1
 }
 
