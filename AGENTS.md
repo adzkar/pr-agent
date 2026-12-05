@@ -411,10 +411,13 @@ the intent.
   an rm-owner → rmdir sequence at the shared path — and release through
   ownership-checked `run_lock_release` so an old owner cannot delete a
   re-acquired lock. Acquire/claim in the process that will hold the lock:
-  bash 3.2 has no `$BASHPID`, `run_lock_claim` derives the caller pid
-  through a directly spawned `sh`, and acquisition wrapped in command
-  substitution records that substitution's transient pid. Reference
-  fixtures: `tests/stack-watch.sh` lock-race/sweep/release checks.
+  bash 3.2 has no `$BASHPID`, and `run_lock_claim` derives the caller pid
+  through a directly spawned `sh` — never a `$$` fallback, which names the
+  parent in a forked child. If the claim write fails, acquisition fails
+  closed and leaves the ownerless directory for stale recovery rather than
+  removing whatever currently occupies the shared path; acquisition wrapped
+  in command substitution records that substitution's transient pid.
+  Reference fixtures: `tests/stack-watch.sh` lock-race/sweep/release checks.
 - **Concurrency slots are waited for before acquiring executor locks.**
   `stack_scan` must not sit on `locks/stack-*` or member locks while it is
   merely queued for `CONCURRENCY`; wait for the job slot, then acquire in
