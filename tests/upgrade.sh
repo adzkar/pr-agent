@@ -24,9 +24,12 @@ export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t \
        GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 export PR_AGENT_SESSIONS_DB="/nonexistent-sessions.db"   # hermetic: no developer sessions.db leaks in
 unset PR_AGENT_MODEL_LOOKUP
+unset PR_AGENT_MODEL
 G="$(mktemp -d /tmp/pr-agent-upg-gh.XXXXXX)"
 R="$(mktemp -d /tmp/pr-agent-upg-repo.XXXXXX)"
-trap 'rm -rf "$PR_AGENT_STATE_DIR" "$G" "$R"' EXIT
+H="$(mktemp -d /tmp/pr-agent-upg-home.XXXXXX)"
+export HOME="$H"   # hermetic: no developer Devin config leaks into model evidence
+trap 'rm -rf "$PR_AGENT_STATE_DIR" "$G" "$R" "$H"' EXIT
 
 # stub gh — `pr list` prints $GH_STUB_LIST; everything else stays quiet
 cat >"$G/gh" <<'STUB'

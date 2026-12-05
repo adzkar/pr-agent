@@ -32,7 +32,7 @@ Sections are delimited by `# --- name ---` banners, in file order:
 | reviewer-bot init | 2261–2561 | First-time reviewer-bot initialization: `normalize_bots_input`/`save_config_value` (pure primitives — parser + targeted single-key atomic config writer), `effective_bots` (the `none` sentinel normalized away — defined in settings because `load_settings` runs first; consumers read `EBOTS`), `resolve_init_repo` (offline, never the `current` fallback), `detect_reviewer_bots` (one bounded GraphQL query — `__typename == "Bot"` because the API strips `[bot]` suffixes — never `gh pr list`), `prompt_reviewer_bots`/`select_reviewer_bots`/`warn_bots_entry` (suffixless + 404-only warn-only checks), `cmd_init` (writes only `config`) |
 | manual commands | 2562–2778 | `need_pr`/`need_real_pr`/`gh_err_not_pr` (every command acting on a user-supplied N — `on`/`add` targets included — resolves it through `need_real_pr`'s `gh pr view` first, `sync --apply` excepted (own resolution); `gh_err_not_pr` reads the stderr — only "Could not resolve to a PullRequest" marks a non-PR), `run`, `tell`/`_tell`, `attach`, `retry`, `peek`, `mark-seen`, `forget_pr`, `gc`, `sync`, `config`, `logs` (`version` is a dispatch one-liner) |
 | self-update | 2779–2900 | `ver_gt`, `latest_release_tag`, `cmd_update` — downloads release assets from `UPDATE_REPO`, verifies sha256, atomic-installs over the (symlink-resolved) install; `maybe_update_check`/`pending_update_version` — throttled background release check (OMZ-style), both gated on `UPDATE_CHECK` |
-| status rendering | 2901–4431 | `fmt_*`, `cell_ops` — one `LC_ALL=C` awk engine for display-cell ops (UTF-8 decode → wcwidth-style classes; ANSI escapes transparent): `len`/`max`/`ws`/`cut`/`trunc`/`proj`/`clip`/`pos` — backing `trunc`/`pad`/`vis_len`/`phys_lines`/`wrap` so `${#var}` is never used as a display width — `draw_*`, `status_prs`, `status_pending_count`/`refresh_status_pending` (pending counts without `seed_seen` — an absent marker gets `last_seen_ts` applied in memory), `refresh_blocked_flags` (lazy `still_blocked` re-probe — clears a freed flag even with the watcher off), `sessions_db_path`/`sessions_db_ok`/`status_model_lookup`/`refresh_status_models` — the MODEL column's source: the Devin sessions index (`sessions.db`), one schema-gated `sqlite3 -readonly` probe per process, exact session-id + worktree-dir match (`''` = unknown), bounded cache publish — `recent_event_groups`/`recent_events`, `status_gather` — emits the versioned JSON snapshot and is the *only* side-effecting stage (cache refresh + lock-protected blocked-flag maintenance); `review_cell`/`state_cell` (pure: read the record's snapshot fields; only side effect is the `H_*` hint buckets), `render_hint`, `status_layout` — pure paint: `status_table` builds the logical grid + scroll geometry (frozen `[0,gutter)` PR gutter, `ST_VREG`/`ST_MAXVOFF`/`ST_MAXHOFF`, per-record line anchors), `status_view` composes one frame — whole table (plain) or a two-axis `[hoff,voff)` window behind pinned rules (watch) — `status_meta` reports the geometry + anchors; `render_status` (gather → temp file → layout), `status_watch` — the interactive `-w` loop: alt-screen + cursor-hidden + `-icanon -echo` lifecycle with an `EXIT` restore trap plus a private `TMPDIR` (`WATCH_TMPD`) the trap `rm -rf`s — the snapshot, `.new`/`.done`, and every gather-internal tempfile can't leak on signal exits — signal traps only set flags (`WATCH_SIG`, `WATCH_RESIZE`) that the input loop drains through the ordinary quit/repaint paths, so nothing runs in trap context — `snapshot_valid`/`worker_kill`/`run_bounded` bound and gate the single background gather worker `status_watch` spawns inline (deadline-driven adoption, `.new`+`.done` transfer), `status_key`/`key_nav` (CSI/SS3 key decoder → `hoff`/`voff` mutation), `status_anchor`/`anchor_update` (re-anchor the same record line across rebuilds/resizes), `cell_ops clip` frame clip; `cmd_status` (interactive gate + non-interactive fallback), `usage` |
+| status rendering | 2901–4431 | `fmt_*`, `cell_ops` — one `LC_ALL=C` awk engine for display-cell ops (UTF-8 decode → wcwidth-style classes; ANSI escapes transparent): `len`/`max`/`ws`/`cut`/`trunc`/`proj`/`clip`/`pos` — backing `trunc`/`pad`/`vis_len`/`phys_lines`/`wrap` so `${#var}` is never used as a display width — `draw_*`, `status_prs`, `status_pending_count`/`refresh_status_pending` (pending counts without `seed_seen` — an absent marker gets `last_seen_ts` applied in memory), `refresh_blocked_flags` (lazy `still_blocked` re-probe — clears a freed flag even with the watcher off), `devin_config_path`/`devin_default_model`/`sessions_db_path`/`sessions_db_ok`/`status_model_lookup`/`refresh_status_models` — the MODEL column's source chain: pin → probe seam → live Devin CLI config default → schema-gated sessions-index fallback (exact session-id + worktree-dir match; `''` = unknown), bounded cache publish — `recent_event_groups`/`recent_events`, `status_gather` — emits the versioned JSON snapshot and is the *only* side-effecting stage (cache refresh + lock-protected blocked-flag maintenance); `review_cell`/`state_cell` (pure: read the record's snapshot fields; only side effect is the `H_*` hint buckets), `render_hint`, `status_layout` — pure paint: `status_table` builds the logical grid + scroll geometry (frozen `[0,gutter)` PR gutter, `ST_VREG`/`ST_MAXVOFF`/`ST_MAXHOFF`, per-record line anchors), `status_view` composes one frame — whole table (plain) or a two-axis `[hoff,voff)` window behind pinned rules (watch) — `status_meta` reports the geometry + anchors; `render_status` (gather → temp file → layout), `status_watch` — the interactive `-w` loop: alt-screen + cursor-hidden + `-icanon -echo` lifecycle with an `EXIT` restore trap plus a private `TMPDIR` (`WATCH_TMPD`) the trap `rm -rf`s — the snapshot, `.new`/`.done`, and every gather-internal tempfile can't leak on signal exits — signal traps only set flags (`WATCH_SIG`, `WATCH_RESIZE`) that the input loop drains through the ordinary quit/repaint paths, so nothing runs in trap context — `snapshot_valid`/`worker_kill`/`run_bounded` bound and gate the single background gather worker `status_watch` spawns inline (deadline-driven adoption, `.new`+`.done` transfer), `status_key`/`key_nav` (CSI/SS3 key decoder → `hoff`/`voff` mutation), `status_anchor`/`anchor_update` (re-anchor the same record line across rebuilds/resizes), `cell_ops clip` frame clip; `cmd_status` (interactive gate + non-interactive fallback), `usage` |
 | dispatch | 4432–end | `case "$1"` router (`usage` sits just above the banner) — inline cases: `add`/`rm`, `pause`/`resume`, `reset`, `reset-rounds`, `map`, `version`, `help`; `_loop`/`_check`/`_tell`/`_ensure`/`_blocked`/`_gather`/`_layout` are internal entries (`_gather` prints the status snapshot, `_layout` renders one — `tests/status_snapshot.sh` and `tests/status_grid.sh` drive both). `maybe_update_check` runs just before dispatch; the notice is skipped for internal/machine-readable commands (`_loop` logs it) |
 
 ## On-disk state
@@ -60,7 +60,7 @@ Sections are delimited by `# --- name ---` banners, in file order:
     status_pending             # "pr count" lines — counted without seeding seen markers
     status_pending.ts          # epoch of the last fully-recounted rebuild — a bound-out
                                # republish keeps it behind, so it measures data freshness
-    status_models              # "pr model" lines — last observed session-model evidence (from the Devin sessions index)
+    status_models              # "pr model" lines — last observed MODEL-column evidence (pin, live CLI default, or sessions-index fallback)
     retry_cutoff               # ISO ts; bot failures older than this stay manual
     locks/<pr>                 # mkdir lock: a check_pr round is in flight
     locks/stack-<bottom>       # mkdir lock: a restack cascade is in flight
@@ -260,9 +260,11 @@ The table is a **logical grid** built at its own width, then emitted whole
 that noninteractive output so nothing is unreachable) or **projected** into
 the bounded `-w` viewport. Cells reserve one space on both sides
 (`␣content␣│`); core columns are `PR | TITLE | REVIEW | AGENT STATE | ROUNDS |
-MODEL` (`MODEL` shows the session's selected model/router — `adaptive` stays
-`adaptive`, never a guessed concrete LLM — `unknown` when a session is mapped
-but evidence is missing, `—` when no session exists), every metadata
+MODEL` (`MODEL` shows a configured pin verbatim; otherwise the Devin CLI's
+live configured default, with sessions-index evidence as fallback when that
+config is unreadable — `adaptive` stays `adaptive`, never a guessed concrete
+LLM — `unknown` when a session is mapped but evidence is missing, `—` when no
+session exists), every metadata
 column measured at its real heading/content width via `cell_ops max` — long
 agent states and model ids scroll off-screen rather than being truncated.
 `TITLE` gets the largest useful width beside the frozen PR gutter:
@@ -329,7 +331,15 @@ terminal loop; `status_gather` runs in exactly one bounded background worker:
   `refresh_status_models` wraps the whole model phase in `run_bounded
   $PR_AGENT_MODEL_TIMEOUT` (default 10s — a hung source keeps prior
   evidence). Inside it, `status_model_lookup` resolves each mapped
-  session's model from the Devin CLI's own sessions index —
+  session's model in strict order: a non-empty `MODEL` pin verbatim (with
+  no probe or database read), the `PR_AGENT_MODEL_LOOKUP` probe-command
+  test seam, then the Devin CLI's live configured default read offline
+  from `devin_config_path` (default `~/.config/devin/config.json`,
+  `PR_AGENT_DEVIN_CONFIG` overrides) at `agent.model` by
+  `devin_default_model` (jq, read once per collect and passed through the
+  per-row lookups, control bytes stripped). Only when that config is missing,
+  malformed, keyless, or
+  otherwise unreadable does lookup fall back to the sessions index —
   `$XDG_DATA_HOME/devin/cli/sessions.db` (`PR_AGENT_SESSIONS_DB`
   overrides): `sessions_db_ok` gates once per process on the file being
   present, `sqlite3` existing, and a bare `SELECT model FROM sessions`
@@ -337,13 +347,11 @@ terminal loop; `status_gather` runs in exactly one bounded background worker:
   lookup then reads `sqlite3 -readonly` matching the exact session id
   AND the mapped worktree dir (`repo_dir` when none is recorded — the
   session's directory is the cross-association guard, so another repo's
-  session can never donate its model). The column records the session's
-  *selected* model/router — a mid-session `/model` switch lands on the
-  next successful refresh, a session-id reset re-queries cleanly, and
-  every failure mode (missing/foreign/old-schema index, no sqlite3,
-  empty model) degrades to `''` → `unknown`, never a stall or a write.
-  `PR_AGENT_MODEL_LOOKUP` remains as an external probe-command seam for
-  tests.
+  session can never donate its model). Sessions-index rows are
+  creation-time evidence, not serving truth; they are only the fallback.
+  Every failure mode (missing/foreign/old-schema index, no sqlite3,
+  empty model, unreadable CLI config) degrades to `''` → `unknown`,
+  never a stall or a write.
 - **`run_bounded`/`worker_kill`** are the BSD/macOS timeout+tree primitives:
   the bounded command runs under a detached sleeper-killer that sweeps the
   whole descendant tree (`pgrep -P` walk while still parented, TERM then a

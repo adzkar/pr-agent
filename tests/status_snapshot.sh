@@ -21,9 +21,12 @@ check_not_in() { # name needle haystack -> substring absent
 
 PR_AGENT_STATE_DIR="$(mktemp -d /tmp/pr-agent-snap-state.XXXXXX)"; export PR_AGENT_STATE_DIR
 export PR_AGENT_REPO=test/snap PR_AGENT_UPDATE_CHECK=0
+unset PR_AGENT_MODEL          # no ambient pin leaks into model evidence
 R="$(mktemp -d /tmp/pr-agent-snap-repo.XXXXXX)"
 G="$(mktemp -d /tmp/pr-agent-snap-gh.XXXXXX)"
-trap 'rm -rf "$PR_AGENT_STATE_DIR" "$R" "$G"' EXIT
+H="$(mktemp -d /tmp/pr-agent-snap-home.XXXXXX)"
+export HOME="$H"   # hermetic: no developer Devin config leaks into model evidence
+trap 'rm -rf "$PR_AGENT_STATE_DIR" "$R" "$G" "$H"' EXIT
 
 # stub gh — `pr list` prints $GH_STUB_LIST (post-PR_JQ objects); `api` answers the
 # three fetch_feedback endpoints from GH_REV_<n>/GH_COM_<n>/GH_ISS_<n> and logs each
@@ -129,8 +132,32 @@ check "gh_error clear"                 "false" "$(jq -r '.gh_error' "$SNAP")"
 check "cfg.table_rows"                 "0" "$(jq -r '.cfg.table_rows' "$SNAP")"
 check "cfg.title_lines"                "3" "$(jq -r '.cfg.title_lines' "$SNAP")"
 check "model evidence slot"            "" "$(jq -r '.prs[] | select(.n==1) | .model' "$SNAP")"
+check "unpinned extras lack model"     "false" "$(jq -r '.cfg.extras | contains("model")' "$SNAP")"
 check "pending_ts numeric"             "true" "$(jq -r '.pending_ts | type == "number" and . >= 0' "$SNAP")"
 check "models_ts numeric"              "true" "$(jq -r '.models_ts | type == "number" and . >= 0' "$SNAP")"
+
+# loading snapshots are internal to status_watch; exercise the exact writer with
+# its live reads stubbed so both pin states are covered without a PTY dependency
+sed -n '/^status_skeleton()/,/^}/p' ./pr-agent >"$G/skeleton.fn"
+run_skeleton() { # model -> loading snapshot JSON
+  ( MODEL="$1"
+    STATE_DIR="$D" PID_FILE="$D/pid" LAUNCHD_PLIST="$D/no-plist"
+    AUTHOR_FILTER='' EBOTS='' SANDBOX=0 CI_TRIGGER=0 CONFLICT_TRIGGER=0 MAIN_SYNC=0
+    INTERVAL=120 PERM_MODE=dangerous CONCURRENCY=2 MAX_ROUNDS=10 MAX_FAILS=3 RETRY_MAX=3
+    TABLE_ROWS=0 ACTIVITY_LINES=6 TITLE_W=0 TITLE_LINES=3
+    is_running() { return 1; }
+    scope_label() { printf '%s\n' 'open PRs by @me'; }
+    hash_list() { printf '%s\n' "$1"; }
+    pending_update_version() { :; }
+    repo() { printf '%s\n' test/snap; }
+    . "$G/skeleton.fn"
+    status_skeleton )
+}
+SKEL_PIN="$(run_skeleton swe)"
+SKEL_UNPINNED="$(run_skeleton '')"
+check "pinned loading-snapshot extras" " · model swe" "$(printf '%s\n' "$SKEL_PIN" | jq -r '.cfg.extras')"
+check "loading snapshot marker"        "true" "$(printf '%s\n' "$SKEL_PIN" | jq -r '.loading')"
+check "unpinned loading extras empty"  "" "$(printf '%s\n' "$SKEL_UNPINNED" | jq -r '.cfg.extras')"
 
 echo "status_snapshot: gather side effects stay inside the allowed inventory"
 
@@ -142,6 +169,13 @@ check "pending stamp written"          "1" "$([ -f "$D/status_pending.ts" ] && e
 check "pending_ts is the stamp"        "$(cat "$D/status_pending.ts")" "$(jq -r '.pending_ts' "$SNAP")"
 check "merged PR fetched no feedback"  "0" "$(grep -c 'pulls/3/\|issues/3/' "$GH_LOG" || true)"
 check "feedback fetched: 3x3 open PRs" "9" "$(wc -l <"$GH_LOG" | tr -d ' ')"
+
+# pinned full-snapshot coverage comes after the one-gather side-effect counts:
+# this second gather necessarily refreshes the same caches again
+SNAP_PIN="$(mktemp)"
+PR_AGENT_MODEL=swe ./pr-agent _gather 0 >"$SNAP_PIN"
+check "pinned full-snapshot extras"    "true" "$(jq -r '.cfg.extras | contains("· model swe")' "$SNAP_PIN")"
+check "pinned full-snapshot model"     "swe" "$(jq -r '.prs[] | select(.n==2) | .model' "$SNAP_PIN")"
 
 echo "status_snapshot: layout is pure and repeatable"
 
