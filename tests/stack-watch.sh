@@ -22,7 +22,8 @@ trap 'rm -rf "$T"' EXIT
 # --- extraction ------------------------------------------------------------------------
 
 sed -n '/^RST_WT=/p
-        /^run_lock_live()/,/^}/p;/^run_lock_claim()/,/^}/p;/^run_lock_acquire()/,/^}/p;/^run_lock_release()/,/^}/p
+        /^run_lock_live()/,/^}/p;/^run_lock_claim()/,/^}/p;/^run_lock_owned()/,/^}/p;/^run_lock_break()/,/^}/p;/^run_lock_acquire()/,/^}/p;/^run_lock_release()/,/^}/p
+        /^watch_sweep_orphans()/,/^}/p
         /^restack_release_locks()/,/^}/p;/^restack_trap_cleanup()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_run()/,/^}/p
         /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
         /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p;/^chain_gate_verdict()/,/^}/p;/^stack_key()/,/^}/p
@@ -113,6 +114,56 @@ out="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SD0" bash -c '
   run_lock_release x
 ')"
 check "claimed lock owner stays live" "live" "$out"
+
+echo "stack-watch: releases never remove a re-acquired foreign lock"
+
+SD0A="$(mkh s0a)"
+out="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SD0A" bash -c '
+  . "'"$T"'/funcs.sh"
+  run_lock_acquire x
+  sleep 30 & lp=$!
+  echo "$lp" >"$STATE_DIR/locks/x/owner"
+  run_lock_release x
+  kill "$lp" 2>/dev/null || true
+  wait "$lp" 2>/dev/null || true
+  [ -d "$STATE_DIR/locks/x" ] && echo preserved
+')"
+check "foreign-owned lock preserved on release" "preserved" "$out"
+
+echo "stack-watch: racing stale-lock breakers elect one holder"
+
+SDR="$(mkh srace)"
+out="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SDR" bash -c '
+  . "'"$T"'/funcs.sh"
+  for round in 0 1 2 3 4; do
+    mkdir "$STATE_DIR/locks/race$round"; echo 999999 >"$STATE_DIR/locks/race$round/owner"
+    for racer in 0 1 2 3 4 5; do
+      ( if run_lock_acquire "race$round"; then touch "$STATE_DIR/won.$round.$racer"; sleep 1; fi ) &
+    done
+    wait
+  done
+  ls "$STATE_DIR"/won.* 2>/dev/null | wc -l | tr -d " "
+')"
+check "one winner per racing stale lock" "5" "$out"
+
+echo "stack-watch: startup sweep preserves live locks and removes stale ones"
+
+SDS="$(mkh ssweep)"
+mkdir -p "$SDS/locks/live" "$SDS/locks/dead" "$SDS/locks/fresh"
+sleep 30 & livepid=$!
+echo "$livepid" >"$SDS/locks/live/owner"
+echo 999999 >"$SDS/locks/dead/owner"
+echo "pid 1 new" >"$SDS/running/10"
+env -i PATH=/usr/bin:/bin STATE_DIR="$SDS" bash -c '
+  . "'"$T"'/funcs.sh"
+  watch_sweep_orphans
+' 2>/dev/null || true
+kill "$livepid" 2>/dev/null || true
+wait "$livepid" 2>/dev/null || true
+check "live lock survives startup sweep"    "1" "$([ -d "$SDS/locks/live" ] && echo 1 || echo 0)"
+check "dead-owner lock swept"               "0" "$([ -d "$SDS/locks/dead" ] && echo 1 || echo 0)"
+check "fresh ownerless lock survives sweep" "1" "$([ -d "$SDS/locks/fresh" ] && echo 1 || echo 0)"
+check "orphaned running marker swept"       "0" "$([ -f "$SDS/running/10" ] && echo 1 || echo 0)"
 
 echo "stack-watch: auto-off scans nothing"
 

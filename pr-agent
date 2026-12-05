@@ -406,7 +406,23 @@ run_lock_claim() { # name -> record the current process as the owner of an alrea
   sh -c 'echo $PPID' >"$l/owner" 2>/dev/null || printf '%s\n' "$$" >"$l/owner" 2>/dev/null
 }
 
-run_lock_acquire() { # name -> acquire locks/<name>, breaking an ownerless lock only after its creation window
+run_lock_owned() { # name -> 0 when locks/<name>/owner names the current shell process
+  local owner
+  owner="$(cat "$STATE_DIR/locks/$1/owner" 2>/dev/null || true)"
+  [ -n "$owner" ] || return 1
+  sh -c '[ "$PPID" = "$1" ]' sh "$owner" 2>/dev/null
+}
+
+run_lock_break() { # name -> move a stale locks/<name> aside atomically and remove it; rc 0 iff this process won the break
+  local l="$STATE_DIR/locks/$1" victim
+  victim="$STATE_DIR/locks/.stale.$1.$RANDOM.$RANDOM"
+  while [ -e "$victim" ] || [ -L "$victim" ]; do victim="$STATE_DIR/locks/.stale.$1.$RANDOM.$RANDOM"; done
+  mv "$l" "$victim" 2>/dev/null || return 1
+  rm -rf "$victim" 2>/dev/null || true
+  return 0
+}
+
+run_lock_acquire() { # name -> acquire locks/<name>, breaking dead-owner or aged ownerless locks
   local l="$STATE_DIR/locks/$1"
   if mkdir "$l" 2>/dev/null; then
     if run_lock_claim "$1"; then return 0; fi
@@ -414,16 +430,17 @@ run_lock_acquire() { # name -> acquire locks/<name>, breaking an ownerless lock 
     return 1
   fi
   run_lock_live "$1" && return 1
-  rm -f "$l/owner" 2>/dev/null || return 1
-  rmdir "$l" 2>/dev/null || return 1
-  if mkdir "$l" 2>/dev/null && run_lock_claim "$1"; then return 0; fi
+  run_lock_break "$1" || return 1
+  mkdir "$l" 2>/dev/null || return 1
+  if run_lock_claim "$1"; then return 0; fi
   rmdir "$l" 2>/dev/null || true
   return 1
 }
 
-run_lock_release() { # name -> release a lock acquired by run_lock_acquire (idempotent)
-  rm -f "$STATE_DIR/locks/$1/owner" 2>/dev/null || true
-  rmdir "$STATE_DIR/locks/$1" 2>/dev/null || true
+run_lock_release() { # name -> release a lock acquired by run_lock_acquire (idempotent; never removes a re-acquired foreign lock)
+  [ -d "$STATE_DIR/locks/$1" ] || return 0
+  run_lock_owned "$1" || return 0
+  run_lock_break "$1" || true
 }
 
 with_map_lock() { # cmd... -> run cmd while holding the map lock
@@ -2940,9 +2957,19 @@ pr_sig() { # pr -> change signature (updatedAt + head + CI + mergeability)
   jq -r --argjson n "$1" 'select(.number == $n) | "\(.updated)|\(.head)|\(.ci)|\(.mergeable)"' "$PRS_CACHE" | head -1
 }
 
+watch_sweep_orphans() { # -> clear orphaned running markers and stale locks without touching live lock owners
+  local lock name
+  for lock in "$STATE_DIR"/locks/*; do
+    [ -d "$lock" ] || continue
+    name="${lock##*/}"
+    run_lock_live "$name" || run_lock_break "$name" || true
+  done
+  rm -f "$STATE_DIR"/running/* 2>/dev/null || true
+}
+
 watch_loop() {
   cd "$(repo_dir)" 2>/dev/null || cd /   # a deleted launch dir spams getcwd errors on every job
-  rm -rf "$STATE_DIR"/locks/*/ "$STATE_DIR"/running/* 2>/dev/null || true   # drop markers orphaned by a previous dead loop
+  watch_sweep_orphans   # drop markers orphaned by a previous dead loop; live executors keep their locks
   retry_cutoff >/dev/null   # set once on first start of this version; pre-existing failures stay manual-only
   echo $$ >"$PID_FILE"
   trap 'rm -f "$PID_FILE" "$STATE_DIR/cycle_active"; exit 0' TERM INT
@@ -3451,7 +3478,7 @@ cmd_run() { # N [--force]
   need_real_pr "${1:-}"; local force=''
   [ "${2:-}" = "--force" ] && force=1
   refresh_prs 0 || die "can't reach GitHub"
-  [ -d "$STATE_DIR/locks/$1" ] && die "PR #$1 is already being processed"
+  run_lock_live "$1" && die "PR #$1 is already being processed"
   check_pr "$1" "" "$force" manual
   if [ -e "$STATE_DIR/logs/$1/latest.log" ] && [ "$(map_get "$1" last_run_at)" -ge $(( $(date +%s) - 5 )) ] 2>/dev/null; then
     echo; echo "── agent output ──"; cat "$STATE_DIR/logs/$1/latest.log"
@@ -3461,7 +3488,7 @@ cmd_run() { # N [--force]
 cmd_tell() { # N message... -> send an owner instruction to the PR's session in the background
   need_real_pr "${1:-}"; local pr="$1"; shift
   [ $# -gt 0 ] || die "usage: pr-agent tell N \"message\""
-  [ -d "$STATE_DIR/locks/$pr" ] && die "agent is busy on PR #$pr — try again when it finishes"
+  run_lock_live "$pr" && die "agent is busy on PR #$pr — try again when it finishes"
   refresh_prs 60 || true
   local pf="$STATE_DIR/feedback/$pr.tell.md"
   cat >"$pf" <<EOF
@@ -3568,8 +3595,7 @@ cmd_gc() { # [--yes] -> remove worktrees/branches/state for merged & closed PRs 
       echo "#$pr (not a pull request):"
       echo "  forget session/state"
       if [ -n "$yes" ]; then
-        rm -f "$STATE_DIR/locks/$pr/owner" 2>/dev/null || true
-        rmdir "$STATE_DIR/locks/$pr" 2>/dev/null || true   # stale orphan — a live owner was skipped above
+        [ ! -d "$STATE_DIR/locks/$pr" ] || run_lock_break "$pr" || true   # stale orphan — a live owner was skipped above
         forget_pr "$pr"
       fi
       continue
@@ -4450,7 +4476,7 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
       read -r apid started _ <"$marker"
       if kill -0 "$apid" 2>/dev/null; then agent=working; astarted="${started:-0}"
       else agent=interrupted; fi
-    elif [ -d "$STATE_DIR/locks/$num" ]; then agent=reading; fi
+    elif run_lock_live "$num"; then agent=reading; fi
     skip="$(skip_reason "$num")"
     lrun="$(last_run_epoch "$num")"
     jq -nc --argjson n "$num" --argjson info "$info" --arg pending "${pending:-0}" \

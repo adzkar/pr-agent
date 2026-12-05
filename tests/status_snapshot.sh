@@ -179,6 +179,21 @@ PR_AGENT_MODEL=swe ./pr-agent _gather 0 >"$SNAP_PIN"
 check "pinned full-snapshot extras"    "true" "$(jq -r '.cfg.extras | contains("· model swe")' "$SNAP_PIN")"
 check "pinned full-snapshot model"     "swe" "$(jq -r '.prs[] | select(.n==2) | .model' "$SNAP_PIN")"
 
+echo "status_snapshot: lock liveness gates the reading marker"
+
+mkdir -p "$D/locks/1" "$D/locks/2"
+echo 999999 >"$D/locks/1/owner"
+sleep 30 & live_lock_pid=$!
+echo "$live_lock_pid" >"$D/locks/2/owner"
+SNAP_LOCKS="$(mktemp)"
+./pr-agent _gather 0 >"$SNAP_LOCKS"
+kill "$live_lock_pid" 2>/dev/null || true
+wait "$live_lock_pid" 2>/dev/null || true
+check "dead-owner lock not reading"    "" "$(jq -r '.prs[] | select(.n==1) | .agent' "$SNAP_LOCKS")"
+check "live-owner lock reads"          "reading" "$(jq -r '.prs[] | select(.n==2) | .agent' "$SNAP_LOCKS")"
+rm -f "$D/locks/1/owner" "$D/locks/2/owner"
+rmdir "$D/locks/1" "$D/locks/2" 2>/dev/null || true
+
 echo "status_snapshot: layout is pure and repeatable"
 
 check "layout rc"                      "0" "$(./pr-agent _layout "$SNAP" 100 >/dev/null 2>&1; echo $?)"
