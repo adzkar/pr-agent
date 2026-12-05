@@ -56,6 +56,9 @@
 #   PR_AGENT_INTERVAL     Poll seconds (default 120)
 #   PR_AGENT_MODE         devin --permission-mode (default dangerous)
 #   PR_AGENT_SANDBOX      1 = pass --sandbox to devin (default 0)
+#   PR_AGENT_MODEL        devin --model for every agent invocation (default empty:
+#                         pass no flag). The pin applies to every later run,
+#                         including resumes of pre-existing sessions
 #   PR_AGENT_AUTHOR       Comma list; only react to these logins (default: anyone but you)
 #   PR_AGENT_BOTS         Comma list of [bot] logins to react to — or 'none' to
 #                         explicitly disable bot feedback (default: unset);
@@ -189,7 +192,7 @@ mkdir -p "$STATE_DIR"/{locks,running,seen,feedback,logs}
 
 SETTING_NOTES=''   # "NAME:src" entries for rejected invalid numeric values — reported by config, source files untouched
 
-SETTINGS="INTERVAL PERM_MODE SANDBOX AUTHOR_FILTER PR_AUTHOR_FILTER BOTS TRIGGER MAX_FAILS MAX_ROUNDS STOP_ON_APPROVE CONCURRENCY CI_TRIGGER CONFLICT_TRIGGER NOTIFY RETRY RETRY_MAX RETRY_RE RETRY_MSG SKIP_RE BOT_STATUS_RE SETUP_CMD MAIN_SYNC TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES UPDATE_CHECK UPDATE_CHECK_EVERY STACK_STYLE STACK_MERGE"
+SETTINGS="INTERVAL PERM_MODE SANDBOX MODEL AUTHOR_FILTER PR_AUTHOR_FILTER BOTS TRIGGER MAX_FAILS MAX_ROUNDS STOP_ON_APPROVE CONCURRENCY CI_TRIGGER CONFLICT_TRIGGER NOTIFY RETRY RETRY_MAX RETRY_RE RETRY_MSG SKIP_RE BOT_STATUS_RE SETUP_CMD MAIN_SYNC TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES UPDATE_CHECK UPDATE_CHECK_EVERY STACK_STYLE STACK_MERGE"
 
 DISPLAY_SETTINGS="TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES"   # keys whose provenance persists via CFG_SRC_* markers — the only keys a marker may demote
 
@@ -281,6 +284,7 @@ load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE
   resolve_str  INTERVAL PR_AGENT_INTERVAL 120;              INTERVAL=$RES;        SRC_INTERVAL=$RES_SRC
   resolve_str  PERM_MODE PR_AGENT_MODE dangerous;           PERM_MODE=$RES;       SRC_PERM_MODE=$RES_SRC
   resolve_str  SANDBOX PR_AGENT_SANDBOX 0;                  SANDBOX=$RES;         SRC_SANDBOX=$RES_SRC
+  resolve_str  MODEL PR_AGENT_MODEL '';                     MODEL=$RES;           SRC_MODEL=$RES_SRC
   resolve_str  AUTHOR_FILTER PR_AGENT_AUTHOR '';            AUTHOR_FILTER=$RES;   SRC_AUTHOR_FILTER=$RES_SRC
   resolve_str  PR_AUTHOR_FILTER PR_AGENT_PR_AUTHOR @me;     PR_AUTHOR_FILTER=$RES; SRC_PR_AUTHOR_FILTER=$RES_SRC
   resolve_str  BOTS PR_AGENT_BOTS '';                       BOTS=$RES;            SRC_BOTS=$RES_SRC
@@ -314,7 +318,6 @@ load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE
 
 load_settings
 FULL_CHECK_EVERY=10   # cycles; forces a full feedback fetch even if nothing looks changed
-
 
 save_config() { # -> snapshot user-chosen settings to $STATE_DIR/config (v2): only env|saved provenance is written — resolver defaults stay unpinned so they can vary (mode-defaults, upgraded defaults); foreign lines preserved
   local tmp k re
@@ -2677,6 +2680,7 @@ EOF
 
 devin_flags() { # -> common devin CLI flags
   printf '%s\n' --permission-mode "$PERM_MODE"
+  if [ -n "$MODEL" ]; then printf '%s\n' --model "$MODEL"; fi
   if [ "$SANDBOX" = "1" ]; then printf '%s\n' --sandbox; fi
 }
 
@@ -2854,8 +2858,9 @@ watch_loop() {
   retry_cutoff >/dev/null   # set once on first start of this version; pre-existing failures stay manual-only
   echo $$ >"$PID_FILE"
   trap 'rm -f "$PID_FILE" "$STATE_DIR/cycle_active"; exit 0' TERM INT
-  log "watcher started (repo=$(repo), every ${INTERVAL}s, mode=$PERM_MODE, concurrency=$CONCURRENCY)"
-  local cycle=0 pr reason sig gh_down=0 rc
+  local cycle=0 pr reason sig gh_down=0 rc model_note=''
+  [ -n "$MODEL" ] && model_note=", model=$MODEL"
+  log "watcher started (repo=$(repo), every ${INTERVAL}s, mode=$PERM_MODE$model_note, concurrency=$CONCURRENCY)"
   while true; do
     cd "$(repo_dir)" 2>/dev/null || cd /   # keep cwd valid — repo_dir itself may be deleted mid-run
     touch "$STATE_DIR/cycle_active"

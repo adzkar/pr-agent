@@ -61,7 +61,7 @@ cat >"$T/save.sh" <<EOF
 set -euo pipefail
 STATE_DIR="\$1"
 SETTING_NOTES='' RES='' RES_SRC=''
-SETTINGS='INTERVAL TABLE_ROWS TITLE_LINES'
+SETTINGS='INTERVAL TABLE_ROWS TITLE_LINES MODEL'
 DISPLAY_SETTINGS='TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES'
 . "$T/funcs.sh"
 load_settings
@@ -149,6 +149,20 @@ CFG_AUTHOR_FILTER=carol')"
 want='TABLE_ROWS=0(default)|ACTIVITY_LINES=6(default)|TITLE_W=0(default)|TITLE_LINES=3(default)|AUTHOR_FILTER=carol(saved)|SKIP_RE=wip(saved)|NOTES='
 eq "string keys" "$("$T/run.sh" "$d" $KEYS | paste -sd'|' -)" "$want"
 
+echo "== MODEL setting: string precedence, empty default =="
+d="$(cfg modelfresh '')"; rm "$d/config"
+eq "model default empty" "$("$T/run.sh" "$d" MODEL | grep '^MODEL=')" 'MODEL=∅(default)'
+d="$(cfg modelsaved 'CFG_MODEL=swe-2-1-max')"
+eq "saved model provenance" "$("$T/run.sh" "$d" MODEL | grep '^MODEL=')" 'MODEL=swe-2-1-max(saved)'
+eq "env model beats saved" "$(PR_AGENT_MODEL=opus "$T/run.sh" "$d" MODEL | grep '^MODEL=')" 'MODEL=opus(env)'
+eq "empty env model falls through" "$(PR_AGENT_MODEL='' "$T/run.sh" "$d" MODEL | grep '^MODEL=')" 'MODEL=swe-2-1-max(saved)'
+d="$(cfg modelmarker 'CFG_MODEL=swe-2-1-max
+CFG_SRC_MODEL=default')"
+eq "model marker inert" "$("$T/run.sh" "$d" MODEL | grep '^MODEL=')" 'MODEL=swe-2-1-max(saved)'
+d="$(cfg modelempty 'CFG_MODEL=')"
+eq "empty saved model is default" "$("$T/run.sh" "$d" MODEL | grep '^MODEL=')" 'MODEL=∅(default)'
+eq "empty env model is unset" "$(PR_AGENT_MODEL='' "$T/run.sh" "$d" MODEL | grep '^MODEL=')" 'MODEL=∅(default)'
+
 echo "== mode defaults: fresh view =="
 d="$(cfg modew '')"; rm "$d/config"
 eq "watch default uncapped" "$("$T/mode.sh" "$d" watch)"  'TITLE_LINES=0(mode-default)'
@@ -195,6 +209,11 @@ has "v2 header"                "$O" '# pr-agent config v2'
 eq  "defaults stay unpinned"   "$(printf '%s\n' "$O" | grep -c '^CFG_' || true)" '0'
 eq  "mode-default unpinned"    "$("$T/save.sh" "$d" watch | grep -c '^CFG_' || true)" '0'
 eq  "env pinned"               "$(PR_AGENT_TITLE_LINES=7 "$T/save.sh" "$d" | grep '^CFG_')" 'CFG_TITLE_LINES=7'
+eq  "env model pinned"          "$(PR_AGENT_MODEL=opus "$T/save.sh" "$d" | grep '^CFG_MODEL=')" 'CFG_MODEL=opus'
+d="$(cfg savemodelempty '')"; rm "$d/config"
+eq  "empty model env unpinned"  "$(PR_AGENT_MODEL='' "$T/save.sh" "$d" | grep -c '^CFG_MODEL=' || true)" '0'
+d="$(cfg savemodel 'CFG_MODEL=swe-2-1-max')"
+eq  "saved model pinned"        "$("$T/save.sh" "$d" | grep '^CFG_MODEL=')" 'CFG_MODEL=swe-2-1-max'
 d="$(cfg savelc '')"; rm "$d/config"
 "$T/save.sh" "$d" >/dev/null   # a fresh `on` writes no display keys…
 eq "watch cap after fresh on"  "$("$T/mode.sh" "$d" watch)" 'TITLE_LINES=0(mode-default)'   # …so -w still gets its mode default

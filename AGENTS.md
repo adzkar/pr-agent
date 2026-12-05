@@ -32,6 +32,7 @@
 | `tests/author_match.sh` | Extracted-function fixtures for case-insensitive author/login matching (jq only) |
 | `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
 | `tests/display-settings.sh` | Extracted-function fixtures for the settings resolver — precedence, `SRC_*` provenance, invalid-input notes (bash only) |
+| `tests/devin-flags.sh` | Extracted-function fixtures for `devin_flags` — exact permission/model/sandbox emission ordering, the deliberate whitespace word-splitting failure mode, and fresh/resume `run_agent` argv shapes with a stubbed `devin` (bash only) |
 | `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, layout purity, incomplete-snapshot rejection, concurrent gathers |
 | `tests/status_grid.sh` | Handcrafted-snapshot fixtures driving `_layout` — logical-grid geometry (measured columns, TITLE allocation, optional LAST RUN/SESSION, pinned `TITLE_W`), bounded projection + `hoff`, blank-cell continuations, unicode/ANSI cells, compact tiny-terminal state |
 | `tests/status_nav.sh` | Extracted-function fixtures for the `-w` machinery — the `status_key` byte→key decoder (CSI/SS3, partial sequences, unknown-final requeue), `key_nav` clamps, `status_anchor` re-anchoring across rebuilds/evictions/resizes, `status_meta` geometry + record anchors |
@@ -73,6 +74,7 @@ drives the `release` state machine and `cmd_update` end-to-end with a
 stubbed `gh`; `tests/update-check.sh` extracts the update-check functions
 from `pr-agent` and exercises the stamp/throttle edge cases; `display-settings.sh`
 extracts the settings resolver and checks precedence/provenance/invalid inputs;
+`tests/devin-flags.sh` extracts `devin_flags` and checks exact flag emission;
 `tests/status_snapshot.sh` drives `_gather`/`_layout` over a scratch state dir
 and checks the snapshot contract + layout purity; `tests/status_grid.sh` drives
 `_layout` over handcrafted snapshots and checks grid geometry + projection;
@@ -101,6 +103,7 @@ tests/review_verdict.sh                # .review verdict derivation fixtures (no
 tests/author_match.sh                  # author/login matching fixtures (no gh)
 tests/title_wrap.sh                    # TITLE-cell wrap fixtures (no gh)
 tests/display-settings.sh              # settings precedence/provenance fixtures (no gh)
+tests/devin-flags.sh                   # devin_flags emission fixtures (no gh/devin)
 tests/status_snapshot.sh               # gather/snapshot/layout fixtures (stubbed gh)
 tests/status_grid.sh                   # grid geometry + projection fixtures (handcrafted snapshots)
 tests/status_nav.sh                    # -w decoder/nav-clamp/anchor fixtures (extracted functions)
