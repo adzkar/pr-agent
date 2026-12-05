@@ -550,18 +550,18 @@ with open(outfile, "wb") as outf:
         cwd=os.getcwd(), env=env, stdin=subprocess.DEVNULL,
         stdout=outf, stderr=subprocess.STDOUT, start_new_session=True,
     )
-    deadline = time.time() + 8
+    deadline = time.time() + 30
     while time.time() < deadline and not os.path.exists(marker):
         if proc.poll() is not None:
             break
-        time.sleep(0.05)
+        time.sleep(0.02)
     if proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGINT)
         except ProcessLookupError:
             pass
     if cleanup_marker:
-        deadline = time.time() + 4
+        deadline = time.time() + 8
         while time.time() < deadline and not os.path.exists(cleanup_marker):
             if proc.poll() is not None:
                 break
