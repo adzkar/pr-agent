@@ -20,7 +20,7 @@
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
 | `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, pinned-head auto-merge polling/fallback, capability/refusal parking and backoff, topology persistence + in-flight/`merge_refused` resumes including external completion, sequential style, cascade verification/strays, executor-lock coverage/contention |
-| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, serialized stale-lock recovery under racing breakers/externally held mutexes, ownership-checked releases, failed-adoption handoff rollback, live-lock/live-agent startup sweeps with `.stale.*` cleanup, empty-marker-tolerant sweep/`kill_agents` cleanup, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
+| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, serialized stale-lock recovery under racing breakers/externally held mutexes, ownership-checked releases, failed-adoption handoff rollback, live-lock/live-agent startup sweeps with `.stale.*` cleanup, empty-marker-tolerant sweep/`kill_agents` cleanup, aged marker-publish temp-residue cleanup, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
@@ -327,7 +327,9 @@ the intent.
   `write_running_marker`'s temp+`mv` path so sweeps/status never observe a
   partially written marker. Readers must guard `read` failures (`|| apid=''` or
   equivalent): an empty/crash-torn marker is cleanup or `interrupted`
-  evidence, never a fatal `set -e` error.
+  evidence, never a fatal `set -e` error. Aged `.tmp.*` publish residue is
+  swept only after the conservative freshness window so an in-flight rename
+  is never pulled from under its writer.
 - **`prs_extra.jsonl` is display-only.** It holds last-known PR objects for
   tracked PRs that aged out of `prs.jsonl`'s `--limit 100` window (backfilled
   once each by `backfill_prs` — merges serialized under `prs.lock` and
