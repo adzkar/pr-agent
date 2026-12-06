@@ -83,16 +83,30 @@ reset_state() {
   rm -f "$GH_STUB_LOG"
 }
 
-run_init() { # args... -> rc/out/err with fresh state, noninteractive stdin, from inside the scratch repo
-  reset_state
+run_init_in_state() { # args... -> rc/out/err with current state, noninteractive stdin, from inside the scratch repo
   rc=0
   out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" "$P" init "$@" </dev/null 2>&1)" || rc=$?
 }
 
-run_init_env() { # env-assignments/command args... -> same, for PR_AGENT_MODEL matrix entries
+run_init() { # args... -> rc/out/err with fresh state, noninteractive stdin, from inside the scratch repo
   reset_state
+  run_init_in_state "$@"
+}
+
+run_init_env_in_state() { # env-assignments/command args... -> same with current state, for PR_AGENT_MODEL matrix entries
   rc=0
   out="$(cd "$R" && env PR_AGENT_STATE_DIR="$S" HOME="$H" "$@" </dev/null 2>&1)" || rc=$?
+}
+
+run_init_env() { # env-assignments/command args... -> same with fresh state
+  reset_state
+  run_init_env_in_state "$@"
+}
+
+seed_config_unterminated() { # -> current repo config with managed keys plus an unterminated foreign tail; byte copy in $H/before-config
+  mkdir -p "$D"
+  printf '# pr-agent config v2\nCFG_BOTS=none\nCFG_MODEL=old-pin\n# trailing foreign' >"$D/config"
+  cp "$D/config" "$H/before-config"
 }
 
 echo "init: positional arguments save CFG_BOTS, nothing else"
@@ -183,11 +197,25 @@ check "invalid model with valid bots dies" 1 "$rc"
 if [ -e "$D/config" ]; then echo " FAIL partial config written for invalid model"; fail=1
 else echo "  ok   invalid combined input writes zero keys"; fi
 
+reset_state
+seed_config_unterminated
+run_init_in_state 'averrooes[bot]' --model 'bad model!!'
+check "invalid combined input with pre-existing config dies" 1 "$rc"
+if cmp -s "$D/config" "$H/before-config"; then echo "  ok   invalid combined input leaves pre-existing config byte-identical"
+else echo " FAIL invalid combined input rewrote pre-existing config"; fail=1; fi
+
 run_init_env DEVIN_STUB_UNKNOWN=bogus "$P" init --model bogus
 check "devin-unknown model dies" 1 "$rc"
 case "$out" in *"Unknown model"*|*"unknown"*) echo "  ok   probe rejection explains the model" ;; *) echo " FAIL no rejection message: $out"; fail=1 ;; esac
 if [ -e "$D/config" ]; then echo " FAIL config written for devin-unknown model"; fail=1
 else echo "  ok   devin-unknown writes nothing"; fi
+
+reset_state
+seed_config_unterminated
+run_init_env_in_state DEVIN_STUB_UNKNOWN=bogus "$P" init 'averrooes[bot]' --model bogus
+check "devin-unknown combined input with pre-existing config dies" 1 "$rc"
+if cmp -s "$D/config" "$H/before-config"; then echo "  ok   devin-unknown leaves pre-existing config byte-identical"
+else echo " FAIL devin-unknown rewrote pre-existing config"; fail=1; fi
 
 echo "init: inherit deletes the pin and warns about the runtime keyword"
 

@@ -57,6 +57,49 @@ grep -q '^CFG_FUTURE=sparkles$' "$S/config" && ok "unknown CFG_* key preserved" 
 grep -q '^CFG_INTERVAL=300$' "$S/config" && ok "unrelated managed key preserved" || bad "managed key" "stripped"
 grep -q '^# pr-agent config v2$' "$S/config" && ok "existing v2 header preserved" || bad "header" "stripped"
 
+echo "== unterminated final-line byte preservation =="
+
+S="$(newstate)"
+printf '# pr-agent config v2\nCFG_BOTS=old\\[bot\\]\nCFG_INTERVAL=300\n# trailing foreign' >"$S/config"
+"$T/run.sh" "$S" BOTS 'new[bot]'
+{
+  printf '# pr-agent config v2\nCFG_INTERVAL=300\n'
+  printf 'CFG_BOTS=new\\[bot\\]\n'
+  printf '# trailing foreign'
+} >"$T/expected-rewrite-unterminated"
+cmp -s "$S/config" "$T/expected-rewrite-unterminated" && ok "rewrite preserves unterminated foreign bytes" \
+  || bad "rewrite unterminated foreign bytes" "$(od -An -t x1 "$S/config")"
+
+S="$(newstate)"
+printf 'CFG_INTERVAL=300\nCFG_BOTS=old\\[bot\\]' >"$S/config"
+"$T/run.sh" "$S" BOTS 'final[bot]'
+printf 'CFG_INTERVAL=300\nCFG_BOTS=final\\[bot\\]\n' >"$T/expected-key-tail"
+cmp -s "$S/config" "$T/expected-key-tail" && ok "unterminated matching tail is replaced" \
+  || bad "unterminated matching tail" "$(od -An -t x1 "$S/config")"
+
+echo "== non-UTF-8 foreign bytes under a UTF-8 locale =="
+
+S="$(newstate)"
+printf '# pr-agent config v2\n# caf\351 foreign\nCFG_BOTS=old\\[bot\\]\nCFG_INTERVAL=300\n' >"$S/config"
+LC_ALL=en_US.UTF-8 "$T/run.sh" "$S" BOTS 'new[bot]'
+{
+  printf '# pr-agent config v2\n# caf\351 foreign\nCFG_INTERVAL=300\n'
+  printf 'CFG_BOTS=new\\[bot\\]\n'
+} >"$T/expected-rewrite-nonutf8"
+cmp -s "$S/config" "$T/expected-rewrite-nonutf8" && ok "rewrite preserves non-UTF-8 foreign bytes" \
+  || bad "rewrite non-UTF-8 foreign bytes" "$(od -An -t x1 "$S/config")"
+
+S="$(newstate)"
+printf '# pr-agent config v2\nCFG_BOTS=old\\[bot\\]\nCFG_INTERVAL=300\n# caf\351 foreign' >"$S/config"
+LC_ALL=en_US.UTF-8 "$T/run.sh" "$S" BOTS 'new[bot]'
+{
+  printf '# pr-agent config v2\nCFG_INTERVAL=300\n'
+  printf 'CFG_BOTS=new\\[bot\\]\n'
+  printf '# caf\351 foreign'
+} >"$T/expected-rewrite-nonutf8-tail"
+cmp -s "$S/config" "$T/expected-rewrite-nonutf8-tail" && ok "rewrite preserves non-UTF-8 foreign tail bytes" \
+  || bad "rewrite non-UTF-8 foreign tail bytes" "$(od -An -t x1 "$S/config")"
+
 echo "== duplicate collapse =="
 
 S="$(newstate)"
@@ -97,7 +140,8 @@ printf 'CFG_BOTS=keep[bot]\n' >"$S/config"
 before="$(cat "$S/config")"
 rc=0; err="$("$T/run.sh" "$S" BOTS '' 2>&1)" || rc=$?
 [ "$rc" -eq 2 ] && ok "empty VALUE rejected rc 2" || bad "empty VALUE rc" "$rc"
-[ -n "$err" ] && ok "empty VALUE stderr reason" || bad "empty VALUE stderr" "silent"
+want_err='save_config_value: empty VALUE for CFG_BOTS — empty values are not writable'
+[ "$err" = "$want_err" ] && ok "empty VALUE generalized misuse message" || bad "empty VALUE misuse message" "want '$want_err' got '$err'"
 [ "$(cat "$S/config")" = "$before" ] && ok "config untouched after misuse" || bad "misuse preservation" "rewritten"
 
 rc=0; "$T/run.sh" "$S" 'BAD-NAME' 'x[bot]' 2>/dev/null || rc=$?

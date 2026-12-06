@@ -114,6 +114,20 @@ grep -q '^# pr-agent config v2$' "$S/config" && ok "config header preserved" || 
   || bad "staging leftovers" "$(ls "$S")"
 
 S="$(newstate)"
+printf '# pr-agent config v2\nCFG_MODEL=old-pin\nCFG_INTERVAL=300\n# trailing foreign' >"$S/config"
+"$T/run-del" "$S" MODEL
+printf '# pr-agent config v2\nCFG_INTERVAL=300\n# trailing foreign' >"$T/expected-del-unterminated"
+cmp -s "$S/config" "$T/expected-del-unterminated" && ok "deletion preserves unterminated foreign bytes" \
+  || bad "deletion unterminated foreign bytes" "$(od -An -t x1 "$S/config")"
+
+S="$(newstate)"
+printf '# pr-agent config v2\n# caf\351 foreign\nCFG_MODEL=old-pin\nCFG_INTERVAL=300\n' >"$S/config"
+LC_ALL=en_US.UTF-8 "$T/run-del" "$S" MODEL
+printf '# pr-agent config v2\n# caf\351 foreign\nCFG_INTERVAL=300\n' >"$T/expected-del-nonutf8"
+cmp -s "$S/config" "$T/expected-del-nonutf8" && ok "deletion preserves non-UTF-8 foreign bytes" \
+  || bad "deletion non-UTF-8 foreign bytes" "$(od -An -t x1 "$S/config")"
+
+S="$(newstate)"
 printf 'CFG_INTERVAL=600\n# legacy note\n' >"$S/config"
 cp "$S/config" "$T/before-absent"
 "$T/run-del" "$S" MODEL

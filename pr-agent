@@ -3331,19 +3331,32 @@ save_config_value() { # NAME VALUE -> atomically replace CFG_<NAME>= in $STATE_D
                       # anchored strip (foreign lines byte-preserved, duplicates collapse),
                       # missing config created with the v2 header, legacy headerless configs
                       # never modernized. rc 2 + stderr on misuse (bad NAME, empty VALUE —
-                      # empty values are not writable; delete the key instead)
-  local n="$1" v="$2" cfg="$STATE_DIR/config" tmp
+                      # empty values are not writable; delete the key instead). An unterminated
+                      # trailing foreign fragment is re-emitted after the replacement line so
+                      # appending can neither concatenate with it nor newline-normalize it
+  local n="$1" v="$2" cfg="$STATE_DIR/config" tmp last foreign_tail=0
   [[ "$n" =~ ^[A-Z0-9_]+$ ]] || { echo "save_config_value: bad NAME '$n'" >&2; return 2; }
   [ -n "$v" ] || { echo "save_config_value: empty VALUE for CFG_$n — empty values are not writable" >&2; return 2; }
-  mkdir -p "$STATE_DIR"
-  tmp="$(mktemp "$STATE_DIR/config.XXXXXX")"
+  mkdir -p "$STATE_DIR" || return 1
+  tmp="$(mktemp "$STATE_DIR/config.XXXXXX")" || return 1
   if [ -f "$cfg" ]; then
-    { grep -vE "^CFG_$n=" "$cfg" || true; } >"$tmp"
+    if [ -s "$cfg" ] && [ "$(tail -c 1 "$cfg" | wc -l | tr -d ' ')" = "0" ]; then
+      last="$(tail -n 1 "$cfg")" || { rm -f "$tmp"; return 1; }
+      case "$last" in "CFG_$n="*) ;; *) foreign_tail=1 ;; esac
+    fi
+    if [ "$foreign_tail" -eq 1 ]; then
+      LC_ALL=C sed -E -e "/^CFG_$n=/d" -e '$d' "$cfg" >"$tmp" &&
+        printf 'CFG_%s=%q\n' "$n" "$v" >>"$tmp" &&
+        tail -n 1 "$cfg" >>"$tmp" || { rm -f "$tmp"; return 1; }
+    else
+      LC_ALL=C sed -E "/^CFG_$n=/d" "$cfg" >"$tmp" &&
+        printf 'CFG_%s=%q\n' "$n" "$v" >>"$tmp" || { rm -f "$tmp"; return 1; }
+    fi
   else
-    echo '# pr-agent config v2' >"$tmp"
+    echo '# pr-agent config v2' >"$tmp" &&
+      printf 'CFG_%s=%q\n' "$n" "$v" >>"$tmp" || { rm -f "$tmp"; return 1; }
   fi
-  printf 'CFG_%s=%q\n' "$n" "$v" >>"$tmp"
-  mv -f "$tmp" "$cfg"
+  mv -f "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
 }
 
 del_config_value() { # NAME -> atomically delete every anchored CFG_<NAME>= line from
@@ -3354,9 +3367,9 @@ del_config_value() { # NAME -> atomically delete every anchored CFG_<NAME>= line
   [[ "$n" =~ ^[A-Z0-9_]+$ ]] || { echo "del_config_value: bad NAME '$n'" >&2; return 2; }
   [ -f "$cfg" ] || return 0
   grep -qE "^CFG_$n=" "$cfg" || return 0
-  tmp="$(mktemp "$STATE_DIR/config.XXXXXX")"
-  { grep -vE "^CFG_$n=" "$cfg" || true; } >"$tmp"
-  mv -f "$tmp" "$cfg"
+  tmp="$(mktemp "$STATE_DIR/config.XXXXXX")" || return 1
+  LC_ALL=C sed -E "/^CFG_$n=/d" "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
 }
 
 INIT_TEMPS=()

@@ -247,6 +247,13 @@ the intent.
   per-codepoint — `wrap` pins `local LC_ALL=en_US.UTF-8` so its own
   index/length math always matches `wcs[]`. Any function that mixes bash
   string ops with cell_ops codepoint indexing needs the same pin.
+- **Byte-preserving text filters must pin the C locale.** BSD `sed` parses
+  input under the ambient locale even when the regex is ASCII: under
+  `LC_ALL=en_US.UTF-8`, a foreign non-UTF-8 byte makes it die with `RE error:
+  illegal byte sequence`, while `LC_ALL=C` treats the file as bytes. Prefix
+  targeted filtering invocations (`LC_ALL=C sed …`) rather than changing the
+  caller's whole locale. Reference implementation: `save_config_value` /
+  `del_config_value`; fixtures: `tests/init-config.sh`, `tests/model-init.sh`.
 - **Never pass newline-joined strings into `awk -v`.** BSD awk rejects
   newline-containing `-v` assignments outright (`newline in string`, rc 2),
   so a two-row `jq -r` result can kill the caller under `set -e` when the
