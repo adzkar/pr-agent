@@ -208,12 +208,15 @@ echo 999999 >"$SDS/locks/dead/owner"
 echo 999999 >"$SDS/locks/.stale.dead.1/owner"
 echo "pid 1 new" >"$SDS/running/10"
 echo "$livepid 1 new" >"$SDS/running/11"
+: >"$SDS/running/12"
+sweep_rc=0
 env -i PATH=/usr/bin:/bin STATE_DIR="$SDS" bash -c '
   . "'"$T"'/funcs.sh"
   watch_sweep_orphans
-' 2>/dev/null || true
+' 2>/dev/null || sweep_rc=$?
 kill "$livepid" 2>/dev/null || true
 wait "$livepid" 2>/dev/null || true
+check "startup sweep completes"             "0" "$sweep_rc"
 check "live lock survives startup sweep"    "1" "$([ -d "$SDS/locks/live" ] && echo 1 || echo 0)"
 check "dead-owner lock swept"               "0" "$([ -d "$SDS/locks/dead" ] && echo 1 || echo 0)"
 check "fresh ownerless lock survives sweep" "1" "$([ -d "$SDS/locks/fresh" ] && echo 1 || echo 0)"
@@ -221,6 +224,7 @@ check "dead stale-break victim swept"       "0" "$([ -d "$SDS/locks/.stale.dead.
 check "live-owner stale-break victim swept" "0" "$([ -d "$SDS/locks/.stale.live.1" ] && echo 1 || echo 0)"
 check "orphaned running marker swept"       "0" "$([ -f "$SDS/running/10" ] && echo 1 || echo 0)"
 check "live running marker preserved"       "1" "$([ -f "$SDS/running/11" ] && echo 1 || echo 0)"
+check "empty running marker swept"          "0" "$([ -f "$SDS/running/12" ] && echo 1 || echo 0)"
 
 echo "stack-watch: auto-off scans nothing"
 

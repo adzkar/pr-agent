@@ -3027,7 +3027,7 @@ watch_sweep_orphans() { # -> clear dead running markers, stale locks, and stale-
   done
   for marker in "$STATE_DIR"/running/*; do
     [ -f "$marker" ] || continue
-    read -r apid _ <"$marker"
+    read -r apid _ <"$marker" || apid=''
     [ -n "$apid" ] && kill -0 "$apid" 2>/dev/null && continue
     rm -f "$marker" 2>/dev/null || true
   done
