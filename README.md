@@ -282,7 +282,8 @@ invocation only.
 
 `PR_AGENT_MODEL` is passed as `--model` on every Devin invocation,
 including resumes, so saving it later also applies to the next run of a
-session created before the pin — no session reset or migration is needed.
+session created before the pin — no session reset or migration is needed
+(a running watcher picks it up after restart).
 Leaving it empty preserves the Devin CLI's own resolution. Identifiers are
 passed verbatim — short aliases can float, and reasoning suffixes such as
 `-high` are part of the identifier. Unpinned sessions inherit Devin's own
