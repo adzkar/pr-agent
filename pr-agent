@@ -4783,11 +4783,11 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   if [ "$t" = "all" ] || [ -z "$t" ]; then watch_lbl="$(scope_label)"; else watch_lbl="$(hash_list "$t")"; fi
   if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$EBOTS" ] && reacts+=" + $EBOTS"; fi
   [ "$SANDBOX" = "1" ] && extras+=" · sandbox"
-  [ -n "$MODEL" ] && model_pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
-  [ -n "$model_pin" ] && extras+=" · model $model_pin"
   [ "$CI_TRIGGER" = "1" ] && extras+=" · CI"
   [ "$CONFLICT_TRIGGER" = "1" ] && extras+=" · conflicts"
   [ "$MAIN_SYNC" = "1" ] && extras+=" · main-sync"
+  [ -n "$MODEL" ] && model_pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
+  [ -n "$model_pin" ] && extras+=" · model $model_pin"
   [ -f "$STATE_DIR/gh_error" ] && gh_err=1
   upd="$(pending_update_version || true)"
 
@@ -4878,11 +4878,11 @@ status_skeleton() { # -> the "loading" snapshot: live watcher/cfg reads, empty
   if [ "$t" = "all" ] || [ -z "$t" ]; then watch_lbl="$(scope_label)"; else watch_lbl="$(hash_list "$t")"; fi
   if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$EBOTS" ] && reacts+=" + $EBOTS"; fi
   [ "$SANDBOX" = "1" ] && extras+=" · sandbox"
-  [ -n "$MODEL" ] && model_pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
-  [ -n "$model_pin" ] && extras+=" · model $model_pin"
   [ "$CI_TRIGGER" = "1" ] && extras+=" · CI"
   [ "$CONFLICT_TRIGGER" = "1" ] && extras+=" · conflicts"
   [ "$MAIN_SYNC" = "1" ] && extras+=" · main-sync"
+  [ -n "$MODEL" ] && model_pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
+  [ -n "$model_pin" ] && extras+=" · model $model_pin"
   [ -f "$STATE_DIR/gh_error" ] && gh_err=1
   upd="$(pending_update_version || true)"
   jq -n --argjson now "$now" --arg repo "$(repo)" --arg update "$upd" \

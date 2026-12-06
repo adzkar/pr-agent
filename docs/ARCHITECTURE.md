@@ -303,10 +303,13 @@ The table is a **logical grid** built at its own width, then emitted whole
 that noninteractive output so nothing is unreachable) or **projected** into
 the bounded `-w` viewport. Cells reserve one space on both sides
 (`␣content␣│`); core columns are `PR | TITLE | REVIEW | AGENT STATE | ROUNDS |
-MODEL` (`MODEL` shows the session's selected model/router — `adaptive` stays
-`adaptive`, never a guessed concrete LLM — `unknown` when a session is mapped
-but evidence is missing, `—` when no session exists), every metadata
-column measured at its real heading/content width via `cell_ops max` — long
+MODEL` (a non-empty pin is authoritative display state: every mapped row
+shows the pin with control bytes stripped and otherwise unchanged; unpinned
+print-mode rows use the live Devin CLI configured default when readable,
+with creation-time sessions-index or prior map/cache evidence only as fallback —
+`adaptive` stays `adaptive`, never a guessed concrete LLM — `unknown` when a
+session is mapped but no source has evidence, `—` when no session exists), every
+metadata column measured at its real heading/content width via `cell_ops max` — long
 agent states and model ids scroll off-screen rather than being truncated.
 `TITLE` gets the largest useful width beside the frozen PR gutter:
 `min(widest title cell, cols − gutter)` — content- and viewport-bounded, no
@@ -390,11 +393,14 @@ terminal loop; `status_gather` runs in exactly one bounded background worker:
   exact session id AND the mapped worktree dir (`repo_dir` when none is
   recorded — the session's directory is the cross-association guard, so
   another repo's session can never donate its model). A final map-evidence
-  fallback preserves a previously associated label. The column records the
-  session's *selected* model/router — a mid-session `/model` switch lands on
-  the next successful refresh, a session-id reset re-queries cleanly, and
-  every failure mode (missing/foreign/old-schema index, no sqlite3, empty
-  model) degrades to `''` → `unknown`, never a stall or a write.
+  fallback preserves a previously associated label. The column is therefore
+  not a sticky per-session selection: pins are authoritative display state,
+  unpinned rows display the live configured CLI default that print-mode serving
+  follows, and sessions-index rows are creation-time-only fallback
+  evidence. Interactive `/model` persistence is unverified and not claimed. A
+  session-id reset re-queries cleanly, and every failure mode
+  (missing/foreign/old-schema index, no sqlite3, empty model) degrades to
+  `''` → `unknown`, never a stall or a write.
   `PR_AGENT_MODEL_LOOKUP` remains as an external probe-command seam for
   tests.
 - **`run_bounded`/`worker_kill`** are the BSD/macOS timeout+tree primitives:

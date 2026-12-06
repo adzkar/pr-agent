@@ -255,6 +255,10 @@ check "pin reaches header extras"   "true" "$(jq -r '.cfg.extras | contains("· 
 check "pin cache line"              "2 pin-x"           "$(awk '$1 == 2' "$D/status_models")"
 
 SNAP="$(mktemp "$G/snap.XXXXXX")"
+PR_AGENT_MODEL=swe PR_AGENT_SESSIONS_DB="$G/no-such-alias.db" ./pr-agent _gather 0 >"$SNAP"
+check "short alias pin stays verbatim" "swe"            "$(mdl 2)"
+
+SNAP="$(mktemp "$G/snap.XXXXXX")"
 PR_AGENT_MODEL=$'pin\x1f-model' ./pr-agent _gather 0 >"$SNAP"
 check "pin control bytes stripped"  "pin-model"         "$(mdl 2)"
 check "pin header strips control bytes" "true" "$(jq -r '.cfg.extras | contains("· model pin-model")' "$SNAP")"

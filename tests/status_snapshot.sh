@@ -149,10 +149,10 @@ check "models_ts numeric"              "true" "$(jq -r '.models_ts | type == "nu
 # loading snapshots are internal to status_watch; exercise the exact writer with
 # its live reads stubbed so both pin states are covered without a PTY dependency
 sed -n '/^status_skeleton()/,/^}/p' ./pr-agent >"$G/skeleton.fn"
-run_skeleton() { # model -> loading snapshot JSON
+run_skeleton() { # model [sandbox ci conflicts main-sync] -> loading snapshot JSON
   ( MODEL="$1"
     STATE_DIR="$D" PID_FILE="$D/pid" LAUNCHD_PLIST="$D/no-plist"
-    AUTHOR_FILTER='' EBOTS='' SANDBOX=0 CI_TRIGGER=0 CONFLICT_TRIGGER=0 MAIN_SYNC=0
+    AUTHOR_FILTER='' EBOTS='' SANDBOX="${2:-0}" CI_TRIGGER="${3:-0}" CONFLICT_TRIGGER="${4:-0}" MAIN_SYNC="${5:-0}"
     INTERVAL=120 PERM_MODE=dangerous CONCURRENCY=2 MAX_ROUNDS=10 MAX_FAILS=3 RETRY_MAX=3
     TABLE_ROWS=0 ACTIVITY_LINES=6 TITLE_W=0 TITLE_LINES=3
     is_running() { return 1; }
@@ -164,8 +164,10 @@ run_skeleton() { # model -> loading snapshot JSON
     status_skeleton )
 }
 SKEL_PIN="$(run_skeleton swe)"
+SKEL_ORDER="$(run_skeleton swe 1 1 1 1)"
 SKEL_UNPINNED="$(run_skeleton '')"
 check "pinned loading-snapshot extras" " · model swe" "$(printf '%s\n' "$SKEL_PIN" | jq -r '.cfg.extras')"
+check "loading extras multi-flag order" " · sandbox · CI · conflicts · main-sync · model swe" "$(printf '%s\n' "$SKEL_ORDER" | jq -r '.cfg.extras')"
 check "loading snapshot marker"        "true" "$(printf '%s\n' "$SKEL_PIN" | jq -r '.loading')"
 check "unpinned loading extras empty"  "" "$(printf '%s\n' "$SKEL_UNPINNED" | jq -r '.cfg.extras')"
 
@@ -183,8 +185,9 @@ check "feedback fetched: 3x3 open PRs" "9" "$(wc -l <"$GH_LOG" | tr -d ' ')"
 # pinned full-snapshot coverage comes after the one-gather side-effect counts:
 # this second gather necessarily refreshes the same caches again
 SNAP_PIN="$(mktemp)"
-PR_AGENT_MODEL=swe ./pr-agent _gather 0 >"$SNAP_PIN"
+PR_AGENT_MODEL=swe PR_AGENT_SANDBOX=1 PR_AGENT_CI=1 PR_AGENT_CONFLICTS=1 PR_AGENT_MAIN_SYNC=1 ./pr-agent _gather 0 >"$SNAP_PIN"
 check "pinned full-snapshot extras"    "true" "$(jq -r '.cfg.extras | contains("· model swe")' "$SNAP_PIN")"
+check "full extras multi-flag order"   " · sandbox · CI · conflicts · main-sync · model swe" "$(jq -r '.cfg.extras' "$SNAP_PIN")"
 check "pinned full-snapshot model"     "swe" "$(jq -r '.prs[] | select(.n==2) | .model' "$SNAP_PIN")"
 
 echo "status_snapshot: lock liveness gates the reading marker"
