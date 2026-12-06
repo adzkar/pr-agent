@@ -20,7 +20,7 @@
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
 | `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, pinned-head auto-merge polling/fallback, capability/refusal parking and backoff, topology persistence + in-flight/`merge_refused` resumes including external completion, sequential style, cascade verification/strays, executor-lock coverage/contention |
-| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, serialized stale-lock recovery under racing breakers/externally held mutexes, ownership-checked releases, failed-adoption handoff rollback, live-lock/live-agent startup sweeps with `.stale.*` cleanup, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
+| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, serialized stale-lock recovery under racing breakers/externally held mutexes, ownership-checked releases, failed-adoption handoff rollback, live-lock/live-agent startup sweeps with `.stale.*` cleanup, empty-marker-tolerant sweep/`kill_agents` cleanup, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
@@ -32,8 +32,8 @@
 | `tests/author_match.sh` | Extracted-function fixtures for case-insensitive author/login matching (jq only) |
 | `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
 | `tests/display-settings.sh` | Extracted-function fixtures for the settings resolver — precedence, `SRC_*` provenance, invalid-input notes (bash only) |
-| `tests/devin-flags.sh` | Extracted-function fixtures for `devin_flags` — exact permission/model/sandbox emission ordering, the deliberate whitespace word-splitting failure mode, and fresh/resume `run_agent` argv shapes with a stubbed `devin` (bash only) |
-| `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, pinned full/loading header extras, lock-liveness reading markers, layout purity, incomplete-snapshot rejection, concurrent gathers |
+| `tests/devin-flags.sh` | Extracted-function fixtures for `devin_flags` — exact permission/model/sandbox emission ordering, the deliberate whitespace word-splitting failure mode, fresh/resume `run_agent` argv shapes with a stubbed `devin`, and atomic running-marker publication (bash only) |
+| `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, empty-running-marker interruption fallback, pinned full/loading header extras, lock-liveness reading markers, layout purity, incomplete-snapshot rejection, concurrent gathers |
 | `tests/status_grid.sh` | Handcrafted-snapshot fixtures driving `_layout` — logical-grid geometry (measured columns, TITLE allocation, optional LAST RUN/SESSION, pinned `TITLE_W`), bounded projection + `hoff`, blank-cell continuations, unicode/ANSI cells, compact tiny-terminal state |
 | `tests/status_nav.sh` | Extracted-function fixtures for the `-w` machinery — the `status_key` byte→key decoder (CSI/SS3, partial sequences, unknown-final requeue), `key_nav` clamps, `status_anchor` re-anchoring across rebuilds/evictions/resizes, `status_meta` geometry + record anchors |
 | `tests/status_model.sh` | Scratch-state + real-sqlite + isolated-HOME fixtures for the MODEL source chain — pin authority/probe skip/header extras/control-byte stripping plus control-only-pin fallthrough, live Devin-config default precedence and drift including XDG relocation plus JSONC comment/trailing-comma tolerance (including split block terminators), exact sid+worktree sessions fallback matching, router truthfulness (`adaptive` stays `adaptive`), switch/reset refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, missing/corrupt/old-schema/`sqlite3`-less sources degrade to `unknown`, read-only acquisition |
@@ -132,7 +132,11 @@ the intent.
   `mapfile`, `&>`, `${var^^}`, namerefs. Arrays via `local -a` are fine.
   Userland is BSD: `date -j -f`, `stat -f`, `sed -E` — do not "port" to GNU.
 - `set -euo pipefail` is on. Every `$( )` substitution must be failure-safe —
-  append `|| true` / `|| echo` where a nonzero exit is survivable.
+  append `|| true` / `|| echo` where a nonzero exit is survivable. Extracted
+  test functions do not inherit those shell options: a fixture that relies on
+  `errexit`/`nounset` must opt in inside its `bash -c` child (for example,
+  `set -euo pipefail` before sourcing `funcs.sh`) or it cannot fail on the
+  regression it guards.
 - Write unit separators as the escape `$'\x1f'`; never embed a literal control
   byte in source. Do not substitute tab IFS — it collapses empty fields.
 - Functions are small and carry a one-line `# args -> result` contract comment.
@@ -319,7 +323,11 @@ the intent.
   cnorm/rmcup would land in the snapshot file instead of the terminal.
 - **`running/<pr>` marker = "stopped by user".** `run_agent` treats a deleted
   marker as an intentional stop (rc 3), not a crash — remove the marker before
-  killing a pid, never after.
+  killing a pid, never after. Publish markers only through
+  `write_running_marker`'s temp+`mv` path so sweeps/status never observe a
+  partially written marker. Readers must guard `read` failures (`|| apid=''` or
+  equivalent): an empty/crash-torn marker is cleanup or `interrupted`
+  evidence, never a fatal `set -e` error.
 - **`prs_extra.jsonl` is display-only.** It holds last-known PR objects for
   tracked PRs that aged out of `prs.jsonl`'s `--limit 100` window (backfilled
   once each by `backfill_prs` — merges serialized under `prs.lock` and
