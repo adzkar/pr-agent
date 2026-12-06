@@ -128,12 +128,44 @@ if jq -e '.prs["55"]' "$D/map.json" >/dev/null 2>&1; then echo "  ok   unverifia
 else echo "  FAIL gc forgot a key it couldn't verify"; fail=1; fi
 
 check "setup: legacy _tell mints key"   0 "$(try _tell 66 "$D/prompt.md")"
-mkdir "$D/locks/66"                            # stale lock left by a crashed pre-upgrade run
+mkdir "$D/locks/66"                            # ownerless lock still inside its creation window
 rc=0; out="$(./pr-agent gc --yes 2>&1)" || rc=$?
-check "gc --yes rc with locked phantom" 0 "$rc"
+check "gc --yes rc with fresh locked phantom" 0 "$rc"
+if jq -e '.prs["66"]' "$D/map.json" >/dev/null 2>&1; then echo "  ok   fresh ownerless lock shields the phantom"
+else echo "  FAIL gc forgot beneath a fresh ownerless lock"; fail=1; fi
+[ -d "$D/locks/66" ] && echo "  ok   fresh ownerless lock left alone" || { echo "  FAIL fresh ownerless lock broken"; fail=1; }
+touch -t 202001010000 "$D/locks/66"            # aged ownerless locks are stale evidence
+rc=0; out="$(./pr-agent gc --yes 2>&1)" || rc=$?
+check "gc --yes rc with stale locked phantom" 0 "$rc"
 if jq -e '.prs["66"]' "$D/map.json" >/dev/null 2>&1; then echo "  FAIL locked phantom survived gc --yes"; fail=1
 else echo "  ok   stale lock didn't shield the phantom"; fi
 [ -d "$D/locks/66" ] && { echo "  FAIL stale lock dir left behind"; fail=1; } || echo "  ok   stale lock dir dropped"
+
+echo "smoke: manual run/tell distinguish live locks from stale owners"
+
+mkdir "$D/locks/42"; echo 999999 >"$D/locks/42/owner"
+rc=0; out="$(./pr-agent run 42 2>&1)" || rc=$?
+check "run: dead-owner lock does not refuse" 0 "$rc"
+case "$out" in *"already being processed"*) echo "  FAIL run still refused the stale lock"; fail=1 ;; *) echo "  ok   run passed the stale-lock gate" ;; esac
+[ -d "$D/locks/42" ] && { echo "  FAIL run left its lock behind"; fail=1; } || echo "  ok   run released the reclaimed lock"
+
+mkdir "$D/locks/42"; echo 999999 >"$D/locks/42/owner"
+rc=0; out="$(./pr-agent tell 42 smoke instruction 2>&1)" || rc=$?
+check "tell: dead-owner lock does not refuse" 0 "$rc"
+case "$out" in *"agent is busy"*) echo "  FAIL tell still refused the stale lock"; fail=1 ;; *) echo "  ok   tell passed the stale-lock gate" ;; esac
+sleep 1
+rm -f "$D/locks/42/owner" 2>/dev/null || true; rmdir "$D/locks/42" 2>/dev/null || true
+
+export GH_STUB_PRS="42 43"
+mkdir "$D/locks/43"
+sleep 30 & live_lock_pid=$!
+echo "$live_lock_pid" >"$D/locks/43/owner"
+rc=0; out="$(./pr-agent run 43 2>&1)" || rc=$?
+check "run: live-owner lock still refuses" 1 "$rc"
+case "$out" in *"already being processed"*) echo "  ok   live lock busy message preserved" ;; *) echo "  FAIL live lock message: $out"; fail=1 ;; esac
+kill "$live_lock_pid" 2>/dev/null || true
+wait "$live_lock_pid" 2>/dev/null || true
+rm -f "$D/locks/43/owner" 2>/dev/null || true; rmdir "$D/locks/43" 2>/dev/null || true
 
 echo "smoke: on/add reject numbers that aren't PRs"
 
