@@ -10,7 +10,7 @@ starting cold.
 
 ## Requirements
 
-- macOS (uses BSD `date -j`, `stat -f`, `osascript`, `launchctl`)
+- macOS (uses BSD `date -j`, `stat -f`, `lockf`, `osascript`, `launchctl`)
 - `bash`, `git`, `jq`
 - [`gh`](https://cli.github.com) — authenticated
 - Devin CLI in `PATH` as `devin` (or point `DEVIN_BIN` at it) — `pr-agent on`
@@ -95,11 +95,79 @@ shows where every PR stands.
 | `pr-agent reset-rounds N` | Reset PR N's round counter — lifts the `PR_AGENT_MAX_ROUNDS` auto-run limit, keeps the session |
 | `pr-agent gc [--yes]` | Clean up worktrees/branches/state of merged & closed PRs and stale non-PR state |
 | `pr-agent sync [--apply [N]]` | Report open PRs whose branch is behind their base; `--apply` merges the base into them via their agent sessions. Optional N: only PRs whose "do not review" banner depends on merged PR N. |
-| `pr-agent stack [-v] [--apply [chain-id]]` | Report stacked-PR chains: a chain is a linear sequence of open same-repo PRs where each PR's base is the previous PR's head branch, bottoming out at the default base. Shows per-member merge readiness (draft/paused/review/conflicts/watch scope), the containment invariant (whether every member head is an ancestor of the tip — i.e. a restack is needed), and ineligible structures (forked/duplicate-head/cyclic/orphaned). `-v` also prints the chain key. `--apply` restacks and merges every ready chain (or the given one): rebases merge-free members bottom-up onto the destination tip in a detached scratch worktree, preserves merge-carrying members by merging the rewritten parent into them rather than flattening their history, falls back to a merge cascade on rebase conflicts, pushes all rewritten branches in one atomic force-with-lease batch, and repairs clean member worktrees. Already-current chains skip rewriting; conflicting chains halt safely with nothing pushed. Once restacking converges, re-verifies the pre-merge gate, containment, and merge-commit capability, then merges via `PR_AGENT_STACK_STYLE` (`tip` default: retargets only the tip onto the default base and merges with `--match-head-commit`, auto-merge first with direct fallback, verifying every intermediate cascades to `MERGED`; `sequential`: retargets and merges bottom-up), resuming cleanly from persisted in-flight state if interrupted. |
+| `pr-agent stack [-v] [--apply [chain-id]]` | Report stacked-PR chains: a chain is a linear sequence of open same-repo PRs where each PR's base is the previous PR's head branch, bottoming out at the default base. Shows per-member merge readiness (draft/paused/review/conflicts/watch scope), the containment invariant (whether every member head is an ancestor of the tip — i.e. a restack is needed), and ineligible structures (forked/duplicate-head/cyclic/orphaned). `-v` also prints the chain key. `--apply` restacks and merges every ready chain (or the given one): rebases merge-free members bottom-up onto the destination tip in a detached scratch worktree, preserves merge-carrying members by merging the rewritten parent into them rather than flattening their history, falls back to a merge cascade on rebase conflicts, pushes all rewritten branches in one atomic force-with-lease batch, and repairs clean member worktrees. Already-current chains skip rewriting; conflicting chains halt safely with nothing pushed. Once restacking converges, re-verifies the pre-merge gate, containment, and merge-commit capability, then merges via `PR_AGENT_STACK_STYLE` (`tip` default: retargets only the tip onto the default base and merges with `--match-head-commit`, auto-merge first with direct fallback, verifying every intermediate cascades to `MERGED`; `sequential`: retargets and merges bottom-up), resuming cleanly from persisted in-flight state if interrupted. See **Stacked PRs** below. |
 | `pr-agent config` | Show effective settings and where each came from (env/saved/default) |
 | `pr-agent map` | Show the raw PR → session/worktree map (JSON) |
 | `pr-agent version` | Print the installed version |
 | `pr-agent update [--check] [--force] [X.Y.Z]` | Self-update the invoked copy to the latest (or given) release — `--force` reinstalls and permits a git-worktree copy |
+
+## Stacked PRs
+
+A **chain** is a linear sequence of open same-repo PRs where each PR's base is the previous PR's
+head branch, bottoming out at the default base — the shape `git rebase` stacking workflows and
+Graphite-style tooling produce. `pr-agent stack` reports every chain in the watch scope with
+per-member readiness and the containment invariant; `pr-agent stack --apply` executes ready
+chains end-to-end:
+
+1. **Restack** — merge-free members are rebased onto their parent's rewritten tip in a detached
+   scratch worktree (never touching your checkout or per-PR worktrees). Members whose replay
+   range contains merge commits instead receive a merge of the rewritten parent, preserving
+   merge topology rather than flattening it; a rebase-leg conflict falls back to a merge
+   cascade. All rewritten branches push in a single `--atomic` batch with per-branch
+   `--force-with-lease` — the only force-push the tool ever performs — so a concurrent push or
+   a mid-cascade failure leaves the remote completely untouched, never half-restacked. Members
+   already containing their parent are skipped (a bottom branch carrying a main-sync merge
+   commit is never flattened), and clean member worktrees fast-forward to the rewritten refs
+   afterwards; dirty trees and unpushed local commits are left byte-untouched.
+2. **Merge** — in the default tip style, the tip PR is retargeted onto the default base (exactly
+   one edit) and merged with `--match-head-commit` pinning the reviewed sha; sequential style
+   retargets and merges members bottom-up. Auto-merge is armed when the repo allows it, with an
+   immediate direct-merge fallback; once armed for the pinned head it is polled rather than
+   re-armed. The cascade is then verified: every member must reach MERGED. **Requires the repo
+   to allow merge-commit merges** — squash/rebase merging breaks the cascade, so a repo without
+   it is a permanent refusal: the chain parks in `merge_refused` (one explanatory comment,
+   automation stopped) until the setting changes and a manual `--apply` re-runs — a stale
+   cached capability never blocks the resume, it is re-probed fresh.
+3. **Resume** — everything is keyed and persisted before mutation, so re-running `--apply`
+   after a halt picks up where it stopped rather than restarting. If a parked chain was
+   resolved manually (for example, its tip merged by hand), the resume recognizes the completed
+   merge and verifies the cascade instead of re-running a stale member gate.
+
+Configuration:
+
+| Key | Values | Meaning |
+| --- | --- | --- |
+| `PR_AGENT_STACK_MERGE` | `off` (default) / `auto` | `auto` lets the watcher execute fully-ready chains and advance in-flight ones every poll cycle — off means no watcher automation (manual `--apply` still executes chains end-to-end, and chain-owned members stay excluded from main-sync either way; see the caveats). |
+| `PR_AGENT_STACK_STYLE` | `tip` (default) / `sequential` | `tip` retargets just the tip PR and lets GitHub's cascade absorb the chain. `sequential` retargets and merges members bottom-up; on repos with "require branches to be up-to-date" protection, sequential halts after the first merge (each merge advances the base, making the next member out-of-date) — tip style doesn't hit this. |
+
+Caveats worth knowing:
+
+- **Approval dismissal is a hard halt.** If a review is dismissed or a member turns conflicting
+  after the restack lands, the merge refuses to proceed — re-approve and re-run; the idempotent
+  restack skip means the re-run goes straight to merge.
+- **CODEOWNERS/expanded-diff:** retargeting expands the tip's diff to the whole stack, which can
+  revoke mergeability under strict CODEOWNERS rules. The halt output names the exact unwind
+  command (`gh pr edit <tip> --base <original-base>`).
+- **Backoff:** a chain whose restack fails repeatedly blocks on its chain key and needs a manual
+  `--apply` once fixed. Merge refusals use the same `MAX_FAILS` budget: pending checks, unknown
+  post-retarget mergeability, and an armed auto-merge don't consume it, but a permanent
+  protection/head-pin refusal leaves the chain in `merge_refused` and automation parked until a
+  manual `--apply` — no silent retry spin.
+- In the watcher, chains defer while another stack executor is active or any member has an agent
+  running or a lock held by a live owner, and a ready chain wins over `main-sync` on its bottom
+  PR — no wasted sync sessions. Executor/member locks carry owner metadata: dead-owner stale
+  locks are reclaimed instead of blocking forever, while watcher startup leaves live manual
+  applies and still-running agents untouched.
+- **Chain members are excluded from `main-sync` while the chain owns them.** Any member of a
+  chain with persisted in-flight (`merging`/`verifying`) or parked (`merge_blocked`/
+  `merge_refused`) state is skipped by sync in every mode, including `STACK_MERGE=off` — the
+  merge legs of a manual `--apply` run without holding member locks, so this scan is what keeps
+  a concurrent watcher from merging `origin/<base>` into a member mid-cascade and breaking the
+  head pin. Skips are printed in `sync` report/apply output and clear a stale
+  `sync_pending` dashboard marker. Resume the chain with
+  `pr-agent stack --apply`; if the state is stranded (interrupted run you don't intend to
+  finish), `pr-agent reset <bottom-pr>` clears it and sync coverage resumes. If you never run
+  the stack commands, no such state exists and sync behavior is unchanged.
 
 ## The dashboard
 
@@ -157,13 +225,16 @@ recent activity  (full log: pr-agent logs · agent transcript: pr-agent logs N)
   `PR_AGENT_ACTIVITY_LINES`.
 - **recent activity** tails the deduplicated event log; the last line is a
   contextual "what now" hint with the command to run.
-- `MODEL` shows a pinned `PR_AGENT_MODEL`/`CFG_MODEL` verbatim for every
-  mapped session when one is configured (and the header echoes
-  `· model <pin>`); rows without a mapped session id still show `—`.
+- `MODEL` shows a non-empty `PR_AGENT_MODEL`/`CFG_MODEL` pin for every
+  mapped session when one is configured (control bytes are stripped for
+  display, and the header echoes `· model <pin>`); rows without a mapped
+  session id still show `—`.
   Without a pin, print-mode sessions follow the Devin CLI's current default,
-  so the column reads `agent.model` offline from
-  `~/.config/devin/config.json`. If that config is missing or unreadable it
-  falls back to per-session evidence from the Devin sessions index —
+  so the column reads `agent.model` offline from the Devin user config —
+  `$XDG_CONFIG_HOME/devin/config.json`, or `~/.config/devin/config.json`
+  when XDG is unset — including the CLI's JSONC comments and trailing
+  commas. If that config is missing or unreadable it falls back to
+  per-session evidence from the Devin sessions index —
   `unknown` means a session is mapped but no source has readable evidence.
   Router choices like `adaptive` stay `adaptive`; the column never infers a
   concrete model. Evidence refreshes on a bounded background pass
@@ -258,7 +329,7 @@ than trying to reconstruct a watcher's inherited `DEVIN_MODEL`.
 | `PR_AGENT_GATHER_TIMEOUT` | `60` | Seconds a `status -w` background refresh may run before it's killed and the dashboard keeps the last snapshot (marked stale) |
 | `PR_AGENT_PENDING_TIMEOUT` | `15` | Seconds each PR's pending-feedback fetch may take inside a status gather |
 | `PR_AGENT_MODEL_TIMEOUT` | `10` | Seconds the whole session-model refresh may take inside a status gather |
-| `PR_AGENT_DEVIN_CONFIG` | `~/.config/devin/config.json` | Devin CLI config the status `MODEL` column reads for the live unpinned default (read-only) |
+| `PR_AGENT_DEVIN_CONFIG` | `$XDG_CONFIG_HOME/devin/config.json` (`~/.config/devin/config.json` when unset) | Devin CLI config the status `MODEL` column reads for the live unpinned default (read-only) |
 | `PR_AGENT_SESSIONS_DB` | `$XDG_DATA_HOME/devin/cli/sessions.db` | Devin sessions index used as fallback `MODEL` evidence when the CLI config is unreadable (read-only) |
 | `PR_AGENT_UPDATE_CHECK` | `1` | Check for newer releases in the background; notice appears on a later run (`0` disables the check and any pending notice) |
 | `PR_AGENT_UPDATE_CHECK_EVERY` | `86400` | Seconds between release checks |

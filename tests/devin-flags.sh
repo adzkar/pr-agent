@@ -60,7 +60,7 @@ eq "use-site expansion word-splits whitespace into garbled argv" \
 
 echo "devin_flags: run_agent uses the same emission on fresh and resume paths"
 
-sed -n '/^run_agent()/,/^}/p' "$REPO/pr-agent" >>"$T/funcs.sh"
+sed -n '/^write_running_marker()/,/^}/p;/^run_agent()/,/^}/p' "$REPO/pr-agent" >>"$T/funcs.sh"
 mkdir -p "$T/wt"
 printf 'fix the review findings\n' >"$T/prompt"
 cat >"$T/devin" <<EOF
@@ -103,6 +103,49 @@ eq "fresh argv carries the pin before -p" \
 eq "fresh argv omits the flag pair when unpinned" \
   "$(run_agent_case fresh-unpinned '' '')" \
   "$(printf '%s\n' '--permission-mode' 'dangerous' '-p' 'fix the review findings')"
+
+echo "devin-flags: running markers publish through the atomic helper"
+
+mkdir -p "$T/state-atomic/running" "$T/mvbin"
+cat >"$T/mvbin/mv" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$T/mv.calls"
+i=0
+while [ ! -f "$T/mv.release" ] && [ "\$i" -lt 2000 ]; do
+  sleep 0.01
+  i=\$((i+1))
+done
+exec /bin/mv "\$@"
+EOF
+chmod +x "$T/mvbin/mv"
+(
+  env -i PATH="$T/mvbin:/usr/bin:/bin" STATE_DIR="$T/state-atomic" bash -c '
+    set -euo pipefail
+    . "'"$T"'/funcs.sh"
+    write_running_marker 7 123 456 new
+  '
+) >/dev/null 2>&1 &
+atomic_writer=$!
+i=0
+while [ ! -f "$T/mv.calls" ] && [ "$i" -lt 1000 ]; do
+  sleep 0.01
+  i=$((i+1))
+done
+atomic_seen=no-mv
+if [ -f "$T/mv.calls" ]; then
+  if [ -f "$T/state-atomic/running/7" ]; then
+    atomic_seen="present:$(cat "$T/state-atomic/running/7" 2>/dev/null || true)"
+  else
+    atomic_seen=missing
+  fi
+fi
+touch "$T/mv.release"
+atomic_rc=0; wait "$atomic_writer" || atomic_rc=$?
+eq "atomic publish uses mv"      "1" "$([ -s "$T/mv.calls" ] && echo 1 || echo 0)"
+eq "marker absent during atomic move" "missing" "$atomic_seen"
+eq "atomic publish rc"           "0" "$atomic_rc"
+eq "atomic marker content"       "$(cat "$T/state-atomic/running/7" 2>/dev/null || true)" "123 456 new"
+eq "no temporary marker residue" "0" "$(find "$T/state-atomic/running" -name '.tmp.*' -print | wc -l | tr -d ' ')"
 
 echo
 echo "devin-flags: $pass passed, $fail failed"

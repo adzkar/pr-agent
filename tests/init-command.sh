@@ -2,8 +2,8 @@
 # Fixtures for 'pr-agent init' end-to-end — scratch state, stubbed gh/devin/
 # launchctl/nohup, temp HOME. Covers the noninteractive behavior matrix:
 # positional arguments, the none sentinel, scriptable --model/env model pins,
-# inherit deletion, invalid-input zero-write ordering, unverifiable-probe
-# fail-open acceptance, replacement, env-override and watcher warnings,
+# empty-model skip notices, inherit deletion, invalid-input zero-write ordering,
+# unverifiable-probe fail-open acceptance, replacement, env-override and watcher warnings,
 # suffixless/404-only warn-only checks, repo resolution, and config-only writes.
 # Interactive/PTY behavior lives in tests/init-pty.sh.
 set -euo pipefail
@@ -137,6 +137,24 @@ run_init --model=swe
 check "equals flag rc" 0 "$rc"
 rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_MODEL"' _ "$D/config" 2>/dev/null)"
 check "equals flag saves short id verbatim" 'swe' "$rt"
+
+run_init --model=
+check "empty equals flag rc" 0 "$rc"
+case "$out" in *"skipping model change"*) echo "  ok   empty equals flag reports the skip" ;; *) echo " FAIL silent empty equals flag: $out"; fail=1 ;; esac
+if [ -e "$D/config" ]; then echo " FAIL config written for empty equals flag"; fail=1
+else echo "  ok   empty equals flag writes nothing"; fi
+
+run_init --model ''
+check "empty separate flag rc" 0 "$rc"
+case "$out" in *"skipping model change"*) echo "  ok   empty separate flag reports the skip" ;; *) echo " FAIL silent empty separate flag: $out"; fail=1 ;; esac
+if [ -e "$D/config" ]; then echo " FAIL config written for empty separate flag"; fail=1
+else echo "  ok   empty separate flag writes nothing"; fi
+
+run_init_env 'PR_AGENT_MODEL= ' "$P" init
+check "whitespace env model rc" 0 "$rc"
+case "$out" in *"skipping model change"*) echo "  ok   whitespace env model reports the skip" ;; *) echo " FAIL silent whitespace env model: $out"; fail=1 ;; esac
+if [ -e "$D/config" ]; then echo " FAIL config written for whitespace env model"; fail=1
+else echo "  ok   whitespace env model writes nothing"; fi
 
 run_init 'averrooes[bot]' --model combined-pin
 check "combined bots and model rc" 0 "$rc"

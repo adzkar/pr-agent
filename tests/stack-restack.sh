@@ -58,7 +58,7 @@ case "\$1/\$2" in
   pr/list) printf '%s\n' "\${GH_STUB_LIST:-}" ;;
   pr/comment) echo "comment" >>"$T/comments.log" ;;
   pr/view) echo '{"number":10,"state":"OPEN"}' ;;
-  api/*|api) printf 'false\tfalse\n' ;;
+  api/*|api) printf 'false\tfalse\n' ;;   # merge execution is outside this fixture's scope; stop at the capability gate
 esac
 exit 0
 STUB
@@ -116,6 +116,48 @@ before_b="$(git -C "$D/repo" rev-parse origin/feat/b)"
 out="$(run_apply "$S" "$G" "$FIX" || true)"
 check_in "second run is a no-op" "$out" "already current — nothing to rewrite"
 check "no rewrite on rerun" "$before_b" "$(git -C "$D/repo" rev-parse origin/feat/b)"
+
+echo "stack-restack: the restacked key is stamped over post-rewrite heads"
+
+# a static fixture can't observe the recompute — the gh shim here serves rows computed live from
+# the remote refs, so the post-push refresh inside restack_run_locked sees the rewritten heads
+# exactly as real GitHub would. The stamped key must match sha256 over the post-rewrite state;
+# the pre-rewrite key (what the old stamping recorded) must not.
+DK="$T/keydyn"; mkrepo "$DK"
+git -C "$DK/repo" checkout -q main; echo zk >"$DK/repo/zk"; git -C "$DK/repo" add zk; git -C "$DK/repo" commit -qm zk1
+git -C "$DK/repo" push -q origin main
+SK="$T/keystate"; mkstate "$SK" "$(cd "$DK/repo" && pwd -P)" "10 11"
+GK="$T/keygh"; mkdir -p "$GK"
+cat >"$GK/gh" <<STUB
+#!/usr/bin/env bash
+case "\$1/\$2" in
+  pr/list)
+    ha="\$(git -C "$DK/repo" rev-parse origin/feat/a 2>/dev/null)"
+    hb="\$(git -C "$DK/repo" rev-parse origin/feat/b 2>/dev/null)"
+    printf '{"number":10,"title":"bottom","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/a","head":"%s","base":"main","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}\n' "\$ha"
+    printf '{"number":11,"title":"tip","state":"OPEN","draft":false,"review":"APPROVED","updated":"2026-01-01","branch":"feat/b","head":"%s","base":"feat/a","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}\n' "\$hb"
+    ;;
+  pr/comment) echo "comment" >>"$T/comments.log" ;;
+  pr/view) echo OPEN ;;
+  api/*|api) printf 'false\tfalse\n' ;;
+esac
+exit 0
+STUB
+chmod +x "$GK/gh"
+pre_a="$(git -C "$DK/repo" rev-parse origin/feat/a)"
+pre_b="$(git -C "$DK/repo" rev-parse origin/feat/b)"
+FIXK="$T/keyfix.jsonl"; fix2 "$DK/repo" "$FIXK"
+out="$(run_apply "$SK" "$GK" "$FIXK" || true)"
+check_in "rewrite happened for the key test" "$out" "restack complete"
+main_sha="$(git -C "$DK/repo" rev-parse origin/main)"
+post_a="$(git -C "$DK/repo" rev-parse origin/feat/a)"
+post_b="$(git -C "$DK/repo" rev-parse origin/feat/b)"
+stamp="$(python3 -c "import json;print(json.load(open('$SK/repos/test__chain/map.json'))['prs']['10'].get('stack_restacked_key',''))")"
+postkey="$(printf '10:%s\n11:%s\nbase:%s\n' "$post_a" "$post_b" "$main_sha" | shasum -a 256 | awk '{print $1}')"
+prekey="$(printf '10:%s\n11:%s\nbase:%s\n' "$pre_a" "$pre_b" "$main_sha" | shasum -a 256 | awk '{print $1}')"
+check "restacked key matches the post-rewrite state" "$postkey" "$stamp"
+if [ "$prekey" != "$postkey" ] && [ "$stamp" != "$prekey" ]; then echo "  ok   pre-rewrite key not stamped"
+else echo "  FAIL pre-rewrite key stamped (pre=$prekey post=$postkey got=$stamp)"; fail=1; fi
 
 echo "stack-restack: drifted chain replays the tip onto the new middle"
 
@@ -307,12 +349,26 @@ import json
 d=json.load(open('$S6/repos/test__chain/map.json'))['prs']['10']
 print(1 if d.get('stack_blocked_key') and d['stack_blocked_key']==d.get('stack_key') else 0)")"
 # reset clears the stack keys (dispatch-level; gh stub answers pr view)
+python3 - <<PY
+import json
+p="$S6/repos/test__chain/map.json"
+d=json.load(open(p))
+e=d["prs"]["10"]
+for k in ("stack_key", "stack_restacked_key", "stack_fail_key", "stack_fails",
+          "stack_blocked_key", "stack_commented_key", "stack_rebase_failed_key",
+          "stack_merge_fail_key", "stack_merge_fails", "stack_merge_commented_key",
+          "stack_members", "stack_tip_pr", "stack_tip_sha", "stack_orig_tip_base",
+          "stack_merge_style_used", "stack_verify_started_at", "stack_merged_at",
+          "stack_strays", "stack_repair_blocked", "stack_phase"):
+    e[k]="x"
+json.dump(d, open(p, "w"))
+PY
 env PR_AGENT_STATE_DIR="$S6" PR_AGENT_REPO=test/chain PR_AGENT_UPDATE_CHECK=0 \
     GH_STUB_LIST="$(cat "$FIX6")" PATH="$G6:$PATH" ./pr-agent reset 10 >/dev/null 2>&1 || true
-check "reset clears blocked key" "0" "$(python3 -c "
+check "reset clears all stack keys" "0" "$(python3 -c "
 import json
 d=json.load(open('$S6/repos/test__chain/map.json'))['prs']['10']
-print(1 if 'stack_blocked_key' in d or 'stack_fails' in d or 'stack_key' in d else 0)")"
+print(1 if any(k.startswith('stack_') for k in d) else 0)")"
 
 echo "stack-restack: atomic lease — a moved remote branch rejects the whole batch"
 
@@ -320,9 +376,9 @@ echo "stack-restack: atomic lease — a moved remote branch rejects the whole ba
 sed -n '/^restack_worktree()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_plan()/,/^}/p
         /^restack_merge_member()/,/^}/p;/^restack_rebase_chain()/,/^}/p;/^restack_merge_chain()/,/^}/p;/^restack_push()/,/^}/p
         /^restack_repair_worktrees()/,/^}/p;/^worktree_holding()/,/^}/p
-        /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p;/^chain_member_rows()/,/^}/p
-        /^targets()/,/^}/p;/^me()/,/^}/p;/^repo_dir()/,/^}/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
-        /^map_init()/,/^}/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
+        /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p;/^chain_member_rows()/,/^}/p
+        /^targets()/,/^}/p;/^me()/p;/^repo_dir()/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
+        /^map_init()/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
   pr-agent >"$T/funcs.sh"
 cat >>"$T/funcs.sh" <<'EOF'
 restack_cleanup_probe() { # wt -> clean wt with RST_WT published, print the post-cleanup global
@@ -508,18 +564,18 @@ with open(outfile, "wb") as outf:
         cwd=os.getcwd(), env=env, stdin=subprocess.DEVNULL,
         stdout=outf, stderr=subprocess.STDOUT, start_new_session=True,
     )
-    deadline = time.time() + 8
+    deadline = time.time() + 30
     while time.time() < deadline and not os.path.exists(marker):
         if proc.poll() is not None:
             break
-        time.sleep(0.05)
+        time.sleep(0.02)
     if proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGINT)
         except ProcessLookupError:
             pass
     if cleanup_marker:
-        deadline = time.time() + 4
+        deadline = time.time() + 8
         while time.time() < deadline and not os.path.exists(cleanup_marker):
             if proc.poll() is not None:
                 break

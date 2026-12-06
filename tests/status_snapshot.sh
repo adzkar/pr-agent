@@ -22,6 +22,8 @@ check_not_in() { # name needle haystack -> substring absent
 PR_AGENT_STATE_DIR="$(mktemp -d /tmp/pr-agent-snap-state.XXXXXX)"; export PR_AGENT_STATE_DIR
 export PR_AGENT_REPO=test/snap PR_AGENT_UPDATE_CHECK=0
 unset PR_AGENT_MODEL          # no ambient pin leaks into model evidence
+unset PR_AGENT_DEVIN_CONFIG   # nor an ambient Devin config override
+unset XDG_CONFIG_HOME         # nor an ambient XDG config relocation
 R="$(mktemp -d /tmp/pr-agent-snap-repo.XXXXXX)"
 G="$(mktemp -d /tmp/pr-agent-snap-gh.XXXXXX)"
 H="$(mktemp -d /tmp/pr-agent-snap-home.XXXXXX)"
@@ -86,9 +88,10 @@ cat >"$D/map.json" <<'EOF'
         "3":{"gave_up":"1","rounds":"4"},
         "4":{"worktree_blocked":"1","branch":"pr-branch","rounds":"1"}}}
 EOF
-mkdir -p "$D/seen"
+mkdir -p "$D/seen" "$D/running"
 echo 'i:10:x' >"$D/seen/1"     # watcher-owned: item i:10 already handled
 echo 'i:30:z' >"$D/seen/3"
+: >"$D/running/1"             # crash-torn empty marker: gather must degrade it to interrupted
 
 # PR list cache objects (post-PR_JQ shape): #2 newest activity, #3 merged+aged, #4 draft
 export GH_STUB_LIST='{"number":1,"title":"feat: add the caching layer","state":"OPEN","draft":false,"review":"CHANGES_REQUESTED","updated":"2026-01-05T00:00:00Z","branch":"b1","head":"h1","base":"main","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"author":"alice"}
@@ -108,6 +111,13 @@ map_sum="$(md5 -q "$D/map.json")"
 seen1_sum="$(md5 -q "$D/seen/1")"
 
 echo "status_snapshot: gather emits a complete, correctly-shaped snapshot"
+
+EMPTY_SNAP="$(mktemp)"
+empty_rc=0; ./pr-agent _gather 0 >"$EMPTY_SNAP" || empty_rc=$?
+check "gather survives empty marker"   "0" "$empty_rc"
+check "empty marker is interrupted"    "interrupted" "$(jq -r '.prs[] | select(.n==1) | .agent // empty' "$EMPTY_SNAP" 2>/dev/null || true)"
+rm -f "$D/running/1"
+: >"$GH_LOG"   # count only the canonical snapshot gather below
 
 SNAP="$(mktemp)"
 ./pr-agent _gather 0 >"$SNAP"
@@ -176,6 +186,21 @@ SNAP_PIN="$(mktemp)"
 PR_AGENT_MODEL=swe ./pr-agent _gather 0 >"$SNAP_PIN"
 check "pinned full-snapshot extras"    "true" "$(jq -r '.cfg.extras | contains("· model swe")' "$SNAP_PIN")"
 check "pinned full-snapshot model"     "swe" "$(jq -r '.prs[] | select(.n==2) | .model' "$SNAP_PIN")"
+
+echo "status_snapshot: lock liveness gates the reading marker"
+
+mkdir -p "$D/locks/1" "$D/locks/2"
+echo 999999 >"$D/locks/1/owner"
+sleep 30 & live_lock_pid=$!
+echo "$live_lock_pid" >"$D/locks/2/owner"
+SNAP_LOCKS="$(mktemp)"
+./pr-agent _gather 0 >"$SNAP_LOCKS"
+kill "$live_lock_pid" 2>/dev/null || true
+wait "$live_lock_pid" 2>/dev/null || true
+check "dead-owner lock not reading"    "" "$(jq -r '.prs[] | select(.n==1) | .agent' "$SNAP_LOCKS")"
+check "live-owner lock reads"          "reading" "$(jq -r '.prs[] | select(.n==2) | .agent' "$SNAP_LOCKS")"
+rm -f "$D/locks/1/owner" "$D/locks/2/owner"
+rmdir "$D/locks/1" "$D/locks/2" 2>/dev/null || true
 
 echo "status_snapshot: layout is pure and repeatable"
 
