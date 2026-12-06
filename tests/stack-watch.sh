@@ -209,6 +209,9 @@ echo 999999 >"$SDS/locks/.stale.dead.1/owner"
 echo "pid 1 new" >"$SDS/running/10"
 echo "$livepid 1 new" >"$SDS/running/11"
 : >"$SDS/running/12"
+echo partial >"$SDS/running/.tmp.fresh"
+echo partial >"$SDS/running/.tmp.stale"
+touch -t 202001010000 "$SDS/running/.tmp.stale"
 sweep_rc=0
 env -i PATH=/usr/bin:/bin STATE_DIR="$SDS" bash -c '
   set -euo pipefail
@@ -226,6 +229,8 @@ check "live-owner stale-break victim swept" "0" "$([ -d "$SDS/locks/.stale.live.
 check "orphaned running marker swept"       "0" "$([ -f "$SDS/running/10" ] && echo 1 || echo 0)"
 check "live running marker preserved"       "1" "$([ -f "$SDS/running/11" ] && echo 1 || echo 0)"
 check "empty running marker swept"          "0" "$([ -f "$SDS/running/12" ] && echo 1 || echo 0)"
+check "fresh marker temp preserved"         "1" "$([ -f "$SDS/running/.tmp.fresh" ] && echo 1 || echo 0)"
+check "stale marker temp swept"             "0" "$([ -f "$SDS/running/.tmp.stale" ] && echo 1 || echo 0)"
 
 echo "stack-watch: kill_agents survives an empty running marker"
 

@@ -390,6 +390,7 @@ with_lock() { # lockdir cmd... -> run cmd while holding a mkdir lock (stale lock
 
 RUN_LOCK_STALE_SECS="${PR_AGENT_LOCK_STALE:-10}"
 [[ "$RUN_LOCK_STALE_SECS" =~ ^[0-9]+$ ]] || RUN_LOCK_STALE_SECS=10
+RUNNING_TMP_STALE_SECS=10
 
 run_lock_live() { # name -> 0 when locks/<name> belongs to a live owner or is still in its creation window
   local l="$STATE_DIR/locks/$1" owner age
@@ -3023,8 +3024,8 @@ pr_sig() { # pr -> change signature (updatedAt + head + CI + mergeability)
   jq -r --argjson n "$1" 'select(.number == $n) | "\(.updated)|\(.head)|\(.ci)|\(.mergeable)"' "$PRS_CACHE" | head -1
 }
 
-watch_sweep_orphans() { # -> clear dead running markers, stale locks, and stale-break residue while preserving live lock owners/agents
-  local lock name victim marker apid
+watch_sweep_orphans() { # -> clear dead running markers, stale locks, and stale-break/marker-publish residue while preserving live lock owners/agents
+  local lock name victim marker apid tmp tmp_age now
   for lock in "$STATE_DIR"/locks/*; do
     [ -d "$lock" ] || continue
     name="${lock##*/}"
@@ -3033,6 +3034,12 @@ watch_sweep_orphans() { # -> clear dead running markers, stale locks, and stale-
   for victim in "$STATE_DIR"/locks/.stale.*; do
     [ -e "$victim" ] || continue
     rm -rf "$victim" 2>/dev/null || true   # victims never become legitimate locks again, even when their owner pid is live
+  done
+  now="$(date +%s)"
+  for tmp in "$STATE_DIR"/running/.tmp.*; do
+    [ -f "$tmp" ] || continue
+    tmp_age=$(( now - $(stat -f %m "$tmp" 2>/dev/null || echo "$now") ))
+    if [ "$tmp_age" -ge "${RUNNING_TMP_STALE_SECS:-10}" ]; then rm -f "$tmp" 2>/dev/null || true; fi
   done
   for marker in "$STATE_DIR"/running/*; do
     [ -f "$marker" ] || continue
