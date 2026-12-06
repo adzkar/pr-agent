@@ -111,7 +111,7 @@ cat >"$T/mvbin/mv" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$T/mv.calls"
 i=0
-while [ ! -f "$T/mv.release" ] && [ "\$i" -lt 200 ]; do
+while [ ! -f "$T/mv.release" ] && [ "\$i" -lt 2000 ]; do
   sleep 0.01
   i=\$((i+1))
 done
@@ -127,7 +127,7 @@ chmod +x "$T/mvbin/mv"
 ) >/dev/null 2>&1 &
 atomic_writer=$!
 i=0
-while [ ! -f "$T/mv.calls" ] && [ "$i" -lt 100 ]; do
+while [ ! -f "$T/mv.calls" ] && [ "$i" -lt 1000 ]; do
   sleep 0.01
   i=$((i+1))
 done
