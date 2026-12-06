@@ -41,8 +41,9 @@ The feature needed to do four things together:
    path, including pre-existing sessions.
 3. Pass model identifiers verbatim, including aliases, dashed variants, and
    reasoning-level suffixes.
-4. Display the pin verbatim when pinned; display the live CLI configured
-   default for unpinned sessions when readable.
+4. Display the configured pin when pinned, stripping control characters only
+   for safe rendering; display the live CLI configured default for unpinned
+   sessions when readable.
 5. Validate write-time candidates only on a best-effort basis, never turning
    a local configuration action into a fragile network or CLI-version
    dependency.
@@ -104,12 +105,14 @@ The scratch evidence chain was:
    Claude Sonnet 5.5 for that run. The next plain resume reverted to the
    configured default. Nothing about the override persists in the session.
 3. **The effective default is Devin's mutable `agent.model` configuration.**
-   The CLI rewrites `~/.config/devin/config.json` when models are switched
-   interactively. During normal use the value was observed drifting from
-   `swe-2-1-max` to `claude-sonnet-5-5-medium` and back within about 25
-   minutes. `--config` files received similar in-place write-backs adding
-   keys such as `org_id`, `shell`, and `theme_mode`. Unpinned automation
-   therefore floats with whatever was last selected anywhere on the machine.
+   The CLI rewrites its active config file
+   (`$XDG_CONFIG_HOME/devin/config.json`, or `~/.config/devin/config.json`
+   when XDG is unset) when models are switched interactively. During normal
+   use the value was observed drifting from `swe-2-1-max` to
+   `claude-sonnet-5-5-medium` and back within about 25 minutes. `--config`
+   files received similar in-place write-backs adding keys such as `org_id`,
+   `shell`, and `theme_mode`. Unpinned automation therefore floats with
+   whatever was last selected anywhere on the machine.
 4. **`sessions.model` is creation-time archaeology.** The sessions-index
    column records the creation-time resolution and was not updated by plain
    print-mode resumes or `--model` override resumes. It is not evidence of
@@ -243,12 +246,16 @@ migration is needed.
 
 ### D4 — Pin-authoritative, live-default-aware status display
 
-When `MODEL` is non-empty, the status `MODEL` column prints the pin verbatim
-for every mapped session. The pin wins before the test probe seam, before the
-CLI-config lookup, and before any sessions-index work. Verbatim display is
-the only honest representation: a short alias or reasoning suffix may resolve
-to different concrete models over time, and rewriting it locally would invent
-precision `pr-agent` does not have.
+When `MODEL` survives control-character stripping as non-empty, the status
+`MODEL` column prints that sanitized form for every mapped session. That
+stripping is display hygiene only: valid aliases and reasoning suffixes
+remain exactly as configured, because rewriting them locally would invent
+precision `pr-agent` does not have. A surviving non-empty pin wins before
+the test probe seam, before the CLI-config lookup, and before any
+sessions-index work. If a hand-edited or exported raw value consists only
+of control characters, nothing truthful remains to display; the lookup
+deliberately treats it as unpinned evidence and falls through to the
+probe/config chain rather than emitting a blank or terminal control bytes.
 
 Rows with no mapped session id continue to show `—`; no invocation has been
 served yet, although the pin will govern the first one.
@@ -256,14 +263,16 @@ served yet, although the pin will govern the first one.
 For unpinned repositories the as-built display follows the selected
 truthfulness option rather than preserving creation-time evidence as primary:
 it reads Devin's live configured `agent.model` offline from the CLI config
-and uses that for print-mode rows. If the config is missing or unreadable,
-the bounded lookup falls back to sessions-index evidence when sqlite3 and the
-schema are usable and a session id is mapped. That evidence is matched
-conservatively on the exact session id and worktree (with the repository
-directory as the legacy fallback context), followed by any pre-existing
-map/cache evidence and finally the layout-level `unknown` label. Router
-values such as `adaptive` remain `adaptive`; the column never infers a
-concrete router choice.
+and uses that for print-mode rows. The reader honors the XDG config location
+(and the documented override), tolerates JSONC comments and trailing commas,
+and sanitizes control characters from the value it renders. If the config is
+missing, malformed, or otherwise unreadable, the bounded lookup falls back to
+sessions-index evidence when sqlite3 and the schema are usable and a session
+id is mapped. That evidence is matched conservatively on the exact session id
+and worktree (with the repository directory as the legacy fallback context),
+followed by any pre-existing map/cache evidence and finally the layout-level
+`unknown` label. Router values such as `adaptive` remain `adaptive`; the
+column never infers a concrete router choice.
 
 The unpinned display cannot reconstruct a watcher process's inherited
 `DEVIN_MODEL` after the fact. Reading the CLI config file is the stable,
@@ -278,9 +287,10 @@ is deliberate under D7.
 ### D5 — Header visibility
 
 A non-empty pin also joins both status-header construction paths as
-`· model <pin>`, including the loading frame emitted before the first gather
-completes. The two paths must emit the same extras string so the first frame
-does not omit or reorder the pin.
+`· model <pin>`, using the same control-character-stripped display form and
+including the loading frame emitted before the first gather completes. The
+two paths must emit the same extras string so the first frame does not omit
+or reorder the pin.
 
 - **Alternative rejected:** Row-only display — a repository-wide control
   would be easy to miss when scrolling, before the first gather, or when the
