@@ -1,7 +1,7 @@
 # pr-agent — agent rules
 
 > Read this before editing. The whole tool is **one file**: `pr-agent`
-> (~5300 lines of bash). The canonical docs are `README.md` (usage) and
+> (~5900 lines of bash). The canonical docs are `README.md` (usage) and
 > `docs/ARCHITECTURE.md` (code map + flows) — read the architecture doc
 > before touching anything past line 100.
 
@@ -13,31 +13,32 @@
 | `README.md` | User docs: install, commands, dashboard, config |
 | `docs/ARCHITECTURE.md` | Code structure map, state files, execution flows |
 | `docs/RELEASING.md` | Step-by-step release guide for maintainers |
-| `docs/adr/` | Architecture Decision Records (`0001-reviewer-bot-init.md`, etc.) |
+| `docs/adr/` | Architecture Decision Records (`0001-reviewer-bot-init.md`, `0002-stacked-pr-merge.md`, `0003-model-pin.md`) |
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |
 | `tests/` | `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — extracted-function harness for `maybe_update_check`/`pending_update_version` |
-| `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle (local git only) |
+| `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle, non-PR GC validation, and manual run/tell live-vs-stale lock gates (local git only) |
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
-| `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, auto-merge fallback, capability/refusal parking and backoff, topology persistence/resume, sequential style, cascade verification/strays, executor-lock coverage/contention |
-| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion |
+| `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, pinned-head auto-merge polling/fallback, capability/refusal parking and backoff, topology persistence + in-flight/`merge_refused` resumes including external completion, sequential style, cascade verification/strays, executor-lock coverage/contention |
+| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, serialized stale-lock recovery under racing breakers/externally held mutexes, ownership-checked releases, failed-adoption handoff rollback, live-lock/live-agent startup sweeps with `.stale.*` cleanup, empty-marker-tolerant sweep/`kill_agents` cleanup, aged marker-publish temp-residue cleanup, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
 | `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
+| `tests/model-init.sh` | Extracted-function fixtures for model-pin init primitives — `normalize_model_input` grammar/`inherit` canonicalization, `del_config_value` targeted deletion, and `probe_model_candidate`'s bounded decision table/scratch cwd/temp reaping with stubbed `devin` (bash only) |
 | `tests/init-detect.sh` | Extracted-function fixtures for `detect_reviewer_bots` — stubbed-`gh` GraphQL payloads: typename-based bot identification + `[bot]` synthesis, user/null exclusion, state filtering, grouping/ordering/cap, failure + timeout survival |
-| `tests/init-command.sh` | Scratch-state + stubbed-`gh` end-to-end for `pr-agent init` — positional/none/invalid inputs, noninteractive die, replacement/env/watcher warnings, suffixless + 404-only warn-only checks, repo resolution, config-only writes |
-| `tests/init-pty.sh` + `tests/init_pty.py` | Real-PTY interactive fixtures for `pr-agent init` and the `on` prompt — candidate selection, mixed/manual input, typo re-prompting, blank/quit/Ctrl-C/EOF aborts with zero writes and no temp leaks, parent-owned TMPDIR staging of the candidates file, candidate-observed existence-check skip (the master must be drained while reaping — macOS pty session leaders cannot exit with unread output queued) |
-| `tests/init-on.sh` | Scratch-state + stubbed-`gh`/`devin`/`nohup` fixtures for the `cmd_on` bots gate — noninteractive fail-closed, AUTHOR_FILTER/env/saved/`none` bypasses, empty-`CFG_BOTS` fallthrough, validation/devin-preflight ordering, env migration pinning |
+| `tests/init-command.sh` | Scratch-state + stubbed-`gh`/`devin` end-to-end for `pr-agent init` — positional/none/invalid inputs, scriptable `--model`/env pins, `inherit` deletion, invalid-input zero-write ordering, unverifiable-probe fail-open acceptance, noninteractive die, replacement/env/watcher warnings, suffixless + 404-only warn-only checks, repo resolution, config-only writes |
+| `tests/init-pty.sh` + `tests/init_pty.py` | Real-PTY interactive fixtures for `pr-agent init` and the `on` prompt — candidate selection, mixed/manual input, typo re-prompting, optional model valid/invalid/unknown/skip/inherit answers, blank/quit/Ctrl-C/EOF aborts, collect-then-write zero-write guarantees and no temp leaks, model-only flag/env paths that never prompt even on a tty, parent-owned TMPDIR staging, first-run `on` in-process model sync, candidate-observed existence-check skip (the master must be drained while reaping — macOS pty session leaders cannot exit with unread output queued) |
+| `tests/init-on.sh` | Scratch-state + stubbed-`gh`/`devin`/`nohup` fixtures for the `cmd_on` bots gate — noninteractive fail-closed, AUTHOR_FILTER/env/saved/`none` bypasses, empty-`CFG_BOTS` fallthrough, validation/devin-preflight ordering, env migration pinning including `PR_AGENT_MODEL` |
 | `tests/review_verdict.sh` | Fixture checks for the `PR_JQ` `.review` verdict derivation (jq only) |
 | `tests/author_match.sh` | Extracted-function fixtures for case-insensitive author/login matching (jq only) |
 | `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
 | `tests/display-settings.sh` | Extracted-function fixtures for the settings resolver — precedence, `SRC_*` provenance, invalid-input notes (bash only) |
-| `tests/devin-flags.sh` | Extracted-function fixtures for `devin_flags` — exact permission/model/sandbox emission ordering, the deliberate whitespace word-splitting failure mode, and fresh/resume `run_agent` argv shapes with a stubbed `devin` (bash only) |
-| `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, layout purity, incomplete-snapshot rejection, concurrent gathers |
+| `tests/devin-flags.sh` | Extracted-function fixtures for `devin_flags` — exact permission/model/sandbox emission ordering, the deliberate whitespace word-splitting failure mode, fresh/resume `run_agent` argv shapes with a stubbed `devin`, and atomic running-marker publication (bash only) |
+| `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, empty-running-marker interruption fallback, pinned full/loading header extras, lock-liveness reading markers, layout purity, incomplete-snapshot rejection, concurrent gathers |
 | `tests/status_grid.sh` | Handcrafted-snapshot fixtures driving `_layout` — logical-grid geometry (measured columns, TITLE allocation, optional LAST RUN/SESSION, pinned `TITLE_W`), bounded projection + `hoff`, blank-cell continuations, unicode/ANSI cells, compact tiny-terminal state |
 | `tests/status_nav.sh` | Extracted-function fixtures for the `-w` machinery — the `status_key` byte→key decoder (CSI/SS3, partial sequences, unknown-final requeue), `key_nav` clamps, `status_anchor` re-anchoring across rebuilds/evictions/resizes, `status_meta` geometry + record anchors |
-| `tests/status_model.sh` | Scratch-state + real-sqlite fixtures for the session-model adapter — exact sid+worktree match, selected-model/router truthfulness (`adaptive` stays `adaptive`), switch/reset refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, missing/corrupt/old-schema/`sqlite3`-less sources degrade to `unknown`, read-only acquisition |
-| `tests/status_pty.sh` + `tests/status_pty.py` | Real-PTY end-to-end for `status -w` — seeded scratch state (ten wrap-length records, one CJK) + stubbed `gh`/`mktemp`; two-axis navigation and bounds, frame physically bounded at every size, compact safe state, alt-screen/cursor/termios restoration on `q`, SIGINT, SIGTERM, and input EOF, `NO_COLOR`, garbage input, garbage `-w` intervals, `TERM=dumb` capability loss, legacy saved caps honored under `-w`, redirected-stdio single-snapshot checks, quit during persistent gather failure, mid-gather-SIGINT tempfile cleanup, worker bound-out keeps the stale snapshot, sustained key bursts can't postpone the refresh deadline, a hung model probe can't stall records, tempfile-leak asserts, and the "navigation never gathers" bound |
+| `tests/status_model.sh` | Scratch-state + real-sqlite + isolated-HOME fixtures for the MODEL source chain — pin authority/probe skip/header extras/control-byte stripping plus control-only-pin fallthrough, live Devin-config default precedence and drift including XDG relocation plus JSONC comment/trailing-comma tolerance (including split block terminators), exact sid+worktree sessions fallback matching, router truthfulness (`adaptive` stays `adaptive`), switch/reset refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, missing/corrupt/old-schema/`sqlite3`-less sources degrade to `unknown`, read-only acquisition |
+| `tests/status_pty.sh` + `tests/status_pty.py` | Real-PTY end-to-end for `status -w` — seeded scratch state (ten wrap-length records, one CJK) + stubbed `gh`/`mktemp`; two-axis navigation and bounds, frame physically bounded at every size, compact safe state, alt-screen/cursor/termios restoration on `q`, SIGINT, SIGTERM, and input EOF, `NO_COLOR`, garbage input, garbage `-w` intervals, `TERM=dumb` capability loss, legacy saved caps honored under `-w`, redirected-stdio single-snapshot checks, quit during persistent gather failure, mid-gather-SIGINT tempfile cleanup, worker bound-out keeps the stale snapshot, sustained key bursts can't postpone the refresh deadline, a MODEL pin appears in the first loading frame, a hung model probe can't stall records, tempfile-leak asserts, and the "navigation never gathers" bound |
 | `tests/upgrade.sh` | Upgrade-survival fixtures — a headerless pre-v2 config resolves saved/inert-marked values and stays byte-identical through `config`/`status`, old map/seen/log/session state survives gather + layout, a simulated older watcher's writes coexist (only the allowed blocked-flag maintenance differs), and a real `v0.3.0` binary rolled back onto post-upgrade state keeps working |
 | `AGENTS.md` | This file |
 
@@ -79,7 +80,9 @@ extracts the settings resolver and checks precedence/provenance/invalid inputs;
 and checks the snapshot contract + layout purity; `tests/status_grid.sh` drives
 `_layout` over handcrafted snapshots and checks grid geometry + projection;
 `tests/status_model.sh` drives `_gather` over a real sqlite sessions index and
-checks the model adapter's matching, truthfulness, and failure fallbacks;
+an isolated HOME, checking the MODEL source chain's pin/default/fallback
+precedence, XDG/JSONC config tolerance, matching, truthfulness, and failure
+fallbacks;
 `tests/upgrade.sh` runs a pre-milestone install's config + state + a rolled-back
 release through the new status. Minimum checks:
 
@@ -90,11 +93,12 @@ shellcheck pr-agent release 2>/dev/null || true # lint if available
 tests/smoke.sh                         # worktree-blocked lifecycle in a scratch repo (no gh)
 tests/stack-detect.sh                  # stacked-chain detection/gate/containment/report fixtures (stubbed gh)
 tests/stack-restack.sh                 # restack engine fixtures (scratch git remotes, stubbed gh, python3 interrupt fixture)
-tests/stack-merge.sh                   # merge orchestration/resume/refusal fixtures (stubbed gh)
-tests/stack-watch.sh                   # watcher stack automation + chain-owned sync exclusion fixtures
+tests/stack-merge.sh                   # merge orchestration/resume/refusal/auto-merge fixtures (stubbed gh)
+tests/stack-watch.sh                   # watcher stack automation + chain-owned sync/lock fixtures
 tests/devin-preflight.sh               # need_devin fail-closed fixtures (stubbed gh/launchctl/nohup)
 tests/init-parser.sh                   # reviewer-bot input parser fixtures (no gh)
 tests/init-config.sh                   # targeted config-writer fixtures (no gh)
+tests/model-init.sh                    # model init parser/deletion/probe fixtures (no gh)
 tests/init-detect.sh                   # GraphQL detection fixtures (stubbed gh)
 tests/init-command.sh                  # pr-agent init end-to-end (stubbed gh, temp HOME)
 tests/init-pty.sh                      # real-PTY interactive init fixtures (needs python3)
@@ -107,7 +111,7 @@ tests/devin-flags.sh                   # devin_flags emission fixtures (no gh/de
 tests/status_snapshot.sh               # gather/snapshot/layout fixtures (stubbed gh)
 tests/status_grid.sh                   # grid geometry + projection fixtures (handcrafted snapshots)
 tests/status_nav.sh                    # -w decoder/nav-clamp/anchor fixtures (extracted functions)
-tests/status_model.sh                  # sessions-index model adapter fixtures (real sqlite3)
+tests/status_model.sh                  # MODEL source-chain fixtures (real sqlite3, isolated HOME)
 tests/status_pty.sh                    # real-PTY interactive run: nav, bounds, lifecycle, NO_COLOR
 tests/upgrade.sh                       # legacy config/state/watcher/rollback survival (stubbed gh)
 ./tests/release.sh                     # release + update scenarios (run when `release` or `cmd_update` changes)
@@ -130,7 +134,11 @@ the intent.
   `mapfile`, `&>`, `${var^^}`, namerefs. Arrays via `local -a` are fine.
   Userland is BSD: `date -j -f`, `stat -f`, `sed -E` — do not "port" to GNU.
 - `set -euo pipefail` is on. Every `$( )` substitution must be failure-safe —
-  append `|| true` / `|| echo` where a nonzero exit is survivable.
+  append `|| true` / `|| echo` where a nonzero exit is survivable. Extracted
+  test functions do not inherit those shell options: a fixture that relies on
+  `errexit`/`nounset` must opt in inside its `bash -c` child (for example,
+  `set -euo pipefail` before sourcing `funcs.sh`) or it cannot fail on the
+  regression it guards.
 - Write unit separators as the escape `$'\x1f'`; never embed a literal control
   byte in source. Do not substitute tab IFS — it collapses empty fields.
 - Functions are small and carry a one-line `# args -> result` contract comment.
@@ -146,6 +154,10 @@ the intent.
 
 ## Traps that have bitten before
 
+- **`docs/ARCHITECTURE.md` line ranges drift the moment `pr-agent` changes.**
+  Refresh the code-map ranges after editing the script (`grep -n '^# --- ' pr-agent`) —
+  each section ends one line before the next banner, and even a one-line insertion
+  shifts every later section.
 - **`watch_loop` re-`cd`s every cycle, on purpose.** The `cd "$(repo_dir)"`
   at loop entry covers a deleted *launch* dir; repeating it at the top of
   `while` covers `repo_dir` itself being deleted mid-run — forked jobs in
@@ -169,6 +181,10 @@ the intent.
   frozen to `snapshot.now` via `SNOW` so repeat paints are byte-identical;
   and empty `lines`/`meta_rec` arrays need a `${#a[@]} -gt 0` guard before
   `"${a[@]}"` under bash 3.2 `set -u`.
+- **Model labels are untrusted display text.** Before a label enters a
+  `\x1f`-joined snapshot row or the header extras, strip `[:cntrl:]` so
+  config evidence, sessions evidence, or a `MODEL` pin can't smuggle a
+  field separator, newline, or terminal control.
 - **`state_cell` precedence is deliberate** — working/interrupted →
   merged/closed → `worktree_blocked` → `sync_blocked`/`sync_pending` →
   `skip_reason` (paused/round-limit/approved) → pending items → idle. The
@@ -313,7 +329,13 @@ the intent.
   cnorm/rmcup would land in the snapshot file instead of the terminal.
 - **`running/<pr>` marker = "stopped by user".** `run_agent` treats a deleted
   marker as an intentional stop (rc 3), not a crash — remove the marker before
-  killing a pid, never after.
+  killing a pid, never after. Publish markers only through
+  `write_running_marker`'s temp+`mv` path so sweeps/status never observe a
+  partially written marker. Readers must guard `read` failures (`|| apid=''` or
+  equivalent): an empty/crash-torn marker is cleanup or `interrupted`
+  evidence, never a fatal `set -e` error. Aged `.tmp.*` publish residue is
+  swept only after the conservative freshness window so an in-flight rename
+  is never pulled from under its writer.
 - **`prs_extra.jsonl` is display-only.** It holds last-known PR objects for
   tracked PRs that aged out of `prs.jsonl`'s `--limit 100` window (backfilled
   once each by `backfill_prs` — merges serialized under `prs.lock` and
@@ -386,7 +408,7 @@ the intent.
   process-level cleanup.** Record acquisitions in globals as they happen
   (`RST_LOCKS`/`RST_WT`/`RST_STACK_LOCK`), convert INT/TERM into ordinary
   exits, mask those signals inside the EXIT trap so a repeated signal cannot
-  re-enter, and let the trap rmdir only recorded locks plus remove the scratch
+  re-enter, and let the trap release only recorded locks plus remove the scratch
   worktree — a path captured with `wt="$(helper)"` must be republished to the
   global in the parent shell and cleared after successful cleanup. `RST_LOCKS`
   is the member-lock record released after the rewrite leg; `RST_STACK_LOCK`
@@ -397,6 +419,40 @@ the intent.
   `restack_run`; fixtures: `tests/stack-merge.sh` executor-lock checks,
   `tests/stack-watch.sh` drift/refork checks, and `tests/stack-restack.sh`
   contention/interruption checks.
+- **`run_lock_*` is the only `locks/<name>` interface.** Busy and display
+  gates use `run_lock_live`, never a raw directory test: a dead-owner or
+  aged ownerless lock is stale evidence, while a live owner's lock must
+  survive watcher startup and foreign cleanup. Break stale locks only
+  through `run_lock_acquire`/`run_lock_break_stale`: they hold the
+  persistent `locks/.mutex` kernel mutex (`lockf` on fd 9) across the stale
+  check → atomic move-aside → recreate → claim sequence, so a competing
+  breaker cannot steal a just-recreated lock. The mutex is held only inside
+  those short critical sections — never fork a long-lived child
+  while fd 9 is open, because the inherited descriptor keeps the kernel
+  lock. Never use an rm-owner → rmdir sequence at the shared path.
+  Release through ownership-checked
+  `run_lock_release` so an old owner cannot delete a re-acquired lock.
+  Release is real-process-identity-bound just like acquisition: invoking it
+  in a subshell/command substitution different from the claimant silently
+  no-ops. `run_lock_release_inherited` is only for prelocked-child handoff
+  rollback before mutation — it accepts the child or its immediate parent
+  under the recovery mutex, and must not become a general foreign-release
+  path. Acquire/claim in the process that will hold the lock: bash 3.2 has
+  no `$BASHPID`, and `run_lock_claim` derives the caller pid through a
+  directly spawned `sh` — never a `$$` fallback, which names the parent in
+  a forked child. If the claim write fails, acquisition fails closed and
+  leaves the ownerless directory for stale recovery rather than removing
+  whatever currently occupies the shared path; acquisition wrapped in
+  command substitution records that substitution's transient pid.
+  Reference fixtures: `tests/stack-watch.sh` lock-race/mutex/adoption/
+  sweep/release checks.
+- **Concurrency slots are waited for before acquiring executor locks.**
+  `stack_scan` must not sit on `locks/stack-*` or member locks while it is
+  merely queued for `CONCURRENCY`; wait for the job slot, then acquire in
+  sorted order with rollback. `run_lock_*` owner-PID metadata is what lets
+  dead-owner locks be reclaimed safely without touching live executors.
+  Reference implementation: `stack_scan` + `stack_acquire_locks`; fixtures:
+  `tests/stack-watch.sh`.
 - **A feature toggle must gate the read side, not just the writer.**
   `UPDATE_CHECK` originally only stopped `maybe_update_check` from refreshing
   `latest_release`, so a recorded pending update kept nagging forever. Gate
@@ -456,6 +512,13 @@ the intent.
   must be canonicalized to an absolute path or rejected; never assume PATH
   lookup yields `/…`. Reference implementation: `canonicalize_devin` in
   `pr-agent`; fixtures: `tests/devin-preflight.sh`.
+- **Devin CLI config files are JSONC, not strict JSON.** Offline config
+  reads must honor `XDG_CONFIG_HOME` and strip `//`/multiline `/*…*/`
+  comments plus trailing commas string-aware before `jq` — a naive
+  `s|//.*||` corrupts
+  URLs and comment-looking text inside strings. Reference implementation:
+  `jsonc_strip_comments` + `jsonc_strip_trailing_commas`; fixtures:
+  `tests/status_model.sh`.
 - **Parked resumable state must capture dispatch-affecting configuration.**
   A park before the first merge leg still has to persist every input the
   resume dispatch needs — the capability gate writes `stack_merge_style_used`
@@ -464,6 +527,14 @@ the intent.
   keys are authoritative: a re-park must not overwrite them from the current
   env. Reference implementation: `stack_merge_run`; fixtures:
   `tests/stack-merge.sh`'s gate-park resume.
+- **Parked chains may have been completed externally.** A `merge_refused`
+  resume must live-check the persisted tip before any gate: a merged tip
+  enters `verifying` so the normal cascade can finish, while a still-open
+  tip resumes its recorded merge leg. Do not let the pre-merge member gate
+  reject MERGED members as stale, and keep the capability check before any
+  retarget so a still-disabled chain cannot mutate. Reference
+  implementation: `stack_merge_run_locked`; fixtures:
+  `tests/stack-merge.sh`'s hand-completed park.
 
 ## Commit style
 

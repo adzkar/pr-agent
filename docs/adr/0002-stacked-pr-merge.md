@@ -164,12 +164,14 @@ watcher/merge-leg refinements re-checked after branch convergence
     ordering.** `stack_scan` copies its mechanics (cache-driven scan,
     keyed backoff, `CONCURRENCY`-bounded forks) but runs *before* it in
     `watch_loop` so a ready chain wins its bottom PR over a redundant
-    sync agent session, acquires member `locks/<pr>` in sorted ascending
-    PR-number order synchronously before forking (plus
-    `locks/stack-<bottom>`), and `sync_scan` in turn skips — in report,
-    apply, and watch modes, even when `STACK_MERGE=off` — any member of a
-    chain frozen by `chain_frozen` (`merging`/`verifying` plus parked
-    `merge_blocked`/`merge_refused`), because an in-flight or parked
+    sync agent session. The parent waits for a `CONCURRENCY` slot, then
+    acquires member `locks/<pr>` in sorted ascending PR-number order
+    synchronously before forking (plus `locks/stack-<bottom>`), so no
+    chain holds locks while merely queued. `sync_scan` in turn skips — in
+    report, apply, and watch modes, even when `STACK_MERGE=off` — any
+    member of a chain frozen by `chain_frozen` (`merging`/`verifying`
+    plus parked `merge_blocked`/`merge_refused`), and clears stale
+    `sync_pending` on those members, because an in-flight or parked
     cascade owns its members regardless of how it started.
 11. **Fixture constraints that shaped the implementation.** Internal row
     serialization uses `\x1f` throughout (tab is Bash IFS whitespace and
@@ -177,9 +179,10 @@ watcher/merge-leg refinements re-checked after branch convergence
     `pr-agent` — the implementation deduplicated it to a single
     declaration (the duplicate was verbatim). `resolve_enum` had to join
     `tests/display-settings.sh`'s sed extraction list. `watch_loop`'s
-    in-loop `cd` discipline is preserved. `watch_loop`'s startup lock
-    sweep (`rm -rf "$STATE_DIR"/locks/*/`) automatically cleans orphaned
-    `locks/stack-*` directories after a crashed watcher.
+    in-loop `cd` discipline is preserved. Its startup sweep is owner-aware
+    rather than a blanket `rm -rf`: live/manual executors keep their locks,
+    stale directories are moved aside under the serialized recovery mutex,
+    and dead-owner remnants can be reclaimed without another restart.
 12. **Extraction harnesses are sensitive to one-line functions.** A
     recurrent test-authoring trap: `sed -n '/^fn()/,/^}/p'` ranges never
     close for one-line functions like `map_set() { ...; }` (the closing
@@ -266,24 +269,32 @@ automation requires `STACK_MERGE=auto` explicitly. Both enum keys join
 marker involvement.
 
 **D6 — Chain execution is race-free and non-blocking in watch mode.**
-Any member with a live `running/` marker or held `locks/<pr>` defers the
-whole chain. `stack_merge_run` is the executor-lock boundary: every
+Any member with a live `running/` marker or live `locks/<pr>` owner defers
+the whole chain. `stack_merge_run` is the executor-lock boundary: every
 orchestration invocation holds `locks/stack-<bottom>` across whichever
 restack, merge, or verification steps it performs, so concurrent manual
 applies, watch children, and resumes defer rc 2 instead of entering the
-same cascade twice. In `watch_loop`,
-`stack_scan` runs before `sync_scan`; the parent acquires
-`locks/stack-<bottom>` plus sorted member locks synchronously (rolling
-back partial acquisitions — no TOCTOU), then forks the child. The child
-runs with `PRAGENT_STACK_PRELOCKED=1`, and `PRAGENT_STACK_MEMBERS`
-records the parent's exact acquisition list: membership drift while
-locked defers rather than rewriting or releasing foreign locks. Member
-locks are released immediately after a rewrite leg when one runs; the
-chain lock stays held until the orchestrator returns or the child exits,
-and the exit trap sweeps any member locks left by early deferral or
-no-restack paths. In watch mode every state transition is non-blocking —
-one step per chain per cycle, never a sleep-poll — so a waiting stack never
-occupies a `CONCURRENCY` slot.
+same cascade twice. `locks/*` carry an `owner` PID: a dead owner or an
+ownerless lock outside its creation window can be broken and reclaimed,
+while a live owner is never removed. The stale check, atomic move-aside,
+recreation, and owner claim are serialized through a persistent `lockf`
+mutex, so a competing breaker cannot move aside a just-recreated lock. In
+`watch_loop`, `stack_scan` runs before `sync_scan`; the parent waits for a
+`CONCURRENCY` slot first, then acquires `locks/stack-<bottom>` plus
+sorted member locks synchronously (rolling back partial acquisitions —
+no TOCTOU and no locks held while queued), then forks the child. The child
+must claim every lock owner before mutation; if adoption fails, it rolls
+the handoff back with a serialized parent-aware release (or leaves a
+truncated ownerless lock for normal stale recovery) and retries on a later
+cycle. A successful child runs with `PRAGENT_STACK_PRELOCKED=1`, and
+`PRAGENT_STACK_MEMBERS` records the parent's exact acquisition list:
+membership drift while locked defers rather than rewriting or releasing
+foreign locks. Member locks are released immediately after a rewrite leg
+when one runs; the chain lock stays held until the orchestrator returns or
+the child exits, and the exit trap sweeps any member locks left by early
+deferral or no-restack paths. In watch mode every state transition is
+non-blocking — one step per chain per cycle, never a sleep-poll — so a
+waiting stack never occupies a `CONCURRENCY` slot.
 
 **D7 — Idempotency keys on chain state.** `stack_key` is the SHA-256 of
 ordered `<number>:<head>` lines plus `base:<dest-sha>` when resolvable,
@@ -311,11 +322,17 @@ checks, still-unknown mergeability, or an armed auto-merge stay neutral
 retries; unexplained refusals count per pinned head key and park the
 chain as `merge_refused` at `MAX_FAILS` with a deduplicated comment
 plus notification. A confirmed missing merge-commit capability parks
-immediately instead. Parking freezes the chain topology and configured
-style, excludes its members from fresh topology discovery in every mode
-and from `sync_scan`, and never forces anything. Watch automation leaves
-the parked chain manual. A manual resume re-pins the live head while
-preserving the original tip base for the unwind recipe.
+immediately instead. Before invoking `gh pr merge`, the merge leg checks
+for an already-armed auto-merge request on the pinned live head; an armed
+request is polled rather than re-armed, and a stale request on another
+head does not suppress the pinned merge. Parking freezes the chain
+topology and configured style, excludes its members from fresh topology
+discovery in every mode and from `sync_scan`, and never forces anything.
+Watch automation leaves the parked chain manual. A manual resume re-pins
+the live head while preserving the original tip base for the unwind
+recipe; it first recognizes an externally merged tip and resumes through
+cascade verification rather than re-running the stale member gate, while a
+still-disabled merge capability parks again before any retarget.
 
 ### Diverged from the original draft
 
@@ -332,10 +349,13 @@ shipped:
    members legitimately flip MERGED mid-cascade — that is progress, not
    a regression — so chains in
    `merging`/`verifying`/`merge_blocked`/`merge_refused` resume without
-   re-gating. A `merge_refused` resume re-pins the live head and re-reads
-   the live tip base while preserving `stack_orig_tip_base` for the unwind
-   recipe; a successful re-restack re-marks the phase `merge_refused`
-   rather than erasing the park.
+   re-gating. A `merge_refused` resume first live-checks the persisted tip:
+   a merged tip moves the frozen member list to `verifying` and enters the
+   normal cascade, while an open tip re-pins the live head and re-reads the
+   live tip base while preserving `stack_orig_tip_base` for the unwind
+   recipe. The merge-capability check still runs before any retarget;
+   a successful re-restack re-marks the phase `merge_refused` rather than
+   erasing the park.
 4. **`merge_blocked` re-verifies on re-run** rather than deadlocking on
    a "resolve first" message — the strays may have been merged manually,
    and the dedupe key still caps comments at one per chain state.
@@ -415,7 +435,12 @@ the default configuration are none: nothing happens until the user runs
 `pr-agent stack --apply` or sets `STACK_MERGE=auto`. `pr-agent reset N`
 clears the `stack_*` keys along with existing sync/session state.
 `watch_loop`'s startup lock sweep cleans orphaned `locks/stack-*` after
-crashed watchers.
+crashed watchers, but it consults owner metadata first: live/manual
+executor locks remain protected by their owner PID, stale directories are
+moved aside under the serialized recovery mutex before removal so competing
+breakers cannot both win or steal a just-recreated lock, dead-owner remnants
+can be reclaimed without another restart, and ownership-checked releases
+cannot delete a lock re-acquired by another executor.
 
 ## Rollout and verification summary
 
@@ -435,17 +460,22 @@ Landed as four stacked implementation layers, each with its own harness:
    backoff and reset, deferral on agents/locks.
 3. **Merge execution** (`tests/stack-merge.sh`) — stubbed-`gh` shim with
    a call log: tip-merge happy path (exactly one retarget,
-   `--match-head-commit` pinning, never squash), auto-merge fallbacks,
-   capability gate and refusal backoff/parking, topology/style freezing,
-   approval regression halt, in-flight resume across retargeting, cascade
-   strays with deduplicated comment, executor-lock coverage, sequential
-   order, settings resolution.
+   `--match-head-commit` pinning, never squash), auto-merge fallbacks and
+   pinned-head armed polling without repeat merge calls, capability gate
+   and refusal backoff/parking, topology/style freezing, approval
+   regression halt, in-flight and `merge_refused` resumes (including an
+   externally completed chain), cascade strays with deduplicated comment,
+   executor-lock coverage, sequential order, settings resolution.
 4. **Watcher automation** (`tests/stack-watch.sh`) — extracted-function
    scan gating: off-by-default, readiness/scope/pause enforcement,
    idle/lock deferral, blocked-key skip, synchronous sorted lock
-   acquisition with rollback, executor-lock ownership across merge legs,
-   membership-drift safety, and `sync_scan` in-flight/parked-chain
-   exclusion.
+   acquisition after the `CONCURRENCY` slot with rollback, serialized
+   stale-lock recovery under racing breakers and an externally held mutex,
+   ownership-checked releases, failed-adoption handoff rollback,
+   live-lock/live-agent-preserving startup sweeps with `.stale.*` residue
+   cleanup, executor-lock ownership across merge legs,
+   membership-drift safety, and `sync_scan` in-flight/parked-chain exclusion
+   with stale `sync_pending` cleanup.
 
 All harnesses pass on macOS Bash 3.2 alongside the pre-existing suite
 (`smoke`, `review_verdict`, `author_match`, `title_wrap`,

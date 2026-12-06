@@ -24,9 +24,14 @@ export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t \
        GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 export PR_AGENT_SESSIONS_DB="/nonexistent-sessions.db"   # hermetic: no developer sessions.db leaks in
 unset PR_AGENT_MODEL_LOOKUP
+unset PR_AGENT_MODEL
+unset PR_AGENT_DEVIN_CONFIG   # nor an ambient Devin config override
+unset XDG_CONFIG_HOME         # nor an ambient XDG config relocation
 G="$(mktemp -d /tmp/pr-agent-upg-gh.XXXXXX)"
 R="$(mktemp -d /tmp/pr-agent-upg-repo.XXXXXX)"
-trap 'rm -rf "$PR_AGENT_STATE_DIR" "$G" "$R"' EXIT
+H="$(mktemp -d /tmp/pr-agent-upg-home.XXXXXX)"
+export HOME="$H"   # hermetic: no developer Devin config leaks into model evidence
+trap 'rm -rf "$PR_AGENT_STATE_DIR" "$G" "$R" "$H"' EXIT
 
 # stub gh — `pr list` prints $GH_STUB_LIST; everything else stays quiet
 cat >"$G/gh" <<'STUB'
@@ -118,9 +123,11 @@ check "cap reaches snapshot"        "2"   "$(jq -r '.cfg.table_rows' "$SNAP")"
 check "title cap reaches snapshot"  "5"   "$(jq -r '.cfg.title_lines' "$SNAP")"
 check "pinned width reaches snapshot" "40" "$(jq -r '.cfg.title_w' "$SNAP")"
 check "config byte-identical after status" "$cfgsum" "$(md5 -q "$D/config")"
+check "read-only status adds no CFG_MODEL" "0" "$(grep -c '^CFG_MODEL=' "$D/config" 2>/dev/null || true)"
 
 FRAME="$(./pr-agent _layout "$SNAP" 160)"
 check_in "cap row honors saved cap" "$FRAME" '… 3 more (3 open) — TABLE_ROWS=2'
+check "layout adds no CFG_MODEL" "0" "$(grep -c '^CFG_MODEL=' "$D/config" 2>/dev/null || true)"
 
 # invalid saved numerics degrade to the default with a note — file untouched;
 # a display-key marker still demotes (that's the marker contract, v2 or not).

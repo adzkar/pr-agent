@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """PTY driver for `pr-agent status -w` — spawns the tool on a real pty and
 exercises the interactive viewport: key navigation, bounds, resize, small
-terminal, NO_COLOR, terminal lifecycle restoration, and the instrumented
-"navigation never gathers" bound. Usage: status_pty.py REPO STATE_DIR GH_BIN
+terminal, NO_COLOR, terminal lifecycle restoration, first-frame MODEL-pin
+visibility, and the instrumented "navigation never gathers" bound.
+Usage: status_pty.py REPO STATE_DIR GH_BIN
 
 Prints one `ok`/`FAIL` line per assertion; exit status is 1 on any failure."""
 import json
@@ -873,7 +874,52 @@ def s_key_burst():
     p.close()
 
 
-# --- scenario 18: a hung model source can't stall PR data -----------------------
+# --- scenario 18: a MODEL pin is visible in the first loading frame -------------
+def s_pin_first_frame():
+    """GH_DELAY keeps the first gather out; the skeleton painted before any
+    data adoption must already carry the header pin and no session rows."""
+    wtmp = os.path.join(STATE, "wtmp-pin")
+    os.makedirs(wtmp)
+    pids_file = os.path.join(STATE, "gh-pin.pids")
+    open(pids_file, "w").close()
+    d = os.path.join(STATE, "repos", "test__pty")
+    for f in ("prs.jsonl", "status_pending"):   # stale caches -> the gather
+        try:                                    # reaches a gh call and hangs
+            os.utime(os.path.join(d, f), (0, 0))
+        except OSError:
+            pass
+    p = Pty(24, 80)
+    pid = p.spawn('exec "%s" status -w 60' % TOOL,
+                  env({"MKTEMP_STUB_DIR": wtmp,
+                       "GH_DELAY": "25", "GH_PIDFILE": pids_file,
+                       "PR_AGENT_MODEL": "pin-pty"}))
+    if not p.pump_until(b"pin-pty", 8):
+        bad("pin first frame: header pin", "no pin in 8s")
+        try:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+        p.close(); return
+    frame = p.last_frame()
+    ok("pin first frame: header pin in loading frame") \
+        if b"gathering" in frame and b"#20" not in frame else \
+        bad("pin first frame: header pin in loading frame", "pin arrived only after data")
+    p.send(b"q")
+    rc = finish(p, pid, 10)
+    ok("pin first frame: q exits while worker out") if rc == 0 else \
+        bad("pin first frame: q exits while worker out", "rc=%r" % rc)
+    time.sleep(0.4)
+    live = [x for x in open(pids_file).read().split() if alive_pid(x)]
+    ok("pin first frame: no orphan subprocesses") if not live else \
+        bad("pin first frame: no orphan subprocesses", "orphans %r" % live)
+    left = stub_leftovers(wtmp)
+    ok("pin first frame: no tempfile leaks") if not left else \
+        bad("pin first frame: no tempfile leaks", left)
+    p.close()
+
+
+# --- scenario 19: a hung model source can't stall PR data -----------------------
 def s_model_hang():
     """PR_AGENT_MODEL_LOOKUP names a probe that execs a 30s sleep — the model
     phase is bounded (PR_AGENT_MODEL_TIMEOUT=2), so records still render
@@ -930,6 +976,7 @@ s_sigint_mid_gather()
 s_hung_gather()
 s_worker_bound()
 s_key_burst()
+s_pin_first_frame()
 s_model_hang()
 print("--- status_pty: %d passed, %d failed" % (OKC, FAILC))
 sys.exit(1 if FAILC else 0)

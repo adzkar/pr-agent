@@ -2,12 +2,14 @@
 # Fixtures for the cmd_on reviewer-bot integration — scratch state, stubbed
 # gh/devin/nohup/launchctl, temp HOME, noninteractive stdin. Covers the
 # fail-closed matrix, AUTHOR_FILTER/env/saved/none bypasses, empty-CFG_BOTS
-# fallthrough, validation-before-prompt ordering, and the env migration pin.
-# Interactive on-prompting lives in tests/init_pty.py.
+# fallthrough, validation-before-prompt ordering, and the env migration pins
+# (including PR_AGENT_MODEL through save_config). Interactive on-prompting
+# and the model-step in-process sync live in tests/init_pty.py.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export PR_AGENT_UPDATE_CHECK=0
+unset PR_AGENT_REPO PR_AGENT_BOTS PR_AGENT_MODEL PR_AGENT_AUTHOR DEVIN_BIN DEVIN_MODEL PR_AGENT_DEVIN_CONFIG
 
 fail=0
 check() { # name want got -> report
@@ -81,6 +83,11 @@ run_on PR_AGENT_BOTS=none
 check "env none bypass rc" 0 "$rc"
 rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_BOTS"' _ "$D/config" 2>/dev/null)"
 check "migration: env none pins CFG_BOTS=none" "none" "$rt"
+
+run_on PR_AGENT_BOTS=none PR_AGENT_MODEL=swe
+check "env model bypass rc" 0 "$rc"
+rt="$(bash -c '. "$1" 2>/dev/null; printf "%s" "$CFG_MODEL"' _ "$D/config" 2>/dev/null)"
+check "env model pins through save_config" 'swe' "$rt"
 
 reset_state
 mkdir -p "$D"

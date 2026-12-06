@@ -7,10 +7,13 @@
 # that session (`devin -r`) so the agent keeps context across review rounds.
 #
 # Usage:
-#   pr-agent init [bots|none]         Configure this repo's reviewer bots — comma-separated
-#                                     [bot] logins, or 'none' to disable bot feedback.
-#                                     With no arguments: detects bots from recent reviews
-#                                     and prompts (interactive terminals only)
+#   pr-agent init [--model MODEL|inherit] [bots|none]
+#                                   Configure this repo's reviewer bots — comma-separated
+#                                     [bot] logins, or 'none' to disable bot feedback —
+#                                     and optionally its Devin model pin. With no arguments:
+#                                     detects bots and prompts for both (interactive only);
+#                                     explicit --model/PR_AGENT_MODEL writes just the model
+#                                     noninteractively. 'inherit' deletes the pin
 #   pr-agent on [--launchd] [all | N...]  Start watching (default: your open non-draft PRs —
 #                                         @all = everyone; --launchd survives reboot/crash)
 #   pr-agent off [--now]            Stop the watcher (--now also kills running agents)
@@ -58,7 +61,10 @@
 #   PR_AGENT_SANDBOX      1 = pass --sandbox to devin (default 0)
 #   PR_AGENT_MODEL        devin --model for every agent invocation (default empty:
 #                         pass no flag). The pin applies to every later run,
-#                         including resumes of pre-existing sessions
+#                         including resumes of pre-existing sessions, and is
+#                         authoritative in the status MODEL column. Save/remove it
+#                         with `pr-agent init --model MODEL` / `--model inherit`;
+#                         inherit is a write-time keyword, never a valid runtime id
 #   PR_AGENT_AUTHOR       Comma list; only react to these logins (default: anyone but you)
 #   PR_AGENT_BOTS         Comma list of [bot] logins to react to — or 'none' to
 #                         explicitly disable bot feedback (default: unset);
@@ -125,11 +131,11 @@
 #   PR_AGENT_REPO         owner/name to act on when not inside the repo
 #   PR_AGENT_STATE_DIR    State root (default ~/.local/state/pr-agent)
 #   DEVIN_BIN             Devin CLI binary (default devin)
-#   PR_AGENT_SESSIONS_DB  Devin sessions index the status MODEL column reads
-#                         (default $XDG_DATA_HOME/devin/cli/sessions.db) —
-#                         `adaptive` stays `adaptive`, `unknown` = mapped session
-#                         with no readable evidence, `—` = no session mapped;
-#                         evidence is a bounded refresh, last-observed on lapse
+#   PR_AGENT_DEVIN_CONFIG Devin user config read first for status MODEL (JSONC;
+#                         default $XDG_CONFIG_HOME/devin/config.json, else ~/.config/devin/config.json)
+#   PR_AGENT_SESSIONS_DB  fallback sessions index (default $XDG_DATA_HOME/devin/cli/sessions.db)
+#                         `adaptive` stays `adaptive`; `unknown` = mapped, no evidence,
+#                         `—` = no session; bounded refresh keeps last-observed evidence on lapse
 #
 # Examples:
 #   # one-off:
@@ -385,6 +391,107 @@ with_lock() { # lockdir cmd... -> run cmd while holding a mkdir lock (stale lock
   "$@" || rc=$?
   rmdir "$l" 2>/dev/null || true
   return "$rc"
+}
+
+RUN_LOCK_STALE_SECS="${PR_AGENT_LOCK_STALE:-10}"
+[[ "$RUN_LOCK_STALE_SECS" =~ ^[0-9]+$ ]] || RUN_LOCK_STALE_SECS=10
+RUNNING_TMP_STALE_SECS=10
+
+run_lock_live() { # name -> 0 when locks/<name> belongs to a live owner or is still in its creation window
+  local l="$STATE_DIR/locks/$1" owner age
+  [ -d "$l" ] || return 1
+  owner="$(cat "$l/owner" 2>/dev/null || true)"
+  if [ -n "$owner" ]; then kill -0 "$owner" 2>/dev/null; return; fi
+  age=$(( $(date +%s) - $(stat -f %m "$l" 2>/dev/null || echo 0) ))
+  [ "$age" -lt "${RUN_LOCK_STALE_SECS:-10}" ]
+}
+
+run_lock_claim() { # name -> record the current process as the owner of an already-held lock
+  local l="$STATE_DIR/locks/$1"
+  [ -d "$l" ] || return 1
+  sh -c 'echo $PPID' >"$l/owner" 2>/dev/null
+}
+
+run_lock_owned() { # name -> 0 when locks/<name>/owner names the current shell process
+  local owner
+  owner="$(cat "$STATE_DIR/locks/$1/owner" 2>/dev/null || true)"
+  [ -n "$owner" ] || return 1
+  sh -c '[ "$PPID" = "$1" ]' sh "$owner" 2>/dev/null
+}
+
+run_lock_owned_or_parent() { # name -> 0 when locks/<name>/owner names this process or its immediate parent (prelocked handoff cleanup only)
+  local owner
+  owner="$(cat "$STATE_DIR/locks/$1/owner" 2>/dev/null || true)"
+  [ -n "$owner" ] || return 1
+  sh -c 'self=$PPID; parent="$(ps -o ppid= -p "$self" 2>/dev/null | tr -d " ")"; [ "$1" = "$self" ] || { [ -n "$parent" ] && [ "$1" = "$parent" ]; }' sh "$owner" 2>/dev/null
+}
+
+RUN_LOCK_MUTEX_HELD=0
+
+run_lock_mutex_enter() { # [timeout-secs] -> take the kernel mutex serializing stale run-lock recovery (fd 9; rc 1 when contended/unavailable)
+  [ "${RUN_LOCK_MUTEX_HELD:-0}" != "1" ] || return 1
+  [ -d "$STATE_DIR/locks" ] || return 1
+  { exec 9<>"$STATE_DIR/locks/.mutex"; } 2>/dev/null || return 1
+  if ! lockf -s -t "${1:-0}" 9 2>/dev/null; then
+    exec 9>&- 2>/dev/null || true
+    return 1
+  fi
+  RUN_LOCK_MUTEX_HELD=1
+}
+
+run_lock_mutex_exit() { # -> drop the stale-recovery mutex acquired by run_lock_mutex_enter
+  [ "${RUN_LOCK_MUTEX_HELD:-0}" = "1" ] || return 0
+  exec 9>&- 2>/dev/null || true
+  RUN_LOCK_MUTEX_HELD=0
+}
+
+run_lock_break() { # name -> move locks/<name> aside atomically and remove it; rc 0 iff this process won the move
+  local l="$STATE_DIR/locks/$1" victim
+  victim="$STATE_DIR/locks/.stale.$1.$RANDOM.$RANDOM"
+  while [ -e "$victim" ] || [ -L "$victim" ]; do victim="$STATE_DIR/locks/.stale.$1.$RANDOM.$RANDOM"; done
+  mv "$l" "$victim" 2>/dev/null || return 1
+  rm -rf "$victim" 2>/dev/null || true
+  return 0
+}
+
+run_lock_break_stale() { # name -> serialized stale check + break; rc 0 iff this process won the break
+  local rc=1
+  run_lock_mutex_enter || return 1
+  if ! run_lock_live "$1"; then
+    run_lock_break "$1" && rc=0
+  fi
+  run_lock_mutex_exit
+  return "$rc"
+}
+
+run_lock_acquire() { # name -> acquire locks/<name>, serializing stale check/break/recreate/claim against competing breakers
+  local l="$STATE_DIR/locks/$1" rc=1
+  if mkdir "$l" 2>/dev/null; then
+    if run_lock_claim "$1"; then return 0; fi
+    return 1
+  fi
+  run_lock_live "$1" && return 1
+  run_lock_mutex_enter || return 1
+  if ! run_lock_live "$1"; then
+    if run_lock_break "$1" && mkdir "$l" 2>/dev/null; then
+      run_lock_claim "$1" && rc=0
+    fi
+  fi
+  run_lock_mutex_exit
+  return "$rc"
+}
+
+run_lock_release() { # name -> release a lock acquired by run_lock_acquire (idempotent; never removes a re-acquired foreign lock)
+  [ -d "$STATE_DIR/locks/$1" ] || return 0
+  run_lock_owned "$1" || return 0
+  run_lock_break "$1" || true
+}
+
+run_lock_release_inherited() { # name -> prelocked-handoff cleanup: serialized release when owned by this process or its immediate parent
+  [ -d "$STATE_DIR/locks/$1" ] || return 0
+  run_lock_mutex_enter 1 || return 0
+  if run_lock_owned_or_parent "$1"; then run_lock_break "$1" || true; fi
+  run_lock_mutex_exit
 }
 
 with_map_lock() { # cmd... -> run cmd while holding the map lock
@@ -967,21 +1074,21 @@ EOF
 }
 
 check_sync() { # pr basesha base mode(watch|manual) -> merge the base into the PR branch via its agent session
-  local pr="$1" bsha="$2" base="$3" mode="${4:-watch}" lock="$STATE_DIR/locks/$1"
+  local pr="$1" bsha="$2" base="$3" mode="${4:-watch}" lock="$1"
   local head branch key pf rc=0 fails
-  if ! mkdir "$lock" 2>/dev/null; then
+  if ! run_lock_acquire "$lock"; then
     [ "$mode" = "manual" ] && echo "PR #$pr: busy — an agent run is in progress, try when it finishes"
     return 0
   fi
   head="$(branch_head "$pr")"; branch="$(pr_info "$pr" branch)"; key="$(sync_key "$head" "$bsha")"
   if [ -z "$head" ] || [ -z "$branch" ]; then
-    log "PR #$pr: sync skipped — can't resolve head branch/sha"; rmdir "$lock" 2>/dev/null || true; return 0
+    log "PR #$pr: sync skipped — can't resolve head branch/sha"; run_lock_release "$lock"; return 0
   fi
   if [ "$mode" != "manual" ] && [ "$key" = "$(map_get "$pr" sync_blocked_key)" ]; then
-    rmdir "$lock" 2>/dev/null || true; return 0    # this head:base state already failed MAX_FAILS times
+    run_lock_release "$lock"; return 0    # this head:base state already failed MAX_FAILS times
   fi
   if [ "$key" = "$(map_get "$pr" sync_done_key)" ]; then
-    map_del "$pr" sync_pending; rmdir "$lock" 2>/dev/null || true; return 0
+    map_del "$pr" sync_pending; run_lock_release "$lock"; return 0
   fi
   if [ "$key" != "$(map_get "$pr" sync_fail_key)" ]; then map_set "$pr" sync_fail_key "$key"; map_set "$pr" sync_fails 0; fi
   if unblock_pending "$pr"; then map_set "$pr" sync_unblock pending; else map_del "$pr" sync_unblock; fi
@@ -1020,7 +1127,7 @@ check_sync() { # pr basesha base mode(watch|manual) -> merge the base into the P
       log "PR #$pr: sync run didn't land the merge (attempt $fails/$MAX_FAILS) — will retry"
     fi
   fi
-  rm -f "$STATE_DIR/running/$pr"; rmdir "$lock" 2>/dev/null || true
+  rm -f "$STATE_DIR/running/$pr"; run_lock_release "$lock"
 }
 
 sync_scan() { # mode(report|apply|watch) [dep-filter-pr] -> detect PRs behind base and act
@@ -1038,7 +1145,7 @@ sync_scan() { # mode(report|apply|watch) [dep-filter-pr] -> detect PRs behind ba
     [ -n "$ifb_sync" ] && ifm_sync+="$ifm_row "
   done < <(chain_frozen)
   for pr in $(scan_sync_candidates); do
-    case " $ifm_sync " in *" $pr "*) chain_owned+="$pr "; continue ;; esac   # the chain owns the member
+    case " $ifm_sync " in *" $pr "*) map_del "$pr" sync_pending; chain_owned+="$pr "; continue ;; esac   # the chain owns the member
     if [ "$(map_get "$pr" paused)" = "1" ]; then map_del "$pr" sync_pending; continue; fi
     [ -n "$depf" ] && { depf_match "$pr" "$depf" || continue; }
     head="$(branch_head "$pr")"; branch="$(pr_info "$pr" branch)"; key="$(sync_key "$head" "$bsha")"
@@ -1366,10 +1473,10 @@ chain_gate_verdict() { # gate-output member -> the member's verdict field from c
 
 RST_WT='' RST_LOCKS=() RST_STACK_LOCK=''   # live scratch worktree + owned member/chain lock records — globals because EXIT traps can't see locals
 
-restack_release_locks() { # -> rmdir every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
+restack_release_locks() { # -> release every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
   local m
   if [ "${#RST_LOCKS[@]}" -gt 0 ]; then
-    for m in "${RST_LOCKS[@]}"; do rmdir "$STATE_DIR/locks/$m" 2>/dev/null || true; done
+    for m in "${RST_LOCKS[@]}"; do run_lock_release "$m"; done
   fi
   RST_LOCKS=()
 }
@@ -1379,7 +1486,7 @@ restack_trap_cleanup() { # EXIT trap for stack executors/restack_run/stack_fork_
   restack_cleanup "$RST_WT"
   restack_release_locks
   if [ -n "$RST_STACK_LOCK" ]; then
-    rmdir "$STATE_DIR/locks/$RST_STACK_LOCK" 2>/dev/null || true
+    run_lock_release "$RST_STACK_LOCK"
     RST_STACK_LOCK=''
   fi
   return 0
@@ -1627,8 +1734,10 @@ restack_run() { # chain-id -> acquire ordered member locks, run restack_run_lock
       case " $held_members " in
         *" $m "*) ;;   # ours — synchronously acquired by the watch parent before fork
         *)
-          echo "  restack deferred: PR #$m is busy"
-          return 2 ;;
+          if run_lock_live "$m"; then
+            echo "  restack deferred: PR #$m is busy"
+            return 2
+          fi ;;
       esac
     fi
   done
@@ -1656,7 +1765,7 @@ restack_run() { # chain-id -> acquire ordered member locks, run restack_run_lock
   else
     RST_LOCKS=()
     if [ "${RST_STACK_LOCK:-}" != "stack-$bottom" ]; then
-      if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
+      if ! run_lock_acquire "stack-$bottom"; then
         echo "  restack deferred: another stack executor is in flight"
         return 2
       fi
@@ -1664,7 +1773,7 @@ restack_run() { # chain-id -> acquire ordered member locks, run restack_run_lock
     fi
     local contention='' busy=''
     for m in $sorted; do
-      if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then RST_LOCKS+=("$m")
+      if run_lock_acquire "$m"; then RST_LOCKS+=("$m")
       else contention=1; busy="$m"; break; fi
     done
     if [ -n "$contention" ]; then
@@ -1875,8 +1984,15 @@ pr_live_base() { # pr -> baseRefName from a fresh gh pr view, empty on error
   gh pr view "$1" --repo "$(repo)" --json baseRefName -q .baseRefName 2>/dev/null || true
 }
 
-pr_auto_merge_armed() { # pr -> 0 when GitHub reports an auto-merge request on the PR
-  [ "$(gh pr view "$1" --repo "$(repo)" --json autoMergeRequest -q '.autoMergeRequest != null' 2>/dev/null || true)" = "true" ]
+pr_auto_merge_armed() { # pr [sha] -> 0 when GitHub reports an auto-merge request on the PR (and, when pinned, the live head still matches)
+  local out
+  out="$(gh pr view "$1" --repo "$(repo)" --json autoMergeRequest,headRefOid 2>/dev/null || true)"
+  [ -n "$out" ] || return 1
+  if [ "$#" -ge 2 ]; then
+    jq -e --arg sha "$2" '.autoMergeRequest != null and .headRefOid == $sha' >/dev/null 2>&1 <<<"$out"
+  else
+    jq -e '.autoMergeRequest != null' >/dev/null 2>&1 <<<"$out"
+  fi
 }
 
 merge_refusal_countable() { # pr pinned-sha [refresh] -> 0 when a merge refusal is not explained by pending checks or armed auto-merge
@@ -1952,7 +2068,7 @@ merge_park_hard() { # bottom label -> park as merge_refused on a permanent capab
   return 1
 }
 
-merge_try_tip() { # tip sha -> rc 0 armed-or-merged, 1 retry-later, 2 hard refusal (merge commits disallowed)
+merge_try_tip() { # tip sha -> rc 0 direct-merge accepted, 1 retry-later, 2 hard refusal, 3 auto-merge armed
   # auto-merge first when the repo allows it — GitHub owns the post-restack CI wait (D8);
   # a clean-status rejection (or any --auto failure) falls straight back to a direct merge attempt.
   local tip="$1" sha="$2" caps amc aam
@@ -1964,7 +2080,7 @@ merge_try_tip() { # tip sha -> rc 0 armed-or-merged, 1 retry-later, 2 hard refus
   if [ "$aam" = "true" ]; then
     if gh pr merge "$tip" --repo "$(repo)" --match-head-commit "$sha" --auto --merge >/dev/null 2>&1; then
       echo "  merge: auto-merge armed — waiting for checks …"
-      return 0
+      return 3
     fi
     caps="$(repo_merge_caps refresh 2>/dev/null || true)"   # an errored merge attempt re-probes capabilities
     amc="$(printf '%s' "$caps" | awk '{print $1}')"
@@ -2094,8 +2210,13 @@ merge_tip() { # chain-id mode(manual|watch) -> tip-style retarget + merge; rc 0 
   fi
 
   local trc=0
-  merge_try_tip "$tip" "$tipsha" || trc=$?
-  if [ "$trc" -eq 0 ]; then stack_merge_clear_refusals "$bottom"; fi
+  if pr_auto_merge_armed "$tip" "$tipsha"; then
+    echo "  merge: auto-merge already armed — waiting for checks …"
+    trc=3
+  else
+    merge_try_tip "$tip" "$tipsha" || trc=$?
+  fi
+  case "$trc" in 0|3) stack_merge_clear_refusals "$bottom" ;; esac
   if [ "$trc" -eq 2 ]; then
     # permanent refusal — park instead of leaving phase=merging to re-fork every watch cycle
     merge_park_hard "$bottom" "#$tip"
@@ -2182,13 +2303,18 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
       echo "  merge: retargeted #$m → $base"
     fi
     rc=0
-    merge_try_tip "$m" "$cursha" || rc=$?
-    if [ "$rc" -eq 0 ]; then stack_merge_clear_refusals "$bottom"; fi
+    if pr_auto_merge_armed "$m" "$cursha"; then
+      echo "  merge: #$m auto-merge already armed — waiting for checks …"
+      rc=3
+    else
+      merge_try_tip "$m" "$cursha" || rc=$?
+    fi
+    case "$rc" in 0|3) stack_merge_clear_refusals "$bottom" ;; esac
     if [ "$rc" -eq 2 ]; then
       merge_park_hard "$bottom" "#$m"
       return 1
     fi
-    if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 1 ]; then
       if merge_refusal_countable "$m" "$cursha" refresh; then
         merge_refusal_backoff "$bottom" "seq:$m:$cursha" "#$m" || return 1
       fi
@@ -2204,7 +2330,7 @@ merge_sequential() { # chain-id mode(manual|watch) -> bottom-up retarget+merge d
         echo "  merge halted: #$m closed without merging"
         return 1
       fi
-      if [ "$rc" -ne 0 ]; then
+      if [ "$rc" -eq 1 ]; then
         rc=0; merge_try_tip "$m" "$cursha" >/dev/null 2>&1 || rc=$?
         if [ "$rc" -eq 2 ]; then
           merge_park_hard "$bottom" "#$m"
@@ -2312,6 +2438,25 @@ stack_merge_run_locked() { # chain-id mode(manual|watch) -> orchestration: resta
     merge_verify_cascade "$bottom" "$mode" || vrc=$?
     return "$vrc"
   fi
+  if [ "$phase" = "merge_refused" ]; then
+    # A parked chain can be completed externally before the resume: recognize a merged tip
+    # before any restack/gate work, then let the normal cascade decide whether the chain is done.
+    local parked_members parked_tip parked_state parked_vrc=0
+    parked_members="$(map_get "$bottom" stack_members)"
+    [ -n "$parked_members" ] || parked_members="$(chain_members "$bottom")"
+    parked_tip="$(map_get "$bottom" stack_tip_pr)"
+    [ -n "$parked_tip" ] || parked_tip="$(printf '%s' "$parked_members" | awk '{print $NF}')"
+    parked_state="$(pr_live_state "$parked_tip")"
+    if [ "$parked_state" = "MERGED" ]; then
+      map_set "$bottom" stack_members "$parked_members"
+      map_set "$bottom" stack_tip_pr "$parked_tip"
+      map_set "$bottom" stack_phase verifying
+      map_set "$bottom" stack_verify_started_at "$(date +%s)"
+      echo "  merge: #$parked_tip merged — verifying cascade"
+      merge_verify_cascade "$bottom" "$mode" || parked_vrc=$?
+      return "$parked_vrc"
+    fi
+  fi
 
   # step 1: restack unless already converged for the current key or mid-flight
   case "$phase" in
@@ -2329,45 +2474,56 @@ stack_merge_run_locked() { # chain-id mode(manual|watch) -> orchestration: resta
       fi ;;
   esac
 
-  # step 2: pre-merge verification — before any merge action, never before the restack itself
-  if [ "$(map_get "$bottom" stack_phase)" != "merging" ] && [ "$(map_get "$bottom" stack_phase)" != "verifying" ]; then
-    # a just-finished restack may have rewritten the remote heads — the merge pin must come
-    # from a post-restack cache in watch mode too, not only in manual runs
-    refresh_prs 0 >/dev/null 2>&1 || true
-    local gate m gv bad=''
-    gate="$(chain_gate "$bottom" pre-merge)"
-    for m in $(chain_members "$bottom"); do
-      gv="$(chain_gate_verdict "$gate" "$m")"
-      case "$gv" in ok*) ;; *) bad+="#$m $gv " ;; esac
-    done
-    if [ -n "$bad" ]; then
-      if printf '%s' "$bad" | grep -q 'no approval\|changes requested'; then
-        echo "  merge halted: approval dismissed during restack — re-approve and re-run ($bad)"
-      else
-        echo "  merge halted: pre-merge gate regression — $bad"
+  # step 2: pre-merge verification — before any merge action, never before the restack itself.
+  # Frozen phases resume through their own completion path: merge_blocked verifies above,
+  # merge_refused can finish through a merged tip or its recorded merge leg without re-gating.
+  case "$(map_get "$bottom" stack_phase)" in
+    merging|verifying) ;;
+    merge_refused)
+      # The member gate is meaningless after a park — a manually completed member legitimately
+      # reports non-OPEN — but a still-disabled merge capability must stop before any retarget.
+      if ! merge_commits_allowed; then
+        merge_park_hard "$bottom" "chain #$bottom"
+        return 1
+      fi ;;
+    *)
+      # a just-finished restack may have rewritten the remote heads — the merge pin must come
+      # from a post-restack cache in watch mode too, not only in manual runs
+      refresh_prs 0 >/dev/null 2>&1 || true
+      local gate m gv bad=''
+      gate="$(chain_gate "$bottom" pre-merge)"
+      for m in $(chain_members "$bottom"); do
+        gv="$(chain_gate_verdict "$gate" "$m")"
+        case "$gv" in ok*) ;; *) bad+="#$m $gv " ;; esac
+      done
+      if [ -n "$bad" ]; then
+        if printf '%s' "$bad" | grep -q 'no approval\|changes requested'; then
+          echo "  merge halted: approval dismissed during restack — re-approve and re-run ($bad)"
+        else
+          echo "  merge halted: pre-merge gate regression — $bad"
+        fi
+        return 1
       fi
-      return 1
-    fi
-    local crc=0
-    chain_containment "$bottom" >/dev/null 2>&1 || crc=$?
-    if [ "$crc" -ne 0 ]; then
-      echo "  merge halted: containment no longer holds — concurrent push?"
-      return 1
-    fi
-    if ! merge_commits_allowed; then
-      # permanent refusal surfaces before any mutation — persist the topology so the park freezes
-      # the chain out of rediscovery instead of re-forking this same halt every watch cycle. The
-      # style freezes alongside it: without this key a sequential chain's resume would dispatch
-      # on an unset stack_merge_style_used and silently merge tip-style. An existing key is
-      # authoritative — re-parks while merges remain disabled must not overwrite it.
-      map_set "$bottom" stack_members "$(chain_members "$bottom")"
-      local parked_style
-      parked_style="$(map_get "$bottom" stack_merge_style_used)"
-      [ -n "$parked_style" ] || map_set "$bottom" stack_merge_style_used "$STACK_STYLE"
-      merge_park_hard "$bottom" "chain #$bottom"
-      return 1
-    fi
-  fi
+      local crc=0
+      chain_containment "$bottom" >/dev/null 2>&1 || crc=$?
+      if [ "$crc" -ne 0 ]; then
+        echo "  merge halted: containment no longer holds — concurrent push?"
+        return 1
+      fi
+      if ! merge_commits_allowed; then
+        # permanent refusal surfaces before any mutation — persist the topology so the park freezes
+        # the chain out of rediscovery instead of re-forking this same halt every watch cycle. The
+        # style freezes alongside it: without this key a sequential chain's resume would dispatch
+        # on an unset stack_merge_style_used and silently merge tip-style. An existing key is
+        # authoritative — re-parks while merges remain disabled must not overwrite it.
+        map_set "$bottom" stack_members "$(chain_members "$bottom")"
+        local parked_style
+        parked_style="$(map_get "$bottom" stack_merge_style_used)"
+        [ -n "$parked_style" ] || map_set "$bottom" stack_merge_style_used "$STACK_STYLE"
+        merge_park_hard "$bottom" "chain #$bottom"
+        return 1
+      fi ;;
+  esac
 
   # step 3: style dispatch → verification
   case "$(map_get "$bottom" stack_phase)" in
@@ -2405,7 +2561,7 @@ stack_merge_run() { # chain-id mode(manual|watch) -> hold the chain executor loc
     trap 'exit 130' INT
     trap 'exit 143' TERM
     if [ "${RST_STACK_LOCK:-}" != "stack-$bottom" ] || [ ! -d "$STATE_DIR/locks/stack-$bottom" ]; then
-      if ! mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null; then
+      if ! run_lock_acquire "stack-$bottom"; then
         echo "  stack deferred: another stack executor is in flight for chain #$bottom"
         return 2
       fi
@@ -2416,17 +2572,17 @@ stack_merge_run() { # chain-id mode(manual|watch) -> hold the chain executor loc
   stack_merge_run_locked "$id" "$mode" || rc=$?
 
   if [ -n "$owner" ]; then
-    rmdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || true
+    run_lock_release "stack-$bottom"
     [ "${RST_STACK_LOCK:-}" = "stack-$bottom" ] && RST_STACK_LOCK=''
   fi
   return "$rc"
 }
 
-chain_idle() { # members... -> 0 when no member has a live running/ marker or a held locks/<pr> (D6)
+chain_idle() { # members... -> 0 when no member has a live running/ marker or a live locks/<pr> owner (D6)
   local m
   for m in "$@"; do
     [ -f "$STATE_DIR/running/$m" ] && return 1
-    [ -d "$STATE_DIR/locks/$m" ] && return 1
+    run_lock_live "$m" && return 1
   done
   return 0
 }
@@ -2435,14 +2591,14 @@ stack_acquire_locks() { # bottom members... -> synchronously acquire locks/stack
   local bottom="$1"; shift
   local m sorted acquired=''
   sorted="$(printf '%s\n' "$@" | sort -n | tr '\n' ' ')"
-  mkdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || return 1
+  run_lock_acquire "stack-$bottom" || return 1
   for m in $sorted; do
-    if mkdir "$STATE_DIR/locks/$m" 2>/dev/null; then
+    if run_lock_acquire "$m"; then
       acquired+="$m "
     else
-      rmdir "$STATE_DIR/locks/stack-$bottom" 2>/dev/null || true
+      run_lock_release "stack-$bottom"
       local a
-      for a in $acquired; do rmdir "$STATE_DIR/locks/$a" 2>/dev/null || true; done
+      for a in $acquired; do run_lock_release "$a"; done
       return 1
     fi
   done
@@ -2455,11 +2611,24 @@ stack_fork_child() { # bottom members... -> the forked watch-mode unit: restack 
   # transitions) plus the stack lock — a crashed child can't hold the chain hostage past the
   # watcher's own startup lock sweep. PRAGENT_STACK_MEMBERS is the parent's exact acquisition
   # list: cache drift must never rewrite the release record or the chain being executed.
-  local bottom="$1" m held; shift
+  local bottom="$1" m held adopt_failed=''; shift
   held="$*"
   RST_LOCKS=()
-  for m in "$@"; do RST_LOCKS+=("$m"); done
+  for m in "$@"; do RST_LOCKS+=("$m"); run_lock_claim "$m" || adopt_failed=1; done
   RST_STACK_LOCK="stack-$bottom"
+  run_lock_claim "$RST_STACK_LOCK" || adopt_failed=1
+  if [ -n "$adopt_failed" ]; then
+    # Roll the handoff back before any mutation. A claim failure that left the parent pid in
+    # place is still released here; an empty/truncated owner is left ownerless for stale recovery.
+    if [ "${#RST_LOCKS[@]}" -gt 0 ]; then
+      for m in "${RST_LOCKS[@]}"; do run_lock_release_inherited "$m"; done
+    fi
+    run_lock_release_inherited "$RST_STACK_LOCK"
+    RST_LOCKS=()
+    RST_STACK_LOCK=''
+    log "stack #$bottom: lock adoption failed — will retry next cycle"
+    return 0
+  fi
   trap restack_trap_cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -2476,9 +2645,8 @@ stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bou
   # 1. advance active in-flight chains first — one non-blocking transition each
   while IFS="$us" read -r ifb ifm; do
     [ -n "$ifb" ] || continue
-    [ -d "$STATE_DIR/locks/stack-$ifb" ] && continue   # a child is already working it
-    stack_acquire_locks "$ifb" $ifm || continue
     while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
+    stack_acquire_locks "$ifb" $ifm || continue
     ( stack_fork_child "$ifb" $ifm ) &
   done < <(chain_inflight)
 
@@ -2700,6 +2868,15 @@ new_session_id() { # cwd before_ids_file start_epoch -> id of the session create
   echo "$ids"
 }
 
+write_running_marker() { # pr pid start_epoch new|resume -> atomically publish running/<pr>
+  local pr="$1" marker tmp
+  marker="$STATE_DIR/running/$pr"
+  tmp="$(mktemp "$STATE_DIR/running/.tmp.XXXXXX")" || return 1
+  if printf '%s %s %s\n' "$2" "$3" "$4" >"$tmp" && mv "$tmp" "$marker"; then return 0; fi
+  rm -f "$tmp"
+  return 1
+}
+
 run_agent() { # pr prompt_file -> 0 ok, 1 fail, 2 session busy elsewhere, 3 stopped by user, 4 worktree blocked
   local pr="$1" pf="$2" wt branch session out apid rc=0 flags before ids_before
   branch="$(pr_info "$pr" branch)"
@@ -2727,7 +2904,7 @@ run_agent() { # pr prompt_file -> 0 ok, 1 fail, 2 session busy elsewhere, 3 stop
     (cd "$wt" && exec "$DEVIN_BIN" $flags -r "$session" -p "$(cat "$pf")") >"$out" 2>&1 &
     apid=$!
     local t0; t0="$(date +%s)"
-    echo "$apid $t0 resume" >"$STATE_DIR/running/$pr"
+    write_running_marker "$pr" "$apid" "$t0" resume
     wait "$apid" || rc=1
     [ -f "$STATE_DIR/running/$pr" ] || { log "PR #$pr: agent run stopped by user"; return 3; }
     [ "$rc" -eq 0 ] && return 0
@@ -2747,7 +2924,7 @@ run_agent() { # pr prompt_file -> 0 ok, 1 fail, 2 session busy elsewhere, 3 stop
   # shellcheck disable=SC2086
   (cd "$wt" && exec "$DEVIN_BIN" $flags -p "$(cat "$pf")") >>"$out" 2>&1 &
   apid=$!
-  echo "$apid $(date +%s) new" >"$STATE_DIR/running/$pr"
+  write_running_marker "$pr" "$apid" "$(date +%s)" new
   wait "$apid" || rc=1
   if [ ! -f "$STATE_DIR/running/$pr" ]; then log "PR #$pr: agent run stopped by user"; rc=3; fi
   sleep 1
@@ -2763,14 +2940,14 @@ run_agent() { # pr prompt_file -> 0 ok, 1 fail, 2 session busy elsewhere, 3 stop
 # --- per-PR check -----------------------------------------------------------------------
 
 check_pr() { # pr [sig] [force] [mode] -> processes new feedback for one PR (mode watch|manual; failure pings run regardless)
-  local pr="$1" sig="${2:-}" force="${3:-}" mode="${4:-watch}" lock="$STATE_DIR/locks/$1"
-  mkdir "$lock" 2>/dev/null || return 0   # another run in flight
+  local pr="$1" sig="${2:-}" force="${3:-}" mode="${4:-watch}" lock="$1"
+  run_lock_acquire "$lock" || return 0   # another run in flight
   local new pf all rc=0 count newest
   new="$(mktemp)" pf="$(mktemp)" all="$(mktemp)"
 
   if ! fetch_feedback "$pr" >"$all"; then
     log "PR #$pr: couldn't fetch feedback from GitHub — will retry"
-    rm -f "$all" "$new" "$pf"; rmdir "$lock" 2>/dev/null || true; return 0
+    rm -f "$all" "$new" "$pf"; run_lock_release "$lock"; return 0
   fi
   seed_seen "$pr" "$all"
   retry_reset_if_reviewed "$pr" "$all"
@@ -2781,7 +2958,7 @@ check_pr() { # pr [sig] [force] [mode] -> processes new feedback for one PR (mod
   fi
   handle_review_failure "$pr" "$all" "$mode" "$([ -s "$new" ] && echo 1 || echo 0)" || true
   rm -f "$all"
-  if [ ! -s "$new" ]; then rm -f "$new" "$pf"; rmdir "$lock" 2>/dev/null || true; return 0; fi
+  if [ ! -s "$new" ]; then rm -f "$new" "$pf"; run_lock_release "$lock"; return 0; fi
 
   count="$(wc -l <"$new" | tr -d ' ')"
   newest="$(jq -r -s 'map(.ts) | max' "$new")"
@@ -2823,7 +3000,7 @@ check_pr() { # pr [sig] [force] [mode] -> processes new feedback for one PR (mod
   fi
 
   if [ "$rc" -le 1 ]; then map_set "$pr" last_run_at "$(date +%s)"; fi
-  rm -f "$new" "$pf" "$STATE_DIR/running/$pr"; rmdir "$lock" 2>/dev/null || true
+  rm -f "$new" "$pf" "$STATE_DIR/running/$pr"; run_lock_release "$lock"
 }
 
 skip_reason() { # pr -> why the watcher won't auto-run this PR (empty = eligible)
@@ -2852,9 +3029,34 @@ pr_sig() { # pr -> change signature (updatedAt + head + CI + mergeability)
   jq -r --argjson n "$1" 'select(.number == $n) | "\(.updated)|\(.head)|\(.ci)|\(.mergeable)"' "$PRS_CACHE" | head -1
 }
 
+watch_sweep_orphans() { # -> clear dead running markers, stale locks, and stale-break/marker-publish residue while preserving live lock owners/agents
+  local lock name victim marker apid tmp tmp_age now
+  for lock in "$STATE_DIR"/locks/*; do
+    [ -d "$lock" ] || continue
+    name="${lock##*/}"
+    run_lock_break_stale "$name" || true
+  done
+  for victim in "$STATE_DIR"/locks/.stale.*; do
+    [ -e "$victim" ] || continue
+    rm -rf "$victim" 2>/dev/null || true   # victims never become legitimate locks again, even when their owner pid is live
+  done
+  now="$(date +%s)"
+  for tmp in "$STATE_DIR"/running/.tmp.*; do
+    [ -f "$tmp" ] || continue
+    tmp_age=$(( now - $(stat -f %m "$tmp" 2>/dev/null || echo "$now") ))
+    if [ "$tmp_age" -ge "${RUNNING_TMP_STALE_SECS:-10}" ]; then rm -f "$tmp" 2>/dev/null || true; fi
+  done
+  for marker in "$STATE_DIR"/running/*; do
+    [ -f "$marker" ] || continue
+    read -r apid _ <"$marker" || apid=''
+    [ -n "$apid" ] && kill -0 "$apid" 2>/dev/null && continue
+    rm -f "$marker" 2>/dev/null || true
+  done
+}
+
 watch_loop() {
   cd "$(repo_dir)" 2>/dev/null || cd /   # a deleted launch dir spams getcwd errors on every job
-  rm -rf "$STATE_DIR"/locks/*/ "$STATE_DIR"/running/* 2>/dev/null || true   # drop markers orphaned by a previous dead loop
+  watch_sweep_orphans   # drop markers orphaned by a previous dead loop; live executors keep their locks
   retry_cutoff >/dev/null   # set once on first start of this version; pre-existing failures stay manual-only
   echo $$ >"$PID_FILE"
   trap 'rm -f "$PID_FILE" "$STATE_DIR/cycle_active"; exit 0' TERM INT
@@ -3016,8 +3218,9 @@ kill_agents() { # -> terminate running agent processes for this repo
   local m apid
   for m in "$STATE_DIR"/running/*; do
     [ -f "$m" ] || continue
-    read -r apid _ <"$m"
+    read -r apid _ <"$m" || apid=''
     rm -f "$m"   # first: run_agent reads a missing marker as "stopped by user"
+    [ -n "$apid" ] || continue
     pkill -TERM -P "$apid" 2>/dev/null || true; kill "$apid" 2>/dev/null || true
     echo "killed agent for PR #$(basename "$m") (pid $apid)"
   done
@@ -3107,14 +3310,31 @@ normalize_bots_input() { # raw-input candidates-file -> normalized comma list on
   printf '%s\n' "$out"
 }
 
+normalize_model_input() { # raw-input -> canonical model id on stdout; rc 1 + stderr on invalid.
+                          # Empty input is valid and canonicalizes empty — the caller's skip
+                          # signal. 'inherit' is a write-time keyword, canonicalized before the
+                          # id grammar so INHERIT can never become a runtime model id
+  local raw="$1" model_re='^[A-Za-z0-9][A-Za-z0-9._-]*$' LC_ALL=C
+  raw="${raw#"${raw%%[![:space:]]*}"}"; raw="${raw%"${raw##*[![:space:]]}"}"
+  [ -n "$raw" ] || { printf '\n'; return 0; }
+  case "$raw" in
+    [Ii][Nn][Hh][Ee][Rr][Ii][Tt]) printf 'inherit\n'; return 0 ;;
+  esac
+  [[ "$raw" =~ $model_re ]] || {
+    echo "invalid model '$raw' — use ASCII letters/digits plus '.', '_' or '-', starting with a letter or digit (or 'inherit')" >&2
+    return 1
+  }
+  printf '%s\n' "$raw"
+}
+
 save_config_value() { # NAME VALUE -> atomically replace CFG_<NAME>= in $STATE_DIR/config:
                       # anchored strip (foreign lines byte-preserved, duplicates collapse),
                       # missing config created with the v2 header, legacy headerless configs
                       # never modernized. rc 2 + stderr on misuse (bad NAME, empty VALUE —
-                      # the explicit empty state is 'none'). Never write empty values
+                      # empty values are not writable; delete the key instead)
   local n="$1" v="$2" cfg="$STATE_DIR/config" tmp
   [[ "$n" =~ ^[A-Z0-9_]+$ ]] || { echo "save_config_value: bad NAME '$n'" >&2; return 2; }
-  [ -n "$v" ] || { echo "save_config_value: empty VALUE for CFG_$n — the explicit empty state is 'none'" >&2; return 2; }
+  [ -n "$v" ] || { echo "save_config_value: empty VALUE for CFG_$n — empty values are not writable" >&2; return 2; }
   mkdir -p "$STATE_DIR"
   tmp="$(mktemp "$STATE_DIR/config.XXXXXX")"
   if [ -f "$cfg" ]; then
@@ -3126,10 +3346,34 @@ save_config_value() { # NAME VALUE -> atomically replace CFG_<NAME>= in $STATE_D
   mv -f "$tmp" "$cfg"
 }
 
+del_config_value() { # NAME -> atomically delete every anchored CFG_<NAME>= line from
+                     # $STATE_DIR/config; foreign lines are byte-preserved, no replacement is
+                     # appended, duplicate/legacy entries disappear with the key. Missing key
+                     # or file is a no-op success. rc 2 + stderr on misuse (bad NAME)
+  local n="$1" cfg="$STATE_DIR/config" tmp
+  [[ "$n" =~ ^[A-Z0-9_]+$ ]] || { echo "del_config_value: bad NAME '$n'" >&2; return 2; }
+  [ -f "$cfg" ] || return 0
+  grep -qE "^CFG_$n=" "$cfg" || return 0
+  tmp="$(mktemp "$STATE_DIR/config.XXXXXX")"
+  { grep -vE "^CFG_$n=" "$cfg" || true; } >"$tmp"
+  mv -f "$tmp" "$cfg"
+}
+
 INIT_TEMPS=()
 init_temp_cleanup() { # EXIT trap for cmd_init/ensure_bots_init — bash 3.2 traps can't read function locals
-  [ "${#INIT_TEMPS[@]}" -eq 0 ] || rm -f "${INIT_TEMPS[@]}" 2>/dev/null
+  [ "${#INIT_TEMPS[@]}" -eq 0 ] || rm -rf "${INIT_TEMPS[@]}" 2>/dev/null
   return 0
+}
+
+prepare_model_probe_root() { # -> parent-shell-owned scratch root for model probes. prompt_model
+                             # is stdout-captured, so a probe's own INIT_TEMPS append dies with
+                             # the command-substitution subshell; probes therefore mktemp inside
+                             # this registered root and the caller's EXIT trap reaps the tree
+  [ -n "${MODEL_PROBE_ROOT:-}" ] && return 0
+  local root
+  root="$(mktemp -d "${TMPDIR:-/tmp}/pr-agent-model-probes.XXXXXX")"
+  INIT_TEMPS+=("$root")
+  MODEL_PROBE_ROOT="$root"
 }
 
 resolve_init_repo() { # -> owner/name on stdout for init: PR_AGENT_REPO validated, else the local
@@ -3224,6 +3468,48 @@ warn_bots_entry() { # comma-list candidates-file -> stderr warnings (never block
   return 0
 }
 
+probe_model_candidate() { # candidate -> probe-only validity classification:
+                          # 1 when devin definitively prints an Unknown-model signature, 2 when
+                          # the probe cannot answer (binary unresolvable or bounded out), 0 when
+                          # it exits without that signature — including print-mode's expected
+                          # empty-prompt panic. This deliberately relies on the CLI's
+                          # pre-inference rejection being visible before that panic; it is
+                          # version-sensitive evidence, so inability to reach a verdict is
+                          # fail-open (accepted with a caller note), never a hard dependency.
+                          # Validation never consults the printed catalog. The child runs in
+                          # a fresh scratch cwd so a real devin cannot write sessions/state
+                          # beside the user's repo; the dir joins INIT_TEMPS
+  local cand="$1" probe_bin resolved canon dir rc=0 probe_root
+  [ -n "$cand" ] || return 2
+  case "$DEVIN_BIN" in
+    */*) [ -f "$DEVIN_BIN" ] && [ -x "$DEVIN_BIN" ] || return 2
+         probe_bin="$DEVIN_BIN"
+         case "$probe_bin" in
+           /*) ;;
+           *) canon="$(canonicalize_devin "$probe_bin" 2>/dev/null || true)"
+              [ -n "$canon" ] || return 2
+              probe_bin="$canon" ;;
+         esac ;;
+    *)   resolved="$(type -P "$DEVIN_BIN" 2>/dev/null || true)"
+         { [ -n "$resolved" ] && [ -f "$resolved" ] && [ -x "$resolved" ]; } || return 2
+         probe_bin="$resolved"
+         case "$probe_bin" in
+           /*) ;;
+           *) canon="$(canonicalize_devin "$probe_bin" 2>/dev/null || true)"
+              [ -n "$canon" ] || return 2
+              probe_bin="$canon" ;;
+         esac ;;
+  esac
+  probe_root="${MODEL_PROBE_ROOT:-${TMPDIR:-/tmp}}"
+  dir="$(mktemp -d "$probe_root/pr-agent-model-probe.XXXXXX")" || return 2
+  INIT_TEMPS+=("$dir")
+  ( cd "$dir" && run_bounded 5 "$probe_bin" --model "$cand" -p "" ) \
+    >"$dir/probe.out" 2>"$dir/probe.err" || rc=$?
+  if grep -q 'Unknown model' "$dir/probe.err" 2>/dev/null; then return 1; fi
+  [ "$rc" -eq 124 ] && return 2
+  return 0
+}
+
 prompt_reviewer_bots() { # candidates-file -> normalized bot list on stdout; all chatter on stderr.
                          # rc 1 on abort: empty input, q/quit, Ctrl-C, EOF. Invalid input re-prompts
   local candf="$1" ncand=0 input norm trimmed i login total prs lastdate states
@@ -3246,9 +3532,8 @@ prompt_reviewer_bots() { # candidates-file -> normalized bot list on stdout; all
     fi
   } >&2
   while :; do
-    printf '%s' "reviewer bots> " >&2
     input=''
-    if ! IFS= read -r input; then echo "aborted — nothing saved" >&2; return 1; fi   # EOF
+    if ! IFS= read -r -p "reviewer bots> " input; then echo "aborted — nothing saved" >&2; return 1; fi   # EOF
     trimmed="${input#"${input%%[![:space:]]*}"}"; trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
     case "$trimmed" in
       [Qq]|[Qq][Uu][Ii][Tt]) echo "aborted — nothing saved" >&2; return 1 ;;
@@ -3258,6 +3543,54 @@ prompt_reviewer_bots() { # candidates-file -> normalized bot list on stdout; all
       printf '%s' "$norm"; return 0
     fi
     echo "try again — or q to abort" >&2
+  done
+}
+
+prompt_model() { # -> normalized model id or 'inherit' on stdout; all chatter on stderr.
+                 # rc 1 means skip (empty input, q/quit, EOF). Invalid grammar and
+                 # definitively-unknown probe results re-prompt; unverifiable probes are
+                 # accepted with a note because validation is best-effort, never a hard
+                 # network dependency. Ctrl-C is fatal through the caller's INT trap —
+                 # because callers collect before writing, it leaves zero partial config
+  local input norm trimmed cli_default prov prc=0
+  devin_default_model
+  cli_default="${DEVIN_CFG_MODEL:-unknown}"
+  {
+    echo "Agent sessions can be pinned to a Devin model for this repo."
+    if [ -n "$MODEL" ]; then
+      case "$SRC_MODEL" in
+        env)   prov=environment ;;
+        saved) prov='saved repo config' ;;
+        *)     prov="$SRC_MODEL" ;;
+      esac
+      echo "Current model pin: $MODEL ($prov)"
+    else
+      echo "Current model pin: none — sessions inherit the Devin CLI default."
+    fi
+    echo "Devin CLI default: $cli_default"
+    echo "That default can drift with interactive model switching unless this repo pins a model."
+    echo "Enter a model id, 'inherit' to remove the pin, or empty to skip."
+  } >&2
+  while :; do
+    input=''
+    if ! IFS= read -r -p "model> " input; then echo "skipped — no model change" >&2; return 1; fi   # EOF
+    trimmed="${input#"${input%%[![:space:]]*}"}"; trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    case "$trimmed" in
+      [Qq]|[Qq][Uu][Ii][Tt]) echo "skipped — no model change" >&2; return 1 ;;
+    esac
+    [ -n "$trimmed" ] || { echo "skipped — no model change" >&2; return 1; }
+    if ! norm="$(normalize_model_input "$input")"; then
+      echo "try again — or empty to skip" >&2
+      continue
+    fi
+    [ "$norm" = "inherit" ] && { printf '%s' "$norm"; return 0; }
+    prc=0; probe_model_candidate "$norm" || prc=$?
+    case "$prc" in
+      0) printf '%s' "$norm"; return 0 ;;
+      1) echo "devin does not know model '$norm' — try again, or empty to skip" >&2 ;;
+      *) echo "note: couldn't verify '$norm' with devin — saving it anyway" >&2
+         printf '%s' "$norm"; return 0 ;;
+    esac
   done
 }
 
@@ -3283,10 +3616,13 @@ bots_init_needed() { # -> rc 0 when neither bot config nor an author allowlist e
 ensure_bots_init() { # owner/name -> guarantee bot configuration before a watcher starts:
                      # interactive runs prompt once per repo (an abort stops the launch —
                      # no targets/config write may follow); noninteractive runs fail closed
-                     # with remediation. After an interactive save the in-process values are
-                     # synced so cmd_on's save_config re-pins CFG_BOTS instead of stripping it
+                     # with remediation. The optional model prompt is collected before the
+                     # bots write, then writes land bots-first. After either write the
+                     # in-process MODEL/SRC_MODEL values are synced so cmd_on's save_config
+                     # preserves just-written keys instead of stripping them, and cannot
+                     # resurrect a just-deleted model pin
   bots_init_needed || return 0
-  local rr="$1" norm candf
+  local rr="$1" norm candf model_out='' model_norm='' model_action=skip
   trap init_temp_cleanup EXIT   # caller-owned candidates-file cleanup — same guarantees as cmd_init
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -3303,43 +3639,146 @@ ensure_bots_init() { # owner/name -> guarantee bot configuration before a watche
     return 1
   fi
   rm -f "$candf"
+
+  # An exported PR_AGENT_MODEL is already the answer: cmd_on's save_config will pin it.
+  # Otherwise ask the optional question. Empty/q/EOF skips without blocking the launch;
+  # Ctrl-C is fatal here, before either config write, by the trap above.
+  [ "$SRC_MODEL" = "env" ] || prepare_model_probe_root
+  if [ "$SRC_MODEL" != "env" ] && model_out="$(prompt_model)"; then
+    model_norm="$model_out"
+    if [ "$model_norm" = "inherit" ]; then model_action=delete
+    elif [ -n "$model_norm" ]; then model_action=save; fi
+  fi
+
   save_config_value BOTS "$norm" || return 1
   BOTS="$norm"; SRC_BOTS=saved; EBOTS="$(effective_bots)"
   echo "reviewer bots: $norm" >&2
+  case "$model_action" in
+    save)
+      save_config_value MODEL "$model_norm" || return 1
+      MODEL="$model_norm"; SRC_MODEL=saved
+      echo "model pin: $MODEL" >&2 ;;
+    delete)
+      del_config_value MODEL || return 1
+      MODEL=''; SRC_MODEL=default
+      echo "model pin removed — sessions inherit the Devin CLI default" >&2 ;;
+  esac
 }
 
-cmd_init() { # [bot-logins|none…] -> write the current repo's CFG_BOTS; the ONLY state file
-             # init ever writes is config. Positional arguments join with commas;
-             # no args + a tty runs detection + the interactive prompt
+cmd_init() { # [--model MODEL|inherit] [bot-logins|none…] -> targeted config writes only.
+             # Positional bot arguments join with commas. A model flag/env input is a
+             # scriptable noninteractive path (it never prompts); with no positional bots,
+             # no model input, and a tty, detection + both prompts run interactively.
+             # Interactive outcomes collect first, then bots write, then model write/delete —
+             # Ctrl-C at either prompt therefore leaves zero config writes
   trap init_temp_cleanup EXIT
   trap 'exit 130' INT   # bash does not run EXIT traps on fatal-signal deaths —
   trap 'exit 143' TERM  # converting to a normal exit keeps the temp cleanup guaranteed
-  local rr norm joined candf
+  local rr norm joined candf positional_count=0 interactive=0 wrote=0
+  local model_flag='' model_flag_set=0 model_input='' model_source=''
+  local model_norm='' model_action=skip model_out='' prc=0 usage
+  usage="usage: pr-agent init [--model MODEL|inherit] [bot-logins|none…]"
   rr="$(resolve_init_repo)"
   if [ "$SRC_BOTS" = "env" ]; then
     echo "warning: PR_AGENT_BOTS is set in the environment ('$BOTS') — it overrides the saved value while set" >&2
   elif [ "$SRC_BOTS" = "saved" ]; then
     echo "current reviewer bots: $BOTS — replacing" >&2
   fi
-  if [ $# -gt 0 ]; then
-    joined="$1"; shift
-    while [ $# -gt 0 ]; do joined+=",$1"; shift; done
+  if [ "$SRC_MODEL" = "env" ] && [ -n "${CFG_MODEL:-}" ] && [ "$CFG_MODEL" != "$MODEL" ]; then
+    echo "warning: PR_AGENT_MODEL is set in the environment ('$MODEL') — it overrides the saved value while set" >&2
+  fi
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --model)
+        [ $# -ge 2 ] || die "$usage"
+        model_flag="$2"; model_flag_set=1; shift 2 ;;
+      --model=*)
+        model_flag="${1#--model=}"; model_flag_set=1; shift ;;
+      --*)
+        die "unknown init option '$1' — $usage" ;;
+      *)
+        if [ "$positional_count" -eq 0 ]; then joined="$1"; else joined+=",$1"; fi
+        positional_count=$((positional_count + 1)); shift ;;
+    esac
+  done
+
+  # Positional bots normalize before any model probe/write. warn_bots_entry's
+  # best-effort network lookups stay after every input has validated.
+  if [ "$positional_count" -gt 0 ]; then
     if ! norm="$(normalize_bots_input "$joined" /dev/null)"; then return 1; fi
+  fi
+
+  if [ "$model_flag_set" -eq 1 ]; then
+    model_input="$model_flag"; model_source=flag
+  elif [ -n "${PR_AGENT_MODEL:-}" ]; then
+    model_input="$PR_AGENT_MODEL"; model_source=env
+  fi
+  if [ -n "$model_source" ]; then
+    if ! model_norm="$(normalize_model_input "$model_input")"; then return 1; fi
+    if [ -z "$model_norm" ]; then
+      model_action=skip
+      echo "empty model input — skipping model change" >&2
+    elif [ "$model_norm" = "inherit" ]; then
+      model_action=delete
+    else
+      prepare_model_probe_root
+      prc=0; probe_model_candidate "$model_norm" || prc=$?
+      case "$prc" in
+        0) model_action=save ;;
+        1) echo "devin reported Unknown model for '$model_norm' — not saving" >&2; return 1 ;;
+        *) echo "note: couldn't verify '$model_norm' with devin — saving it anyway" >&2
+           model_action=save ;;
+      esac
+    fi
+  fi
+
+  if [ "$positional_count" -gt 0 ]; then
     warn_bots_entry "$norm" ""
-  else
+  elif [ -z "$model_source" ]; then
     init_tty || die "no bot logins given and stdin is not a terminal — pass them explicitly: pr-agent init 'averrooes[bot]' (or 'pr-agent init none')"
+    interactive=1
+  fi
+
+  if [ "$interactive" -eq 1 ]; then
     candf="$(mktemp "${TMPDIR:-/tmp}/pr-agent-init-cands.XXXXXX")"
     INIT_TEMPS+=("$candf")
     if ! norm="$(select_reviewer_bots "$rr" "$candf")"; then rm -f "$candf"; return 1; fi
     rm -f "$candf"
+    prepare_model_probe_root
+    if model_out="$(prompt_model)"; then
+      model_norm="$model_out"
+      if [ "$model_norm" = "inherit" ]; then model_action=delete; else model_action=save; fi
+    fi
   fi
-  save_config_value BOTS "$norm" || return 1
-  case "$norm" in
-    none) echo "bot feedback disabled for $rr (explicit 'none' saved to repo config)" ;;
-    *)    echo "reviewer bots for $rr: $norm — saved to repo config" ;;
+
+  # Every prompt/probe has completed. Only now may either targeted write land.
+  if [ "$positional_count" -gt 0 ] || [ "$interactive" -eq 1 ]; then
+    save_config_value BOTS "$norm" || return 1
+    wrote=1
+    case "$norm" in
+      none) echo "bot feedback disabled for $rr (explicit 'none' saved to repo config)" ;;
+      *)    echo "reviewer bots for $rr: $norm — saved to repo config" ;;
+    esac
+  fi
+  case "$model_action" in
+    save)
+      save_config_value MODEL "$model_norm" || return 1
+      wrote=1
+      echo "model pin for $rr: $model_norm — saved to repo config"
+      if [ -n "${PR_AGENT_MODEL:-}" ] && [ "$PR_AGENT_MODEL" != "$model_norm" ]; then
+        echo "warning: PR_AGENT_MODEL='$PR_AGENT_MODEL' remains in the environment and overrides repo config while set — unset it" >&2
+      fi ;;
+    delete)
+      del_config_value MODEL || return 1
+      wrote=1
+      echo "model pin removed for $rr — sessions inherit the Devin CLI default"
+      if [ -n "${PR_AGENT_MODEL:-}" ]; then
+        echo "warning: PR_AGENT_MODEL='$PR_AGENT_MODEL' remains in the environment and overrides repo config while set — unset it" >&2
+      fi ;;
   esac
-  if is_running || [ -f "$LAUNCHD_PLIST" ]; then
-    echo "warning: a watcher is active — restart it (pr-agent off, then pr-agent on) for the new value to take effect" >&2
+  if [ "$wrote" -eq 1 ] && { is_running || [ -f "$LAUNCHD_PLIST" ]; }; then
+    echo "warning: a watcher is active — restart it (pr-agent off, then pr-agent on) for the new values/model pin to take effect" >&2
   fi
 }
 
@@ -3363,7 +3802,7 @@ cmd_run() { # N [--force]
   need_real_pr "${1:-}"; local force=''
   [ "${2:-}" = "--force" ] && force=1
   refresh_prs 0 || die "can't reach GitHub"
-  [ -d "$STATE_DIR/locks/$1" ] && die "PR #$1 is already being processed"
+  run_lock_live "$1" && die "PR #$1 is already being processed"
   check_pr "$1" "" "$force" manual
   if [ -e "$STATE_DIR/logs/$1/latest.log" ] && [ "$(map_get "$1" last_run_at)" -ge $(( $(date +%s) - 5 )) ] 2>/dev/null; then
     echo; echo "── agent output ──"; cat "$STATE_DIR/logs/$1/latest.log"
@@ -3373,7 +3812,7 @@ cmd_run() { # N [--force]
 cmd_tell() { # N message... -> send an owner instruction to the PR's session in the background
   need_real_pr "${1:-}"; local pr="$1"; shift
   [ $# -gt 0 ] || die "usage: pr-agent tell N \"message\""
-  [ -d "$STATE_DIR/locks/$pr" ] && die "agent is busy on PR #$pr — try again when it finishes"
+  run_lock_live "$pr" && die "agent is busy on PR #$pr — try again when it finishes"
   refresh_prs 60 || true
   local pf="$STATE_DIR/feedback/$pr.tell.md"
   cat >"$pf" <<EOF
@@ -3391,22 +3830,22 @@ EOF
 }
 
 _tell() { # N prompt_file (internal, background)
-  local pr="$1" lock="$STATE_DIR/locks/$1" rc=0
-  mkdir "$lock" 2>/dev/null || { log "PR #$pr: tell skipped — agent busy"; return 0; }
+  local pr="$1" lock="$1" rc=0
+  run_lock_acquire "$lock" || { log "PR #$pr: tell skipped — agent busy"; return 0; }
   log "PR #$pr: owner instruction sent to agent"
   run_agent "$pr" "$2" || rc=$?
   if [ "$rc" -eq 0 ]; then log "PR #$pr: instruction handled ✓"; notify "PR #$pr" "Your instruction was handled"
   elif [ "$rc" -eq 1 ]; then log "PR #$pr: instruction run failed (see pr-agent logs $pr)"
   elif [ "$rc" -eq 4 ]; then log "PR #$pr: instruction not delivered — worktree blocked (branch checked out in the main checkout)"; fi
   map_set "$pr" last_run_at "$(date +%s)"
-  rm -f "$STATE_DIR/running/$pr"; rmdir "$lock" 2>/dev/null || true
+  rm -f "$STATE_DIR/running/$pr"; run_lock_release "$lock"
 }
 
 cmd_attach() { # N -> interactive session in the PR's worktree
   need_real_pr "${1:-}"
   local wt sid; wt="$(map_get "$1" worktree)"; sid="$(map_get "$1" session_id)"
   [ -n "$wt" ] && [ -d "$wt" ] || die "PR #$1 has no worktree yet — 'pr-agent run $1' first"
-  [ -d "$STATE_DIR/locks/$1" ] && echo "warning: an automated run is in progress on #$1 — the session may be busy" >&2
+  run_lock_live "$1" && echo "warning: an automated run is in progress on #$1 — the session may be busy" >&2
   cd "$wt"
   # shellcheck disable=SC2046
   if [ -n "$sid" ]; then exec "$DEVIN_BIN" $(devin_flags) -r "$sid"; fi
@@ -3416,17 +3855,17 @@ cmd_attach() { # N -> interactive session in the PR's worktree
 
 cmd_retry() { # N [--dry-run] -> ping the review bot if its latest review run failed (ignores the backlog cutoff)
   need_real_pr "${1:-}"; map_init
-  local pr="$1" mode=manual lock="$STATE_DIR/locks/$1" all rc=0
+  local pr="$1" mode=manual lock="$1" all rc=0
   [ "${2:-}" = "--dry-run" ] && mode=dry
-  mkdir "$lock" 2>/dev/null || die "PR #$pr is already being processed — try again when it finishes"
+  run_lock_acquire "$lock" || die "PR #$pr is already being processed — try again when it finishes"
   all="$(mktemp)"
-  if ! fetch_feedback "$pr" >"$all"; then rm -f "$all"; rmdir "$lock" 2>/dev/null || true; die "can't reach GitHub"; fi
+  if ! fetch_feedback "$pr" >"$all"; then rm -f "$all"; run_lock_release "$lock"; die "can't reach GitHub"; fi
   if [ "$mode" != "dry" ]; then seed_seen "$pr" "$all"; retry_reset_if_reviewed "$pr" "$all"; fi
   handle_review_failure "$pr" "$all" "$mode" 0 || rc=$?
   if [ "$rc" -ne 0 ]; then echo "PR #$pr: retry check failed (see watch.log)" >&2
   elif [ -z "$(review_failure_plan "$pr" "$all")" ]; then echo "PR #$pr: no failed review run found (nothing newer than the last failure by the review bot)"
   fi
-  rm -f "$all"; rmdir "$lock" 2>/dev/null || true
+  rm -f "$all"; run_lock_release "$lock"
 }
 
 cmd_peek() {
@@ -3475,17 +3914,19 @@ cmd_gc() { # [--yes] -> remove worktrees/branches/state for merged & closed PRs 
       local verr
       if verr="$(gh pr view "$pr" --repo "$(repo)" --json number 2>&1 >/dev/null)"; then continue; fi
       gh_err_not_pr "$verr" || { echo "#$pr: couldn't verify — skipping"; continue; }
+      if run_lock_live "$pr"; then echo "#$pr (not a pull request): busy, skipping"; continue; fi
       planned=1
       echo "#$pr (not a pull request):"
-      echo "  forget session/state"
-      if [ -n "$yes" ]; then
-        rmdir "$STATE_DIR/locks/$pr" 2>/dev/null || true   # orphaned — no live run can hold a lock on a non-PR number
-        forget_pr "$pr"
+      if [ -n "$yes" ] && [ -d "$STATE_DIR/locks/$pr" ] && ! run_lock_break_stale "$pr"; then
+        echo "  lock busy — keeping state"
+        continue
       fi
+      echo "  forget session/state"
+      [ -z "$yes" ] || forget_pr "$pr"
       continue
     fi
     [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ] || continue
-    [ -d "$STATE_DIR/locks/$pr" ] && { echo "#$pr: busy, skipping"; continue; }
+    run_lock_live "$pr" && { echo "#$pr: busy, skipping"; continue; }
     wt="$(map_get "$pr" worktree)"; branch="$(map_get "$pr" branch)"; planned=1
     echo "#$pr ($state):"
     if [ -n "$wt" ] && [ -d "$wt" ] && [ "$wt" != "$rd" ]; then
@@ -4090,6 +4531,109 @@ refresh_status_pending() { # ttl -> recount unprocessed feedback per open PR unl
   if [ "$full" -eq 1 ]; then date +%s >"$STATUS_PENDING_TS" 2>/dev/null || true; fi
 }
 
+devin_config_path() { # -> the Devin CLI config path read for model resolution
+  echo "${PR_AGENT_DEVIN_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/devin/config.json}"
+}
+
+jsonc_strip_comments() { # file -> JSONC on stdout with comments as whitespace, strings preserved
+                         # Devin CLI configs are JSONC. The scan is string-aware so
+                         # comment-looking text inside values ("https://…", escaped
+                         # quotes, literal /*…*/) survives; bare awk keeps this BSD-only.
+                         # stdin (not an argv operand) keeps even a `-…` relative path safe.
+  awk '
+    { text = text $0 "\n" }
+    END {
+      n = length(text)
+      for (i = 1; i <= n; i++) {
+        ch = substr(text, i, 1)
+        nxt = substr(text, i + 1, 1)
+        if (in_block) {
+          if (ch == "*") {
+            j = i + 1
+            look = substr(text, j, 1)
+            while (look == " " || look == "\t" || look == "\n" || look == "\r") {
+              j++
+              look = substr(text, j, 1)
+            }
+            if (look == "/") { in_block = 0; i = j }
+          }
+          continue
+        }
+        if (in_string) {
+          printf "%s", ch
+          if (escaped) escaped = 0
+          else if (ch == "\\") escaped = 1
+          else if (ch == "\"") in_string = 0
+          continue
+        }
+        if (ch == "\"") { in_string = 1; printf "%s", ch; continue }
+        if (ch == "/" && nxt == "/") {
+          while (i <= n && substr(text, i, 1) != "\n") i++
+          i--
+          continue
+        }
+        if (ch == "/" && nxt == "*") { printf " "; in_block = 1; i++; continue }
+        printf "%s", ch
+      }
+    }
+  ' <"$1"
+}
+
+jsonc_strip_trailing_commas() { # stdin -> JSONC on stdout with trailing object/array commas removed
+                                # Devin's JSONC reader accepts trailing commas, which jq
+                                # rejects. Comments are already whitespace when this runs;
+                                # the scan remains string-aware so commas/braces inside
+                                # values are preserved byte-for-byte.
+  awk '
+    { text = text $0 "\n" }
+    END {
+      n = length(text)
+      for (i = 1; i <= n; i++) {
+        ch = substr(text, i, 1)
+        if (in_string) {
+          printf "%s", ch
+          if (escaped) escaped = 0
+          else if (ch == "\\") escaped = 1
+          else if (ch == "\"") in_string = 0
+          continue
+        }
+        if (ch == "\"") { in_string = 1; printf "%s", ch; continue }
+        if (ch == ",") {
+          j = i + 1
+          while (j <= n) {
+            look = substr(text, j, 1)
+            if (look != " " && look != "\t" && look != "\n" && look != "\r") break
+            j++
+          }
+          look = substr(text, j, 1)
+          if (look == "}" || look == "]") continue
+        }
+        printf "%s", ch
+      }
+    }
+  '
+}
+
+devin_default_model() { # -> DEVIN_CFG_MODEL: the Devin CLI's configured default
+                        # model ('' = unreadable), read offline and memoized in the
+                        # caller's process. status_models_collect hoists one read
+                        # out of the per-row loop and refresh_status_models supplies
+                        # the outer bound/cache, so a malformed or missing config
+                        # degrades to sessions-index evidence.
+  local cfg="$(devin_config_path)"
+  if [ -z "${DEVIN_CFG_PROBED:-}" ]; then
+    DEVIN_CFG_PROBED=1
+    DEVIN_CFG_MODEL=''
+    if [ -f "$cfg" ]; then
+      DEVIN_CFG_MODEL="$(jsonc_strip_comments "$cfg" 2>/dev/null \
+        | jsonc_strip_trailing_commas 2>/dev/null \
+        | jq -r '.agent.model // empty | strings' 2>/dev/null \
+        | head -1 | tr -d '[:cntrl:]' || true)"
+    fi
+  fi
+  return 0
+}
+
 sessions_db_path() { # -> the Devin CLI sessions index the MODEL column reads
   echo "${PR_AGENT_SESSIONS_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/devin/cli/sessions.db}"
 }
@@ -4108,37 +4652,49 @@ sessions_db_ok() { # -> 0 when the sessions index is usable: sqlite3 present, th
   [ "$SESSIONS_DB_OK" = 0 ]
 }
 
-status_model_lookup() { # pr session_id -> observed model label ('' = unknown).
-                        # PR_AGENT_MODEL_LOOKUP names an external probe command
-                        # (test seam). The default source is the Devin CLI's own
-                        # sessions index: sessions.model is the session's
-                        # *selected* model or router ('adaptive' stays 'adaptive' —
-                        # never a guessed concrete LLM), matched on the exact
-                        # mapped session id AND its worktree (repo dir when none
-                        # is recorded) so a foreign session can't cross-associate.
-                        # refresh_status_models bounds the whole phase, so a hung
-                        # or failed source keeps prior evidence and can't stall
-                        # records.
+status_model_lookup() { # pr session_id [pre-read devin default] -> observed model label ('' = unknown).
+                        # A non-empty MODEL pin is authoritative and short-circuits
+                        # every evidence probe. Otherwise PR_AGENT_MODEL_LOOKUP names
+                        # an external probe command (test seam), then the Devin CLI's
+                        # live configured default answers for print-mode sessions.
+                        # The sessions index is fallback evidence when that config is
+                        # unreadable: sessions.model is creation-time state, matched on
+                        # the exact mapped session id AND its worktree (repo dir when
+                        # none is recorded) so a foreign session can't cross-associate.
+                        # refresh_status_models bounds the whole phase, so a hung or
+                        # failed source keeps prior evidence and can't stall records.
+  local pin
+  if [ -n "$MODEL" ]; then
+    pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
+    [ -n "$pin" ] && { printf '%s\n' "$pin"; return 0; }
+  fi
   local probe="${PR_AGENT_MODEL_LOOKUP:-}"
   if [ -n "$probe" ]; then "$probe" "$1" "${2:-}" 2>/dev/null || true; return 0; fi
-  local mdl='' ctx ctx_real
-  if [ -n "${2:-}" ] && sessions_db_ok; then
+  local mdl ctx ctx_real
+  if [ "$#" -ge 3 ]; then mdl="$3"; else devin_default_model; mdl="$DEVIN_CFG_MODEL"; fi
+  if [ -z "$mdl" ] && [ -n "${2:-}" ] && sessions_db_ok; then
     ctx="$(map_get "$1" worktree)"; [ -n "$ctx" ] || ctx="$(repo_dir)"
     ctx_real="$(cd "$ctx" 2>/dev/null && pwd -P || true)"; ctx_real="${ctx_real:-$ctx}"
     mdl="$(sqlite3 -readonly "$(sessions_db_path)" \
       "SELECT model FROM sessions WHERE id='${2//\'/''}' AND working_directory IN ('${ctx//\'/''}','${ctx_real//\'/''}') LIMIT 1" \
       2>/dev/null | head -1 | tr -d '[:cntrl:]' || true)"
   fi
-  [ -n "$mdl" ] || mdl="$(map_get "$1" model)"   # db miss → map evidence
+  [ -n "$mdl" ] || mdl="$(map_get "$1" model)"   # source miss → map evidence
   printf '%s\n' "$mdl"
 }
 
-status_models_collect() { # -> "pr model" lines for every record carrying a session_id
-  local num sid mdl
+status_models_collect() { # -> "pr model" lines for every record carrying a session_id.
+                          # A non-empty sanitized MODEL short-circuits lookup before the
+                          # probe/db evidence; pinned rows still publish through this same bounded cache shape
+  local num sid mdl pin='' cli_default=''
+  [ -n "$MODEL" ] && pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
+  if [ -z "$pin" ] && [ -z "${PR_AGENT_MODEL_LOOKUP:-}" ]; then
+    devin_default_model; cli_default="$DEVIN_CFG_MODEL"   # one config read per collect, not per row
+  fi
   for num in $(status_prs); do
     sid="$(map_get "$num" session_id)"
     [ -n "$sid" ] || continue
-    mdl="$(status_model_lookup "$num" "$sid")"
+    mdl="$(status_model_lookup "$num" "$sid" "$cli_default")"
     [ -n "$mdl" ] && echo "$num $mdl"
   done
   return 0    # an empty list is success — the last loop's [ -n ] isn't the result
@@ -4203,8 +4759,8 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   refresh_status_models "$1"
   refresh_blocked_flags
 
-  local now running=0 pid='' launchd=0 cyc=0 last_cycle=0 t watch_lbl reacts extras=''
-  local gh_err=0 upd num recs act info pending marker apid started agent astarted skip lrun
+  local now running=0 pid='' launchd=0 cyc=0 last_cycle=0 t watch_lbl reacts extras='' model_pin=''
+  local gh_err=0 upd num recs act info pending marker apid started agent astarted skip lrun sid
   now="$(date +%s)"
   if is_running; then running=1; pid="$(cat "$PID_FILE" 2>/dev/null)"; fi
   [ -f "$LAUNCHD_PLIST" ] && launchd=1
@@ -4214,6 +4770,8 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   if [ "$t" = "all" ] || [ -z "$t" ]; then watch_lbl="$(scope_label)"; else watch_lbl="$(hash_list "$t")"; fi
   if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$EBOTS" ] && reacts+=" + $EBOTS"; fi
   [ "$SANDBOX" = "1" ] && extras+=" · sandbox"
+  [ -n "$MODEL" ] && model_pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
+  [ -n "$model_pin" ] && extras+=" · model $model_pin"
   [ "$CI_TRIGGER" = "1" ] && extras+=" · CI"
   [ "$CONFLICT_TRIGGER" = "1" ] && extras+=" · conflicts"
   [ "$MAIN_SYNC" = "1" ] && extras+=" · main-sync"
@@ -4230,15 +4788,20 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   for num in $(status_prs); do
     info="$(pr_info "$num")"; [ -n "$info" ] || info='{}'
     pending="$(awk -v n="$num" '$1 == n { print $2 }' "$STATUS_PENDING" 2>/dev/null || true)"
-    model="$(sed -n "s/^$num //p" "$STATUS_MODELS" 2>/dev/null | head -1 || true)"
-    [ -n "$model" ] || model="$(map_get "$num" model)"   # cache miss → map evidence
+    sid="$(map_get "$num" session_id)"
+    if [ -n "$model_pin" ]; then
+      if [ -n "$sid" ]; then model="$model_pin"; else model=''; fi   # no mapped session — layout's em-dash case
+    else
+      model="$(sed -n "s/^$num //p" "$STATUS_MODELS" 2>/dev/null | head -1 || true)"
+      [ -n "$model" ] || model="$(map_get "$num" model)"   # cache miss → map evidence
+    fi
     agent='' astarted=0
     marker="$STATE_DIR/running/$num"
     if [ -f "$marker" ]; then
-      read -r apid started _ <"$marker"
+      read -r apid started _ <"$marker" || apid=''
       if kill -0 "$apid" 2>/dev/null; then agent=working; astarted="${started:-0}"
       else agent=interrupted; fi
-    elif [ -d "$STATE_DIR/locks/$num" ]; then agent=reading; fi
+    elif run_lock_live "$num"; then agent=reading; fi
     skip="$(skip_reason "$num")"
     lrun="$(last_run_epoch "$num")"
     jq -nc --argjson n "$num" --argjson info "$info" --arg pending "${pending:-0}" \
@@ -4247,7 +4810,7 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
       --arg worktree_blocked "$(map_get "$num" worktree_blocked)" \
       --arg sync_blocked "$(map_get "$num" sync_blocked)" --arg sync_pending "$(map_get "$num" sync_pending)" \
       --arg skip "$skip" --arg agent "$agent" --arg agent_started "$astarted" \
-      --arg session_id "$(map_get "$num" session_id)" --arg last_run "$lrun" \
+      --arg session_id "$sid" --arg last_run "$lrun" \
       --arg model "$model" \
       '{n:$n,
         state: (if ($info.state // "") == "" then "OPEN" else $info.state end),
@@ -4291,7 +4854,7 @@ status_skeleton() { # -> the "loading" snapshot: live watcher/cfg reads, empty
                     # normal layout path so the first frame is immediate instead
                     # of waiting on the gather worker. Read-only like the layout
                     # side — the field set mirrors status_gather's jq emission.
-  local now running=0 pid='' launchd=0 cyc=0 last_cycle=0 t watch_lbl reacts extras=''
+  local now running=0 pid='' launchd=0 cyc=0 last_cycle=0 t watch_lbl reacts extras='' model_pin=''
   local gh_err=0 upd
   now="$(date +%s)"
   if is_running; then running=1; pid="$(cat "$PID_FILE" 2>/dev/null)"; fi
@@ -4302,6 +4865,8 @@ status_skeleton() { # -> the "loading" snapshot: live watcher/cfg reads, empty
   if [ "$t" = "all" ] || [ -z "$t" ]; then watch_lbl="$(scope_label)"; else watch_lbl="$(hash_list "$t")"; fi
   if [ -n "$AUTHOR_FILTER" ]; then reacts="$AUTHOR_FILTER"; else reacts="humans"; [ -n "$EBOTS" ] && reacts+=" + $EBOTS"; fi
   [ "$SANDBOX" = "1" ] && extras+=" · sandbox"
+  [ -n "$MODEL" ] && model_pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
+  [ -n "$model_pin" ] && extras+=" · model $model_pin"
   [ "$CI_TRIGGER" = "1" ] && extras+=" · CI"
   [ "$CONFLICT_TRIGGER" = "1" ] && extras+=" · conflicts"
   [ "$MAIN_SYNC" = "1" ] && extras+=" · main-sync"
