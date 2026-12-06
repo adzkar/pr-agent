@@ -2862,6 +2862,15 @@ new_session_id() { # cwd before_ids_file start_epoch -> id of the session create
   echo "$ids"
 }
 
+write_running_marker() { # pr pid start_epoch new|resume -> atomically publish running/<pr>
+  local pr="$1" marker tmp
+  marker="$STATE_DIR/running/$pr"
+  tmp="$(mktemp "$STATE_DIR/running/.tmp.XXXXXX")" || return 1
+  if printf '%s %s %s\n' "$2" "$3" "$4" >"$tmp" && mv "$tmp" "$marker"; then return 0; fi
+  rm -f "$tmp"
+  return 1
+}
+
 run_agent() { # pr prompt_file -> 0 ok, 1 fail, 2 session busy elsewhere, 3 stopped by user, 4 worktree blocked
   local pr="$1" pf="$2" wt branch session out apid rc=0 flags before ids_before
   branch="$(pr_info "$pr" branch)"
@@ -2889,7 +2898,7 @@ run_agent() { # pr prompt_file -> 0 ok, 1 fail, 2 session busy elsewhere, 3 stop
     (cd "$wt" && exec "$DEVIN_BIN" $flags -r "$session" -p "$(cat "$pf")") >"$out" 2>&1 &
     apid=$!
     local t0; t0="$(date +%s)"
-    echo "$apid $t0 resume" >"$STATE_DIR/running/$pr"
+    write_running_marker "$pr" "$apid" "$t0" resume
     wait "$apid" || rc=1
     [ -f "$STATE_DIR/running/$pr" ] || { log "PR #$pr: agent run stopped by user"; return 3; }
     [ "$rc" -eq 0 ] && return 0
@@ -2909,7 +2918,7 @@ run_agent() { # pr prompt_file -> 0 ok, 1 fail, 2 session busy elsewhere, 3 stop
   # shellcheck disable=SC2086
   (cd "$wt" && exec "$DEVIN_BIN" $flags -p "$(cat "$pf")") >>"$out" 2>&1 &
   apid=$!
-  echo "$apid $(date +%s) new" >"$STATE_DIR/running/$pr"
+  write_running_marker "$pr" "$apid" "$(date +%s)" new
   wait "$apid" || rc=1
   if [ ! -f "$STATE_DIR/running/$pr" ]; then log "PR #$pr: agent run stopped by user"; rc=3; fi
   sleep 1
@@ -3197,8 +3206,9 @@ kill_agents() { # -> terminate running agent processes for this repo
   local m apid
   for m in "$STATE_DIR"/running/*; do
     [ -f "$m" ] || continue
-    read -r apid _ <"$m"
+    read -r apid _ <"$m" || apid=''
     rm -f "$m"   # first: run_agent reads a missing marker as "stopped by user"
+    [ -n "$apid" ] || continue
     pkill -TERM -P "$apid" 2>/dev/null || true; kill "$apid" 2>/dev/null || true
     echo "killed agent for PR #$(basename "$m") (pid $apid)"
   done
@@ -4540,7 +4550,7 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
     agent='' astarted=0
     marker="$STATE_DIR/running/$num"
     if [ -f "$marker" ]; then
-      read -r apid started _ <"$marker"
+      read -r apid started _ <"$marker" || apid=''
       if kill -0 "$apid" 2>/dev/null; then agent=working; astarted="${started:-0}"
       else agent=interrupted; fi
     elif run_lock_live "$num"; then agent=reading; fi

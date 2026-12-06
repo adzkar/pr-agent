@@ -23,7 +23,7 @@ trap 'rm -rf "$T"' EXIT
 
 sed -n '/^RST_WT=/p
         /^run_lock_live()/,/^}/p;/^run_lock_claim()/,/^}/p;/^run_lock_owned()/,/^}/p;/^run_lock_owned_or_parent()/,/^}/p;/^run_lock_mutex_enter()/,/^}/p;/^run_lock_mutex_exit()/,/^}/p;/^run_lock_break()/,/^}/p;/^run_lock_break_stale()/,/^}/p;/^run_lock_acquire()/,/^}/p;/^run_lock_release()/,/^}/p;/^run_lock_release_inherited()/,/^}/p
-        /^watch_sweep_orphans()/,/^}/p
+        /^watch_sweep_orphans()/,/^}/p;/^kill_agents()/,/^}/p
         /^restack_release_locks()/,/^}/p;/^restack_trap_cleanup()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_run()/,/^}/p
         /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
         /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p;/^chain_gate_verdict()/,/^}/p;/^stack_key()/,/^}/p
@@ -211,6 +211,7 @@ echo "$livepid 1 new" >"$SDS/running/11"
 : >"$SDS/running/12"
 sweep_rc=0
 env -i PATH=/usr/bin:/bin STATE_DIR="$SDS" bash -c '
+  set -euo pipefail
   . "'"$T"'/funcs.sh"
   watch_sweep_orphans
 ' 2>/dev/null || sweep_rc=$?
@@ -225,6 +226,19 @@ check "live-owner stale-break victim swept" "0" "$([ -d "$SDS/locks/.stale.live.
 check "orphaned running marker swept"       "0" "$([ -f "$SDS/running/10" ] && echo 1 || echo 0)"
 check "live running marker preserved"       "1" "$([ -f "$SDS/running/11" ] && echo 1 || echo 0)"
 check "empty running marker swept"          "0" "$([ -f "$SDS/running/12" ] && echo 1 || echo 0)"
+
+echo "stack-watch: kill_agents survives an empty running marker"
+
+SDK="$(mkh skillagents)"
+: >"$SDK/running/13"
+kill_rc=0
+env -i PATH=/usr/bin:/bin STATE_DIR="$SDK" bash -c '
+  set -euo pipefail
+  . "'"$T"'/funcs.sh"
+  kill_agents >/dev/null
+' 2>/dev/null || kill_rc=$?
+check "kill_agents completes"               "0" "$kill_rc"
+check "kill_agents removes empty marker"    "0" "$([ -f "$SDK/running/13" ] && echo 1 || echo 0)"
 
 echo "stack-watch: auto-off scans nothing"
 

@@ -88,9 +88,10 @@ cat >"$D/map.json" <<'EOF'
         "3":{"gave_up":"1","rounds":"4"},
         "4":{"worktree_blocked":"1","branch":"pr-branch","rounds":"1"}}}
 EOF
-mkdir -p "$D/seen"
+mkdir -p "$D/seen" "$D/running"
 echo 'i:10:x' >"$D/seen/1"     # watcher-owned: item i:10 already handled
 echo 'i:30:z' >"$D/seen/3"
+: >"$D/running/1"             # crash-torn empty marker: gather must degrade it to interrupted
 
 # PR list cache objects (post-PR_JQ shape): #2 newest activity, #3 merged+aged, #4 draft
 export GH_STUB_LIST='{"number":1,"title":"feat: add the caching layer","state":"OPEN","draft":false,"review":"CHANGES_REQUESTED","updated":"2026-01-05T00:00:00Z","branch":"b1","head":"h1","base":"main","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"author":"alice"}
@@ -110,6 +111,13 @@ map_sum="$(md5 -q "$D/map.json")"
 seen1_sum="$(md5 -q "$D/seen/1")"
 
 echo "status_snapshot: gather emits a complete, correctly-shaped snapshot"
+
+EMPTY_SNAP="$(mktemp)"
+empty_rc=0; ./pr-agent _gather 0 >"$EMPTY_SNAP" || empty_rc=$?
+check "gather survives empty marker"   "0" "$empty_rc"
+check "empty marker is interrupted"    "interrupted" "$(jq -r '.prs[] | select(.n==1) | .agent // empty' "$EMPTY_SNAP" 2>/dev/null || true)"
+rm -f "$D/running/1"
+: >"$GH_LOG"   # count only the canonical snapshot gather below
 
 SNAP="$(mktemp)"
 ./pr-agent _gather 0 >"$SNAP"
