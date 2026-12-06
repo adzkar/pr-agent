@@ -282,19 +282,24 @@ invocation only.
 
 `PR_AGENT_MODEL` is passed as `--model` on every Devin invocation,
 including resumes, so saving it later also applies to the next run of a
-session created before the pin. Leaving it empty preserves the Devin CLI's
-own resolution. Identifiers are passed verbatim — short aliases can float,
-and reasoning suffixes such as `-high` are part of the identifier. Unpinned
-sessions inherit Devin's own resolution chain. On the ordinary `nohup`
-watcher path that includes an exported `DEVIN_MODEL`; `--launchd` snapshots a
-fixed environment and does not propagate `DEVIN_MODEL`. An explicit
-`PR_AGENT_MODEL` pin wins because it is passed as the CLI flag. `inherit` is
-a write-time keyword accepted by `init` to delete the pin, not a runtime
-model id: a stray exported `PR_AGENT_MODEL=inherit` is passed literally and
-Devin rejects it (and `on`'s usual env migration saves that invalid literal
-while it remains exported). Because process environment is not stable
-evidence later, the unpinned status display reads the CLI config file rather
-than trying to reconstruct a watcher's inherited `DEVIN_MODEL`.
+session created before the pin — no session reset or migration is needed
+(a running watcher picks it up after restart).
+Leaving it empty preserves the Devin CLI's own resolution. Identifiers are
+passed verbatim — short aliases can float, and reasoning suffixes such as
+`-high` are part of the identifier. Unpinned sessions inherit Devin's own
+resolution chain: the live `agent.model` setting supplies the default,
+interactive model switching rewrites that setting, and unpinned automation
+therefore drifts with whatever was last selected interactively. On the
+ordinary `nohup` watcher path the chain also includes an exported
+`DEVIN_MODEL`; `--launchd` snapshots a fixed environment and does not
+propagate `DEVIN_MODEL`. An explicit `PR_AGENT_MODEL` pin wins because it is
+passed as the CLI flag. `inherit` is a write-time keyword accepted by `init`
+to delete the pin, not a runtime model id: a stray exported
+`PR_AGENT_MODEL=inherit` is passed literally and Devin rejects it (and `on`'s
+usual env migration saves that invalid literal while it remains exported).
+Because process environment is not stable evidence later, the unpinned status
+display reads the CLI config file rather than trying to reconstruct a
+watcher's inherited `DEVIN_MODEL`.
 
 | Var | Default | Meaning |
 | --- | --- | --- |
