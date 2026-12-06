@@ -3345,11 +3345,11 @@ save_config_value() { # NAME VALUE -> atomically replace CFG_<NAME>= in $STATE_D
       case "$last" in "CFG_$n="*) ;; *) foreign_tail=1 ;; esac
     fi
     if [ "$foreign_tail" -eq 1 ]; then
-      sed -E -e "/^CFG_$n=/d" -e '$d' "$cfg" >"$tmp" &&
+      LC_ALL=C sed -E -e "/^CFG_$n=/d" -e '$d' "$cfg" >"$tmp" &&
         printf 'CFG_%s=%q\n' "$n" "$v" >>"$tmp" &&
         tail -n 1 "$cfg" >>"$tmp" || { rm -f "$tmp"; return 1; }
     else
-      sed -E "/^CFG_$n=/d" "$cfg" >"$tmp" &&
+      LC_ALL=C sed -E "/^CFG_$n=/d" "$cfg" >"$tmp" &&
         printf 'CFG_%s=%q\n' "$n" "$v" >>"$tmp" || { rm -f "$tmp"; return 1; }
     fi
   else
@@ -3368,7 +3368,7 @@ del_config_value() { # NAME -> atomically delete every anchored CFG_<NAME>= line
   [ -f "$cfg" ] || return 0
   grep -qE "^CFG_$n=" "$cfg" || return 0
   tmp="$(mktemp "$STATE_DIR/config.XXXXXX")" || return 1
-  sed -E "/^CFG_$n=/d" "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
+  LC_ALL=C sed -E "/^CFG_$n=/d" "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
   mv -f "$tmp" "$cfg" || { rm -f "$tmp"; return 1; }
 }
 

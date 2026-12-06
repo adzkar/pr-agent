@@ -77,6 +77,29 @@ printf 'CFG_INTERVAL=300\nCFG_BOTS=final\\[bot\\]\n' >"$T/expected-key-tail"
 cmp -s "$S/config" "$T/expected-key-tail" && ok "unterminated matching tail is replaced" \
   || bad "unterminated matching tail" "$(od -An -t x1 "$S/config")"
 
+echo "== non-UTF-8 foreign bytes under a UTF-8 locale =="
+
+S="$(newstate)"
+printf '# pr-agent config v2\n# caf\351 foreign\nCFG_BOTS=old\\[bot\\]\nCFG_INTERVAL=300\n' >"$S/config"
+LC_ALL=en_US.UTF-8 "$T/run.sh" "$S" BOTS 'new[bot]'
+{
+  printf '# pr-agent config v2\n# caf\351 foreign\nCFG_INTERVAL=300\n'
+  printf 'CFG_BOTS=new\\[bot\\]\n'
+} >"$T/expected-rewrite-nonutf8"
+cmp -s "$S/config" "$T/expected-rewrite-nonutf8" && ok "rewrite preserves non-UTF-8 foreign bytes" \
+  || bad "rewrite non-UTF-8 foreign bytes" "$(od -An -t x1 "$S/config")"
+
+S="$(newstate)"
+printf '# pr-agent config v2\nCFG_BOTS=old\\[bot\\]\nCFG_INTERVAL=300\n# caf\351 foreign' >"$S/config"
+LC_ALL=en_US.UTF-8 "$T/run.sh" "$S" BOTS 'new[bot]'
+{
+  printf '# pr-agent config v2\nCFG_INTERVAL=300\n'
+  printf 'CFG_BOTS=new\\[bot\\]\n'
+  printf '# caf\351 foreign'
+} >"$T/expected-rewrite-nonutf8-tail"
+cmp -s "$S/config" "$T/expected-rewrite-nonutf8-tail" && ok "rewrite preserves non-UTF-8 foreign tail bytes" \
+  || bad "rewrite non-UTF-8 foreign tail bytes" "$(od -An -t x1 "$S/config")"
+
 echo "== duplicate collapse =="
 
 S="$(newstate)"
