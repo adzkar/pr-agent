@@ -45,7 +45,8 @@ case "$1" in
        esac
        printf '%s\n' "${!v:-}" ;;
   pr) case "$2" in
-        list) printf '%s\n' "${GH_STUB_LIST:-}" ;;
+        list) [ -n "${GH_SLOW_LIST_SECS:-}" ] && sleep "$GH_SLOW_LIST_SECS"
+              printf '%s\n' "${GH_STUB_LIST:-}" ;;
         view) echo "GraphQL: Could not resolve to a PullRequest." >&2; exit 1 ;;
       esac ;;
 esac
@@ -63,7 +64,12 @@ cat >"$G/model-probe-hang" <<'STUB'
 #!/usr/bin/env bash
 exec sleep 60
 STUB
-chmod +x "$G/model-probe" "$G/model-probe-hang"
+cat >"$G/model-probe-eatstdin" <<'STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+printf 'probe-model\n'
+STUB
+chmod +x "$G/model-probe" "$G/model-probe-hang" "$G/model-probe-eatstdin"
 export PATH="$G:$PATH"
 export PR_AGENT_SESSIONS_DB="$G/no-sessions.db"   # keep the real sessions index out of the fixtures
 
@@ -303,6 +309,17 @@ check "hung model phase bounded"       "1" "$([ "$el" -lt 30 ] && echo 1 || echo
 check "prior model evidence kept"      "probe-model" "$(jq -r '.prs[] | select(.n==2) | .model' "$SNAP_M2")"
 check "prior models file kept"         "1" "$(grep -c '^2 probe-model$' "$D/status_models" 2>/dev/null || true)"
 
+# a probe consuming stdin must not eat the batched row stream: the loop carries
+# rows on a non-0 fd, so external commands inherit ordinary stdin instead
+cp "$D/map.json" "$G/map.before-stdin"
+jq '.prs["1"].session_id = "sess-1"' "$D/map.json" >"$G/map.stdin" && mv "$G/map.stdin" "$D/map.json"
+touch -t 202001010000 "$D/status_models"
+SNAP_E="$(mktemp)"
+PR_AGENT_MODEL_LOOKUP="$G/model-probe-eatstdin" ./pr-agent _gather 0 </dev/null >"$SNAP_E"
+check "stdin-eating probe first row"   "probe-model" "$(jq -r '.prs[] | select(.n==2) | .model' "$SNAP_E")"
+check "stdin-eating probe later rows"  "probe-model" "$(jq -r '.prs[] | select(.n==1) | .model' "$SNAP_E")"
+mv "$G/map.before-stdin" "$D/map.json"
+
 echo "status_snapshot: a bound-out PR keeps its prior pending count"
 
 # #2's issue-comments endpoint hangs 60s past PR_AGENT_PENDING_TIMEOUT=1 — the
@@ -323,6 +340,77 @@ check "stamp survives the bound-out"   "$stamp0" "$(cat "$D/status_pending.ts")"
 check "pending_ts is stamp, not mtime" "$stamp0" "$(jq -r '.pending_ts' "$SNAP_B")"
 check "stamp lags the republish mtime" "1" "$([ "$stamp0" -lt "$(stat -f %m "$D/status_pending")" ] && echo 1 || echo 0)"
 unset GH_SLOW_URL GH_SLOW_SECS PR_AGENT_PENDING_TIMEOUT
+
+echo "status_snapshot: a hung gh pr list degrades to the stale cache inside the bound"
+
+# unbounded list calls were the original "status looks stuck" report: a slow
+# network held the gather hostage with zero output. PR_AGENT_GH_TIMEOUT=1 must
+# cut the hung call, keep the previously published cache, and flag the badge.
+printf '%s\n' "$GH_STUB_LIST" >"$D/prs.jsonl"   # a published cache the degradation can fall back on
+SECONDS=0
+SNAP_G="$(mktemp)"
+GH_SLOW_LIST_SECS=60 PR_AGENT_GH_TIMEOUT=1 ./pr-agent _gather 0 >"$SNAP_G"
+el=$SECONDS
+check "hung list bounded"                "1" "$([ "$el" -lt 30 ] && echo 1 || echo 0)"
+check "gh_error badge set"               "true" "$(jq -r '.gh_error' "$SNAP_G")"
+check "stale records still render"       "4" "$(jq -r '.prs | length' "$SNAP_G")"
+rm -f "$D/gh_error"
+unset GH_SLOW_LIST_SECS PR_AGENT_GH_TIMEOUT
+
+echo "status_snapshot: a torn map degrades instead of aborting the gather"
+
+# crash-torn map states must still paint cache-backed rows: the batched pass
+# treats unreadable/invalid JSON as an empty map, so every ordered PR remains a
+# log-epoch fallback candidate instead of the whole gather dying at the map read
+cp "$D/map.json" "$G/map.before-torn"
+printf '1 2 3 4\n' >"$D/targets"
+echo '[2026-01-05 10:11:12] PR #1: round 2 finished ✓' >>"$D/watch.log"
+want_epoch="$(date -j -f '%Y-%m-%d %H:%M:%S' '2026-01-05 10:11:12' +%s)"
+: >"$D/map.json"
+SNAP_T0="$(mktemp)"
+torn_rc=0; ./pr-agent _gather 0 >"$SNAP_T0" || torn_rc=$?
+check "empty map gather survives"      "0" "$torn_rc"
+check "empty map records still render" "4" "$(jq -r '.prs | length' "$SNAP_T0" 2>/dev/null || echo 0)"
+check "empty map log fallback"         "$want_epoch" "$(jq -r '.prs[] | select(.n==1) | .last_run' "$SNAP_T0" 2>/dev/null || echo 0)"
+printf '{"prs":' >"$D/map.json"
+SNAP_T1="$(mktemp)"
+torn_rc=0; ./pr-agent _gather 0 >"$SNAP_T1" || torn_rc=$?
+check "corrupt map gather survives"      "0" "$torn_rc"
+check "corrupt map records still render" "4" "$(jq -r '.prs | length' "$SNAP_T1" 2>/dev/null || echo 0)"
+check "corrupt map log fallback"         "$want_epoch" "$(jq -r '.prs[] | select(.n==1) | .last_run' "$SNAP_T1" 2>/dev/null || echo 0)"
+printf '{"prs":{"1":"bad"}}' >"$D/map.json"
+SNAP_T2="$(mktemp)"
+torn_rc=0; ./pr-agent _gather 0 >"$SNAP_T2" || torn_rc=$?
+check "shape-corrupt map gather survives"      "0" "$torn_rc"
+check "shape-corrupt map records still render" "4" "$(jq -r '.prs | length' "$SNAP_T2" 2>/dev/null || echo 0)"
+printf '{"prs":{}} {"prs":{}}' >"$D/map.json"
+SNAP_T3="$(mktemp)"
+torn_rc=0; ./pr-agent _gather 0 >"$SNAP_T3" || torn_rc=$?
+check "concatenated map gather survives"      "0" "$torn_rc"
+check "concatenated map records still render" "4" "$(jq -r '.prs | length' "$SNAP_T3" 2>/dev/null || echo 0)"
+mv "$G/map.before-torn" "$D/map.json"
+echo all >"$D/targets"
+rm -f "$D/watch.log"
+
+echo "status_snapshot: the gather's jq cost stays flat instead of scaling per key"
+
+# the record loop used to re-parse map.json once per key per record — over 20
+# subprocess spawns per PR (623 jq invocations for 34 real-world records).
+# A counting shim pins the budget: the whole gather over these four records —
+# cache refresh, ordering, pending recounts, model lookups, record assembly —
+# must stay flat. Counting is wall-clock independent, so load can't flake it.
+JW="$(mktemp -d /tmp/pr-agent-snap-jqwrap.XXXXXX)"
+cat >"$JW/jq" <<'EOF'
+#!/usr/bin/env bash
+echo x >>"$JQ_COUNT" 2>/dev/null
+exec "$REAL_JQ" "$@"
+EOF
+chmod +x "$JW/jq"
+: >"$G/jqcount"
+JQ_COUNT="$G/jqcount" REAL_JQ="$(command -v jq)" PATH="$JW:$PATH" ./pr-agent _gather 0 >/dev/null
+jq_n="$(wc -l <"$G/jqcount" | tr -d ' ')"
+check "jq invocations stay bounded"      "1" "$([ "$jq_n" -lt 60 ] && echo 1 || echo 0)"
+rm -rf "$JW"
 
 echo
 if [ "$fail" -eq 0 ]; then echo "status_snapshot: all checks passed"; else echo "status_snapshot: FAILURES"; exit 1; fi
