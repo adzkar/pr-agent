@@ -14,8 +14,11 @@
 | `docs/ARCHITECTURE.md` | Code structure map, state files, execution flows |
 | `docs/RELEASING.md` | Step-by-step release guide for maintainers |
 | `docs/adr/` | Architecture Decision Records (`0001-reviewer-bot-init.md`, `0002-stacked-pr-merge.md`, `0003-model-pin.md`) |
+| `build` | Generator — concatenates `src/[0-9][0-9][0-9]-*.sh` (`LC_ALL=C` order) into `pr-agent` via tmp + `bash -n` + `mv`; `--check` rebuilds to `$TMPDIR` and `cmp`s against `pr-agent`; `--where N` maps a built-file line to `src/<file>:<line>` |
+| `tools/split` | Inverse of `build` — slices a single-file `pr-agent` at its `# --- ` banners into byte-exact `src/NNN-name.sh` via a fixed banner→filename table (unknown/duplicate banners are errors); `--into-src` overwrites and lists changed files (porting mode) |
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |
 | `tests/` | `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — extracted-function harness for `maybe_update_check`/`pending_update_version` |
+| `tests/build.sh` | Scratch-dir fixtures for `build` + `tools/split` — split∘build byte-identity on the real `pr-agent`, 20-region coverage, per-module `bash -n`, `--check` drift/hint/no-residue, failed-build safety, unknown/duplicate banners, split modes + cwd resolution, `--where`, prefix ordering, non-UTF-8 byte preservation (no gh) |
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle, non-PR GC validation, and manual run/tell live-vs-stale lock gates (local git only) |
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
@@ -90,6 +93,7 @@ release through the new status. Minimum checks:
 bash -n pr-agent                       # syntax
 bash -n release                        # syntax
 shellcheck pr-agent release 2>/dev/null || true # lint if available
+tests/build.sh                         # split/build round trip + --check/--where fixtures (no gh)
 tests/smoke.sh                         # worktree-blocked lifecycle in a scratch repo (no gh)
 tests/stack-detect.sh                  # stacked-chain detection/gate/containment/report fixtures (stubbed gh)
 tests/stack-restack.sh                 # restack engine fixtures (scratch git remotes, stubbed gh, python3 interrupt fixture)
