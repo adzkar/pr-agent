@@ -382,6 +382,18 @@ detect_repo() {
 
 map_init() { [ -f "$MAP_FILE" ] || echo '{"prs":{}}' >"$MAP_FILE"; }
 
+map_prs_json() { # -> map.json's .prs object as compact JSON ('{}' when the file or
+                 # shape is missing/invalid/unreadable — concatenated streams included);
+                 # batch consumers get one normalized object instead of aborting on torn state
+  local out
+  out="$(jq -cs '
+    (if length == 1 and (.[0] | type) == "object" and (.[0].prs | type) == "object" then .[0].prs else {} end)
+    | with_entries(.value |= (if type == "object" then . else {} end))
+  ' "$MAP_FILE" 2>/dev/null || true)"
+  [ -n "$out" ] || out='{}'
+  printf '%s' "$out"
+}
+
 with_lock() { # lockdir cmd... -> run cmd while holding a mkdir lock (stale locks broken after ~10s)
   local l="$1" i=0 rc=0; shift
   until mkdir "$l" 2>/dev/null; do
@@ -4439,11 +4451,11 @@ status_prs() { # -> PR numbers shown in status, most recent activity first: watc
            | { grep -E '^[0-9]+$' || true; } | sort -un )"
   [ -n "$want" ] || return 0
   for f in "$PRS_EXTRA" "$PRS_CACHE"; do [ -f "$f" ] && files+=( "$f" ); done
-  map="$(cat "$MAP_FILE" 2>/dev/null)"; [ -n "$map" ] || map='{}'
+  map="$(map_prs_json)"
   { [ "${#files[@]}" -gt 0 ] && cat "${files[@]}" || true; } | jq -rs \
     --arg want "$want" --argjson map "$map" '
     (map({key: (.number | tostring), value: .updated}) | from_entries) as $upd
-    | ($map.prs // {}) as $m
+    | $map as $m
     | [ $want | split("\n")[] | select(length > 0) | tonumber ]
     | map(. as $n | ($n | tostring) as $k
         | { n: $n,
@@ -4537,7 +4549,7 @@ status_pending_count() { # pr -> unprocessed-feedback count as status reports it
     seen="$STATE_DIR/seen/$pr"
     if [ ! -f "$seen" ]; then
       seen="$(mktemp)"
-      cutoff="$(map_get "$pr" last_seen_ts)"
+      cutoff="$(map_get "$pr" last_seen_ts 2>/dev/null || true)"
       if [ -n "$cutoff" ]; then jq -r --arg c "$cutoff" 'select(.ts <= $c) | .key' "$all" >"$seen"; fi
     fi
     n="$(filter_feedback "$pr" "$all" "$seen" | wc -l | tr -d ' ')"
@@ -4564,7 +4576,7 @@ refresh_status_pending() { # ttl -> recount unprocessed feedback per open PR unl
   # state lookup once per refresh, not twice per PR — a merged/closed skip must
   # not cost two jq re-parses of the cache each (the list order is unchanged:
   # the pairs arrive in status_prs order and the published file keeps it)
-  while read -r pr state; do
+  while read -r -u3 pr state; do
     [ -n "$pr" ] || continue
     if [ "$state" = "CLOSED" ] || [ "$state" = "MERGED" ]; then continue; fi
     if ! n="$(run_bounded "$bound" status_pending_count "$pr")"; then
@@ -4572,7 +4584,7 @@ refresh_status_pending() { # ttl -> recount unprocessed feedback per open PR unl
       full=0
     fi
     echo "$pr ${n:-0}" >>"$tmp"
-  done <<<"$(status_prs_states "${STATUS_PR_ORDER:-$(status_prs)}")"
+  done 3<<<"$(status_prs_states "${STATUS_PR_ORDER:-$(status_prs)}")"
   mv "$tmp" "$STATUS_PENDING"
   if [ "$full" -eq 1 ]; then date +%s >"$STATUS_PENDING_TS" 2>/dev/null || true; fi
 }
@@ -4736,19 +4748,20 @@ status_models_collect() { # -> "pr model" lines for every record carrying a sess
                           # A non-empty sanitized MODEL short-circuits lookup before the
                           # probe/db evidence; pinned rows still publish through this same bounded cache shape.
                           # The per-PR map fields come from one jq pass — not a map_get re-parse per key.
-  local num sid mdl pin='' cli_default='' wt mm
+  local num sid mdl pin='' cli_default='' wt mm mprs
   [ -n "$MODEL" ] && pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
   if [ -z "$pin" ] && [ -z "${PR_AGENT_MODEL_LOOKUP:-}" ]; then
     devin_default_model; cli_default="$DEVIN_CFG_MODEL"   # one config read per collect, not per row
   fi
-  while IFS=$'\x1f' read -r num sid wt mm; do
+  mprs="$(map_prs_json)"
+  while IFS=$'\x1f' read -r -u3 num sid wt mm; do
     [ -n "$num" ] || continue
     [ -n "$sid" ] || continue
     mdl="$(status_model_lookup "$num" "$sid" "$cli_default" "$wt" "$mm")"
     [ -n "$mdl" ] && echo "$num $mdl"
-  done <<<"$(jq -r -n --arg order "${STATUS_PR_ORDER:-$(status_prs)}" --slurpfile mapj "$MAP_FILE" '
+  done 3<<<"$(jq -r -n --arg order "${STATUS_PR_ORDER:-$(status_prs)}" --argjson mprs "$mprs" '
     ($order | split("\n") | map(select(length > 0) | tonumber)) as $nums
-    | ($mapj[0].prs // {}) as $m
+    | $mprs as $m
     | $nums[] | . as $n | ($m[($n | tostring)] // {}) as $r
     | "\($n)\u001f\($r.session_id // "")\u001f\($r.worktree // "")\u001f\($r.model // "")"' 2>/dev/null || true)"
   return 0    # an empty list is success — the last loop's [ -n ] isn't the result
@@ -4776,22 +4789,14 @@ refresh_blocked_flags() { # -> still_blocked re-probe per flagged PR so a freed 
   done
 }
 
-last_run_epoch() { # pr -> epoch of the last finished agent run (map, falling back to the log)
-  local v line; v="$(map_get "$1" last_run_at)"
-  if [ -z "$v" ]; then
-    line="$( { grep -E "^\[[0-9: -]+\] PR #$1: (round .*done|round .*finished|agent run failed)" "$LOG_FILE" 2>/dev/null || true; } | tail -1 | cut -c2-20)"
-    [ -n "$line" ] && v="$(date -j -f '%Y-%m-%d %H:%M:%S' "$line" +%s 2>/dev/null || true)"
-  fi
-  echo "$v"
-}
-
 status_records() { # ordered-prs model-pin -> the gather's record rows as jsonl, one jq assembly
                    # pass replacing ~22 subprocess spawns per record (a map.json re-parse per
                    # key, pr_info per lookup, skip_reason per row). jq joins every data source
                    # — cache objects, map fields, pending counts, model lines; bash feeds only
                    # what data can't: kill -0 liveness, lock dirs, and local-time log epochs.
   local order="$1" pin="$2"
-  local n marker apid started agent astarted agents='' logruns='' missing collapsed ts ep
+  local n marker apid started agent astarted agents='' logruns='' missing collapsed ts ep mprs
+  mprs="$(map_prs_json)"
   # liveness per PR — pure builtins except run_lock_live, which only spawns when a
   # lock dir actually exists (none in the common case)
   for n in $order; do
@@ -4807,22 +4812,22 @@ status_records() { # ordered-prs model-pin -> the gather's record rows as jsonl,
   # log-epoch fallback candidates: ordered PRs whose map entry lacks last_run_at.
   # One grep pass collapsed to the last run-finish line per candidate, then one
   # date conversion each — zero spawns when every record carries the map value.
-  missing="$(jq -r --arg order "$order" '
+  missing="$(jq -r -n --arg order "$order" --argjson mprs "$mprs" '
     ($order | split("\n") | map(select(length > 0) | tonumber)) as $nums
-    | (.prs // {}) as $m
-    | $nums[] | . as $n | select((($m[($n | tostring)] // {}).last_run_at // "") == "") | $n' \
-    "$MAP_FILE" 2>/dev/null || true)"
+    | $mprs as $m
+    | [ $nums[] | . as $n | select((($m[($n | tostring)] // {}).last_run_at // "") == "") ] | join(" ")' \
+    2>/dev/null || true)"
   if [ -n "$missing" ]; then
     collapsed="$(grep -E '^\[[0-9: -]+\] PR #[0-9]+: (round .*done|round .*finished|agent run failed)' "$LOG_FILE" 2>/dev/null \
-      | awk -v want="$missing" 'BEGIN { nw = split(want, w, "\n"); for (i = 1; i <= nw; i++) keep[w[i]] = 1 }
+      | awk -v want="$missing" 'BEGIN { nw = split(want, w, " "); for (i = 1; i <= nw; i++) keep[w[i]] = 1 }
           { if (match($0, /PR #[0-9]+/)) { p = substr($0, RSTART + 4, RLENGTH - 4)
               if (p in keep) ts[p] = substr($0, 2, 19) } }
           END { for (p in ts) print p "\t" ts[p] }' 2>/dev/null || true)"
-    while IFS=$'\t' read -r n ts; do
+    while IFS=$'\t' read -r -u3 n ts; do
       [ -n "$n" ] || continue
       ep="$(date -j -f '%Y-%m-%d %H:%M:%S' "$ts" +%s 2>/dev/null || true)"
       [ -n "$ep" ] && logruns+="$n"$'\x1f'"$ep"$'\n'
-    done <<<"$collapsed"
+    done 3<<<"$collapsed"
   fi
   local cf pendf=/dev/null mdlf=/dev/null rc=0
   cf="$(mktemp)"; prs_cache_cat "$cf"
@@ -4831,11 +4836,11 @@ status_records() { # ordered-prs model-pin -> the gather's record rows as jsonl,
   jq -c -n \
     --arg order "$order" --arg agents "$agents" --arg logruns "$logruns" \
     --arg pin "$pin" --arg maxr "$MAX_ROUNDS" --arg soa "$STOP_ON_APPROVE" \
-    --slurpfile mapj "$MAP_FILE" --slurpfile cache "$cf" \
+    --argjson mprs "$mprs" --slurpfile cache "$cf" \
     --rawfile pend "$pendf" --rawfile mdls "$mdlf" '
     ($order | split("\n") | map(select(length > 0) | tonumber)) as $nums
     | ($cache | reverse | map({key: (.number | tostring), value: .}) | from_entries) as $cby
-    | ($mapj[0].prs // {}) as $m
+    | $mprs as $m
     | ($pend | split("\n") | map(select(length > 0)) | map(split(" ") | {key: .[0], value: (.[1] // "0")}) | from_entries) as $pby
     | ($mdls | split("\n") | map(select(length > 0)) | reverse
         | map(. as $l | ($l | index(" ")) as $sp | select($sp != null)
