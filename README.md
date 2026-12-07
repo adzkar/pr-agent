@@ -334,6 +334,7 @@ watcher's inherited `DEVIN_MODEL`.
 | `PR_AGENT_GATHER_TIMEOUT` | `60` | Seconds a `status -w` background refresh may run before it's killed and the dashboard keeps the last snapshot (marked stale) |
 | `PR_AGENT_PENDING_TIMEOUT` | `15` | Seconds each PR's pending-feedback fetch may take inside a status gather |
 | `PR_AGENT_MODEL_TIMEOUT` | `10` | Seconds the whole session-model refresh may take inside a status gather |
+| `PR_AGENT_GH_TIMEOUT` | `30` | Seconds a single `gh` call in the cache-refresh paths (`pr list`, backfill `pr view`) may take before it's killed — a broken network degrades to stale-cache + the gh-error badge instead of a silent stall |
 | `PR_AGENT_DEVIN_CONFIG` | `$XDG_CONFIG_HOME/devin/config.json` (`~/.config/devin/config.json` when unset) | Devin CLI config the status `MODEL` column reads for the live unpinned default (read-only) |
 | `PR_AGENT_SESSIONS_DB` | `$XDG_DATA_HOME/devin/cli/sessions.db` | Devin sessions index used as fallback `MODEL` evidence when the CLI config is unreadable (read-only) |
 | `PR_AGENT_UPDATE_CHECK` | `1` | Check for newer releases in the background; notice appears on a later run (`0` disables the check and any pending notice) |

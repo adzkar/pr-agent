@@ -554,11 +554,20 @@ PR_AUTHOR_JQ='($pa | split(",") | map(gsub("^ +| +$"; "") | ascii_downcase
              | ($pa | gsub(" "; "") | length) == 0 or ($A | index("@all")) != null
                or ((.author // "") | ascii_downcase as $a | any($A[]; . == $a))'
 
+gh_timeout() { # -> validated seconds bound for one gh call in the cache-refresh paths.
+               # A bounded failure degrades to stale-cache + gh_error; an unbounded
+               # gh can otherwise hold a status gather (or a watcher poll) hostage
+               # for as long as the network feels like it.
+  local b="${PR_AGENT_GH_TIMEOUT:-30}"
+  [[ "$b" =~ ^[0-9]+$ ]] || b=30; b=$((10#$b)); [ "$b" -lt 1 ] && b=30
+  echo "$b"
+}
+
 refresh_prs() { # ttl -> refresh prs.jsonl unless younger than ttl seconds; 1 on GitHub failure
   local ttl="$1" tmp
   if [ -f "$PRS_CACHE" ] && [ $(( $(date +%s) - $(stat -f %m "$PRS_CACHE") )) -lt "$ttl" ]; then return 0; fi
   tmp="$(mktemp)"
-  if ! gh pr list --repo "$(repo)" --state all --limit 100 \
+  if ! run_bounded "$(gh_timeout)" gh pr list --repo "$(repo)" --state all --limit 100 \
       --json "$PR_JSON_FIELDS" --jq ".[] | $PR_JQ" >"$tmp" 2>/dev/null; then
     rm -f "$tmp"; touch "$STATE_DIR/gh_error"; return 1
   fi
@@ -585,7 +594,7 @@ backfill_prs() { # -> one gh pr view per tracked PR missing from both prs caches
   [ -n "$cand" ] || return 0
   local n tmp; tmp="$(mktemp)"
   for n in $(comm -23 <(printf '%s\n' "$cand") <(printf '%s\n' "$known")); do
-    gh pr view "$n" --repo "$(repo)" --json "$PR_JSON_FIELDS" --jq "$PR_JQ" >>"$tmp" 2>/dev/null || true
+    run_bounded "$(gh_timeout)" gh pr view "$n" --repo "$(repo)" --json "$PR_JSON_FIELDS" --jq "$PR_JQ" >>"$tmp" 2>/dev/null || true
   done
   [ -s "$tmp" ] && with_lock "$PRS_LOCK" prs_extra_merge "$tmp"
   rm -f "$tmp"
@@ -4444,6 +4453,26 @@ status_prs() { # -> PR numbers shown in status, most recent activity first: watc
     | sort_by(.t) | reverse | .[].n'
 }
 
+prs_cache_cat() { # file-out -> the PR caches concatenated into file-out (list first, extras
+                  # second — the priority order pr_info reads them in) for one batched jq
+                  # pass; both files may be absent, empty output is valid input for it
+  { [ -f "$PRS_CACHE" ] && cat "$PRS_CACHE" || true
+    [ -f "$PRS_EXTRA" ] && cat "$PRS_EXTRA" || true; } >"$1"
+}
+
+status_prs_states() { # ordered-prs -> "pr state" lines in that order, one jq pass — the
+                      # batched replacement for per-PR pr_info state lookups (empty state
+                      # when the cache has no object, exactly as a pr_info miss reads)
+  local cf; cf="$(mktemp)"
+  prs_cache_cat "$cf"
+  jq -r -n --arg order "$1" --slurpfile cache "$cf" '
+    ($order | split("\n") | map(select(length > 0) | tonumber)) as $nums
+    | ($cache | reverse | map({key: (.number | tostring), value: .}) | from_entries) as $cby
+    | $nums[] | . as $n | ($cby[($n | tostring)] // {}) as $c
+    | "\($n) \($c.state // "")"' 2>/dev/null || true
+  rm -f "$cf"
+}
+
 worker_tree() { # pid -> live descendants of pid, deepest first (pgrep -P walk).
                 # Collect while the worker still parents them — once it dies the
                 # children reparent to launchd and become invisible to -P.
@@ -4529,17 +4558,21 @@ refresh_status_pending() { # ttl -> recount unprocessed feedback per open PR unl
                            # mtime, so mtime can't measure data freshness — the stamp
                            # stays behind and the footer's age note can still fire.
   if [ -f "$STATUS_PENDING" ] && [ $(( $(date +%s) - $(stat -f %m "$STATUS_PENDING") )) -lt "$1" ]; then return 0; fi
-  local tmp pr n bound full=1; tmp="$(mktemp)"
+  local tmp pr n bound full=1 state; tmp="$(mktemp)"
   bound="${PR_AGENT_PENDING_TIMEOUT:-15}"
   [[ "$bound" =~ ^[0-9]+$ ]] || bound=15; bound=$((10#$bound)); [ "$bound" -lt 1 ] && bound=15
-  for pr in $(status_prs); do
-    [ "$(pr_info "$pr" state)" = "CLOSED" ] || [ "$(pr_info "$pr" state)" = "MERGED" ] && continue
+  # state lookup once per refresh, not twice per PR — a merged/closed skip must
+  # not cost two jq re-parses of the cache each (the list order is unchanged:
+  # the pairs arrive in status_prs order and the published file keeps it)
+  while read -r pr state; do
+    [ -n "$pr" ] || continue
+    if [ "$state" = "CLOSED" ] || [ "$state" = "MERGED" ]; then continue; fi
     if ! n="$(run_bounded "$bound" status_pending_count "$pr")"; then
       n="$(awk -v n="$pr" '$1 == n { print $2; exit }' "$STATUS_PENDING" 2>/dev/null)"   # prior count stands
       full=0
     fi
     echo "$pr ${n:-0}" >>"$tmp"
-  done
+  done <<<"$(status_prs_states "${STATUS_PR_ORDER:-$(status_prs)}")"
   mv "$tmp" "$STATUS_PENDING"
   if [ "$full" -eq 1 ]; then date +%s >"$STATUS_PENDING_TS" 2>/dev/null || true; fi
 }
@@ -4686,30 +4719,38 @@ status_model_lookup() { # pr session_id [pre-read devin default] -> observed mod
   local mdl ctx ctx_real
   if [ "$#" -ge 3 ]; then mdl="$3"; else devin_default_model; mdl="$DEVIN_CFG_MODEL"; fi
   if [ -z "$mdl" ] && [ -n "${2:-}" ] && sessions_db_ok; then
-    ctx="$(map_get "$1" worktree)"; [ -n "$ctx" ] || ctx="$(repo_dir)"
+    if [ "$#" -ge 4 ]; then ctx="$4"; else ctx="$(map_get "$1" worktree)"; fi
+    [ -n "$ctx" ] || ctx="$(repo_dir)"
     ctx_real="$(cd "$ctx" 2>/dev/null && pwd -P || true)"; ctx_real="${ctx_real:-$ctx}"
     mdl="$(sqlite3 -readonly "$(sessions_db_path)" \
       "SELECT model FROM sessions WHERE id='${2//\'/''}' AND working_directory IN ('${ctx//\'/''}','${ctx_real//\'/''}') LIMIT 1" \
       2>/dev/null | head -1 | tr -d '[:cntrl:]' || true)"
   fi
-  [ -n "$mdl" ] || mdl="$(map_get "$1" model)"   # source miss → map evidence
+  # source miss → map evidence (passed as $5 when the caller already holds it)
+  if [ "$#" -ge 5 ]; then [ -n "$mdl" ] || mdl="$5"
+  else [ -n "$mdl" ] || mdl="$(map_get "$1" model)"; fi
   printf '%s\n' "$mdl"
 }
 
 status_models_collect() { # -> "pr model" lines for every record carrying a session_id.
                           # A non-empty sanitized MODEL short-circuits lookup before the
-                          # probe/db evidence; pinned rows still publish through this same bounded cache shape
-  local num sid mdl pin='' cli_default=''
+                          # probe/db evidence; pinned rows still publish through this same bounded cache shape.
+                          # The per-PR map fields come from one jq pass — not a map_get re-parse per key.
+  local num sid mdl pin='' cli_default='' wt mm
   [ -n "$MODEL" ] && pin="$(printf '%s' "$MODEL" | tr -d '[:cntrl:]' || true)"
   if [ -z "$pin" ] && [ -z "${PR_AGENT_MODEL_LOOKUP:-}" ]; then
     devin_default_model; cli_default="$DEVIN_CFG_MODEL"   # one config read per collect, not per row
   fi
-  for num in $(status_prs); do
-    sid="$(map_get "$num" session_id)"
+  while IFS=$'\x1f' read -r num sid wt mm; do
+    [ -n "$num" ] || continue
     [ -n "$sid" ] || continue
-    mdl="$(status_model_lookup "$num" "$sid" "$cli_default")"
+    mdl="$(status_model_lookup "$num" "$sid" "$cli_default" "$wt" "$mm")"
     [ -n "$mdl" ] && echo "$num $mdl"
-  done
+  done <<<"$(jq -r -n --arg order "${STATUS_PR_ORDER:-$(status_prs)}" --slurpfile mapj "$MAP_FILE" '
+    ($order | split("\n") | map(select(length > 0) | tonumber)) as $nums
+    | ($mapj[0].prs // {}) as $m
+    | $nums[] | . as $n | ($m[($n | tostring)] // {}) as $r
+    | "\($n)\u001f\($r.session_id // "")\u001f\($r.worktree // "")\u001f\($r.model // "")"' 2>/dev/null || true)"
   return 0    # an empty list is success — the last loop's [ -n ] isn't the result
 }
 
@@ -4744,6 +4785,104 @@ last_run_epoch() { # pr -> epoch of the last finished agent run (map, falling ba
   echo "$v"
 }
 
+status_records() { # ordered-prs model-pin -> the gather's record rows as jsonl, one jq assembly
+                   # pass replacing ~22 subprocess spawns per record (a map.json re-parse per
+                   # key, pr_info per lookup, skip_reason per row). jq joins every data source
+                   # — cache objects, map fields, pending counts, model lines; bash feeds only
+                   # what data can't: kill -0 liveness, lock dirs, and local-time log epochs.
+  local order="$1" pin="$2"
+  local n marker apid started agent astarted agents='' logruns='' missing collapsed ts ep
+  # liveness per PR — pure builtins except run_lock_live, which only spawns when a
+  # lock dir actually exists (none in the common case)
+  for n in $order; do
+    agent='' astarted=0
+    marker="$STATE_DIR/running/$n"
+    if [ -f "$marker" ]; then
+      read -r apid started _ <"$marker" || apid=''
+      if kill -0 "$apid" 2>/dev/null; then agent=working; astarted="${started:-0}"
+      else agent=interrupted; fi
+    elif run_lock_live "$n"; then agent=reading; fi
+    agents+="$n"$'\x1f'"$agent"$'\x1f'"$astarted"$'\n'
+  done
+  # log-epoch fallback candidates: ordered PRs whose map entry lacks last_run_at.
+  # One grep pass collapsed to the last run-finish line per candidate, then one
+  # date conversion each — zero spawns when every record carries the map value.
+  missing="$(jq -r --arg order "$order" '
+    ($order | split("\n") | map(select(length > 0) | tonumber)) as $nums
+    | (.prs // {}) as $m
+    | $nums[] | . as $n | select((($m[($n | tostring)] // {}).last_run_at // "") == "") | $n' \
+    "$MAP_FILE" 2>/dev/null || true)"
+  if [ -n "$missing" ]; then
+    collapsed="$(grep -E '^\[[0-9: -]+\] PR #[0-9]+: (round .*done|round .*finished|agent run failed)' "$LOG_FILE" 2>/dev/null \
+      | awk -v want="$missing" 'BEGIN { nw = split(want, w, "\n"); for (i = 1; i <= nw; i++) keep[w[i]] = 1 }
+          { if (match($0, /PR #[0-9]+/)) { p = substr($0, RSTART + 4, RLENGTH - 4)
+              if (p in keep) ts[p] = substr($0, 2, 19) } }
+          END { for (p in ts) print p "\t" ts[p] }' 2>/dev/null || true)"
+    while IFS=$'\t' read -r n ts; do
+      [ -n "$n" ] || continue
+      ep="$(date -j -f '%Y-%m-%d %H:%M:%S' "$ts" +%s 2>/dev/null || true)"
+      [ -n "$ep" ] && logruns+="$n"$'\x1f'"$ep"$'\n'
+    done <<<"$collapsed"
+  fi
+  local cf pendf=/dev/null mdlf=/dev/null rc=0
+  cf="$(mktemp)"; prs_cache_cat "$cf"
+  [ -f "$STATUS_PENDING" ] && pendf="$STATUS_PENDING"
+  [ -f "$STATUS_MODELS" ] && mdlf="$STATUS_MODELS"
+  jq -c -n \
+    --arg order "$order" --arg agents "$agents" --arg logruns "$logruns" \
+    --arg pin "$pin" --arg maxr "$MAX_ROUNDS" --arg soa "$STOP_ON_APPROVE" \
+    --slurpfile mapj "$MAP_FILE" --slurpfile cache "$cf" \
+    --rawfile pend "$pendf" --rawfile mdls "$mdlf" '
+    ($order | split("\n") | map(select(length > 0) | tonumber)) as $nums
+    | ($cache | reverse | map({key: (.number | tostring), value: .}) | from_entries) as $cby
+    | ($mapj[0].prs // {}) as $m
+    | ($pend | split("\n") | map(select(length > 0)) | map(split(" ") | {key: .[0], value: (.[1] // "0")}) | from_entries) as $pby
+    | ($mdls | split("\n") | map(select(length > 0)) | reverse
+        | map(. as $l | ($l | index(" ")) as $sp | select($sp != null)
+            | {key: $l[0:$sp], value: $l[$sp+1:]}) | from_entries) as $mby
+    | ($agents | split("\n") | map(select(length > 0) | split("\u001f"))
+        | map({key: .[0], value: {a: .[1], s: .[2]}}) | from_entries) as $ag
+    | ($logruns | split("\n") | map(select(length > 0) | split("\u001f"))
+        | map({key: .[0], value: .[1]}) | from_entries) as $lr
+    | ($maxr | tonumber? // 0) as $maxrn
+    | [ $nums[] | . as $n | ($n | tostring) as $k
+        | ($cby[$k] // {}) as $info
+        | ($m[$k] // {}) as $r
+        | ($info.state // "") as $state
+        | ($info.review // "") as $review
+        | (($r.rounds // "0") | tonumber? // 0) as $rounds
+        | (if ($state != "") and ($state != "OPEN") then ($state | ascii_downcase)
+           elif ($r.paused // "") == "1" then "paused"
+           elif ($maxrn > 0) and ($rounds >= $maxrn) then "round limit"
+           elif ($soa == "1") and ($review == "APPROVED") then "approved"
+           else "" end) as $skip
+        | {n: $n,
+           state: (if $state == "" then "OPEN" else $state end),
+           title: ($info.title // ""),
+           review: $review,
+           draft: ($info.draft // false),
+           updated: ($info.updated // ""),
+           pending: (($pby[$k] // "0") | tonumber? // 0),
+           rounds: $rounds,
+           fail_count: (($r.fail_count // "0") | tonumber? // 0),
+           gave_up: ($r.gave_up // ""),
+           retry_gave_up: ($r.retry_gave_up // ""),
+           worktree_blocked: ($r.worktree_blocked // ""),
+           sync_blocked: ($r.sync_blocked // ""),
+           sync_pending: ($r.sync_pending // ""),
+           skip: $skip,
+           agent: ($ag[$k].a // ""),
+           agent_started: (($ag[$k].s // "0") | tonumber? // 0),
+           session_id: ($r.session_id // ""),
+           last_run: ((if ($r.last_run_at // "") != "" then $r.last_run_at else ($lr[$k] // "") end) | tonumber? // 0),
+           model: (if $pin != "" then (if ($r.session_id // "") != "" then $pin else "" end)
+                   elif ($mby[$k] // "") != "" then $mby[$k]
+                   else ($r.model // "") end)}
+      ] | .[]' || rc=$?   # || so the temp file is reaped before the failure propagates
+  rm -f "$cf"
+  return "$rc"
+}
+
 # gather -> snapshot -> layout/paint:
 #   status_gather ttl — the ONLY side-effecting stage; prints a versioned JSON snapshot on
 #     stdout so results cross subshell/worker boundaries explicitly instead of relying on
@@ -4768,12 +4907,16 @@ last_run_epoch() { # pr -> epoch of the last finished agent run (map, falling ba
 status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inventory above
   map_init
   refresh_prs "$1" || true
+  STATUS_PR_ORDER="$(status_prs)"   # computed once per gather: the ordering inputs
+                                    # (targets, refreshed caches, map timestamps) are
+                                    # stable afterwards — the three consumer phases
+                                    # otherwise recompute it with 2-3 jq passes each
   refresh_status_pending "$1"
   refresh_status_models "$1"
   refresh_blocked_flags
 
   local now running=0 pid='' launchd=0 cyc=0 last_cycle=0 t watch_lbl reacts extras='' model_pin=''
-  local gh_err=0 upd num recs act info pending marker apid started agent astarted skip lrun sid
+  local gh_err=0 upd recs act
   now="$(date +%s)"
   if is_running; then running=1; pid="$(cat "$PID_FILE" 2>/dev/null)"; fi
   [ -f "$LAUNCHD_PLIST" ] && launchd=1
@@ -4792,49 +4935,13 @@ status_gather() { # ttl -> status snapshot (JSON v1) on stdout — see the inven
   upd="$(pending_update_version || true)"
 
   recs="$(mktemp)"; act="$(mktemp)"
-  local pts=0 mts=0 model
+  local pts=0 mts=0
   if [ -f "$STATUS_PENDING" ]; then
     pts="$(cat "$STATUS_PENDING_TS" 2>/dev/null || true)"   # last full recount —
     [[ "$pts" =~ ^[0-9]+$ ]] || pts="$(stat -f %m "$STATUS_PENDING" 2>/dev/null || echo 0)"   # mtime: pre-stamp cache
   fi
   [ -f "$STATUS_MODELS" ] && mts="$(stat -f %m "$STATUS_MODELS" 2>/dev/null || echo 0)"
-  for num in $(status_prs); do
-    info="$(pr_info "$num")"; [ -n "$info" ] || info='{}'
-    pending="$(awk -v n="$num" '$1 == n { print $2 }' "$STATUS_PENDING" 2>/dev/null || true)"
-    sid="$(map_get "$num" session_id)"
-    if [ -n "$model_pin" ]; then
-      if [ -n "$sid" ]; then model="$model_pin"; else model=''; fi   # no mapped session — layout's em-dash case
-    else
-      model="$(sed -n "s/^$num //p" "$STATUS_MODELS" 2>/dev/null | head -1 || true)"
-      [ -n "$model" ] || model="$(map_get "$num" model)"   # cache miss → map evidence
-    fi
-    agent='' astarted=0
-    marker="$STATE_DIR/running/$num"
-    if [ -f "$marker" ]; then
-      read -r apid started _ <"$marker" || apid=''
-      if kill -0 "$apid" 2>/dev/null; then agent=working; astarted="${started:-0}"
-      else agent=interrupted; fi
-    elif run_lock_live "$num"; then agent=reading; fi
-    skip="$(skip_reason "$num")"
-    lrun="$(last_run_epoch "$num")"
-    jq -nc --argjson n "$num" --argjson info "$info" --arg pending "${pending:-0}" \
-      --arg rounds "$(map_num "$num" rounds)" --arg fail_count "$(map_num "$num" fail_count)" \
-      --arg gave_up "$(map_get "$num" gave_up)" --arg retry_gave_up "$(map_get "$num" retry_gave_up)" \
-      --arg worktree_blocked "$(map_get "$num" worktree_blocked)" \
-      --arg sync_blocked "$(map_get "$num" sync_blocked)" --arg sync_pending "$(map_get "$num" sync_pending)" \
-      --arg skip "$skip" --arg agent "$agent" --arg agent_started "$astarted" \
-      --arg session_id "$sid" --arg last_run "$lrun" \
-      --arg model "$model" \
-      '{n:$n,
-        state: (if ($info.state // "") == "" then "OPEN" else $info.state end),
-        title: ($info.title // ""), review: ($info.review // ""), draft: ($info.draft // false),
-        updated: ($info.updated // ""), pending: ($pending | tonumber? // 0),
-        rounds: ($rounds | tonumber? // 0), fail_count: ($fail_count | tonumber? // 0),
-        gave_up: $gave_up, retry_gave_up: $retry_gave_up, worktree_blocked: $worktree_blocked,
-        sync_blocked: $sync_blocked, sync_pending: $sync_pending, skip: $skip,
-        agent: $agent, agent_started: ($agent_started | tonumber? // 0),
-        session_id: $session_id, last_run: ($last_run | tonumber? // 0), model: $model}' >>"$recs"
-  done
+  status_records "$STATUS_PR_ORDER" "$model_pin" >"$recs"
   recent_event_groups >"$act"
   jq -n --argjson now "$now" --arg repo "$(repo)" --arg update "$upd" \
     --arg running "$running" --arg pid "$pid" --arg launchd "$launchd" \
@@ -5766,6 +5873,10 @@ render_status() { # ttl [term-rows [watch-every]] -> status screen: gather (side
   fi
   local snap rc=0
   snap="$(mktemp)"
+  # the gather is silent for as long as the live gh fetch takes — a one-line
+  # stderr note keeps an interactive terminal from reading as hung (it stays
+  # above the frame; piped stderr is not a terminal and gets nothing)
+  [ -t 2 ] && printf '%s\n' "${C_DIM}… gathering status${C_RESET}" >&2
   status_gather "$1" >"$snap" || rc=$?
   if [ "$rc" -eq 0 ]; then status_layout "$snap" "${COLS:-$(term_cols)}" "${2:-}" "${3:-}" || rc=$?; fi
   rm -f "$snap"
