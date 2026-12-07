@@ -34,7 +34,7 @@
 | `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
 | `tests/display-settings.sh` | Extracted-function fixtures for the settings resolver — precedence, `SRC_*` provenance, invalid-input notes (bash only) |
 | `tests/devin-flags.sh` | Extracted-function fixtures for `devin_flags` — exact permission/model/sandbox emission ordering, the deliberate whitespace word-splitting failure mode, fresh/resume `run_agent` argv shapes with a stubbed `devin`, and atomic running-marker publication (bash only) |
-| `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, empty-running-marker interruption fallback, pinned full/loading header extras, lock-liveness reading markers, layout purity, incomplete-snapshot rejection, concurrent gathers, bounded-`gh` degradation to the stale cache, and the flat jq-invocation budget for a full gather |
+| `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, empty-running-marker interruption fallback, pinned full/loading header extras, lock-liveness reading markers, layout purity, incomplete-snapshot rejection, concurrent gathers, bounded-`gh` degradation to the stale cache, stdin-consuming model probes can't eat batched rows, torn/invalid/mis-shaped `map.json` degradation with log-epoch fallback, and the flat jq-invocation budget for a full gather |
 | `tests/status_grid.sh` | Handcrafted-snapshot fixtures driving `_layout` — logical-grid geometry (measured columns, TITLE allocation, optional LAST RUN/SESSION, pinned `TITLE_W`), bounded projection + `hoff`, blank-cell continuations, unicode/ANSI cells, compact tiny-terminal state |
 | `tests/status_nav.sh` | Extracted-function fixtures for the `-w` machinery — the `status_key` byte→key decoder (CSI/SS3, partial sequences, unknown-final requeue), `key_nav` clamps, `status_anchor` re-anchoring across rebuilds/evictions/resizes, `status_meta` geometry + record anchors |
 | `tests/status_model.sh` | Scratch-state + real-sqlite + isolated-HOME fixtures for the MODEL source chain — pin authority/probe skip/header extras/control-byte stripping plus control-only-pin fallthrough, live Devin-config default precedence and drift including XDG relocation plus JSONC comment/trailing-comma tolerance (including split block terminators), exact sid+worktree sessions fallback matching, router truthfulness (`adaptive` stays `adaptive`), switch/reset refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, missing/corrupt/old-schema/`sqlite3`-less sources degrade to `unknown`, read-only acquisition |
@@ -260,6 +260,12 @@ the intent.
   assignment is inside `$( )`. Normalize list output before the awk invocation
   (`| tr '\n' ' '` for space-delimited lists) or pass data through a file.
   Reference implementation: `chain_gate`; fixtures: `tests/stack-detect.sh`.
+- **Batched row streams don't belong on stdin when the loop body spawns
+  commands.** `while read … done <<<"$rows"` shares the row stream with every
+  child; one `cat`/`read` silently consumes later rows. Carry rows on a non-0
+  fd (`while read -r -u3 …; done 3<<<"$rows"`) or give the child `</dev/null`.
+  Reference implementation: `refresh_status_pending`/`status_models_collect`/
+  `status_records`; fixtures: `tests/status_snapshot.sh`.
 - **`save_config` pins only `env`/`saved`-provenance keys.** `pr-agent on`
   snapshots `CFG_*` for the detached watcher, but a key still at its resolver
   `default` (or `mode-default`) stays unwritten — writing it would pin the
