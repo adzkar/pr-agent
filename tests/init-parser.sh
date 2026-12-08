@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fixtures for normalize_bots_input() in ./pr-agent — the reviewer-bot input
-# parser/normalizer. Extracted-function style like tests/title_wrap.sh:
-# no GitHub, no terminal, no config — pure parsing.
+# parser/normalizer. Sources 150-init.sh: no GitHub, no terminal, no config —
+# pure parsing.
 set -euo pipefail
 
 T="$(mktemp -d)"

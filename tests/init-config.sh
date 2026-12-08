@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fixtures for save_config_value() in ./pr-agent — the targeted single-key
-# config writer. Extracted-function style: scratch STATE_DIR per fixture,
-# no GitHub, no watcher. The core guarantees: exact one-key replacement,
-# foreign content byte-preserved, no unrelated pinning, atomic temp+mv.
+# config writer. Sources 150-init.sh; scratch STATE_DIR per fixture, no GitHub,
+# no watcher. The core guarantees: exact one-key replacement, foreign content
+# byte-preserved, no unrelated pinning, atomic temp+mv.
 set -euo pipefail
 
 T="$(mktemp -d)"
