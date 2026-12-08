@@ -14,11 +14,11 @@
 | `docs/ARCHITECTURE.md` | Code structure map, state files, execution flows |
 | `docs/RELEASING.md` | Step-by-step release guide for maintainers |
 | `docs/adr/` | Architecture Decision Records (`0001-reviewer-bot-init.md`, `0002-stacked-pr-merge.md`, `0003-model-pin.md`) |
-| `build` | Generator — concatenates `src/[0-9][0-9][0-9]-*.sh` (`LC_ALL=C` order) into `pr-agent` via tmp + `bash -n` + `mv`; `--check` rebuilds to `$TMPDIR` and `cmp`s against `pr-agent`; `--where N` maps a built-file line to `src/<file>:<line>` |
+| `build` | Generator — concatenates `src/[0-9][0-9][0-9]-*.sh` (`LC_ALL=C` order) into `pr-agent` via tmp + `bash -n` + `mv`, rejecting a non-last source file without a trailing newline (it would merge into the next module); `--check` rebuilds to `$TMPDIR` and `cmp`s against `pr-agent`; `--where N` maps a built-file line to `src/<file>:<line>` |
 | `tools/split` | Inverse of `build` — slices a single-file `pr-agent` at its `# --- ` banners into byte-exact `src/NNN-name.sh` via a fixed banner→filename table (unknown/duplicate banners are errors); `--into-src` overwrites and lists changed files (porting mode) |
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |
 | `tests/` | `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — extracted-function harness for `maybe_update_check`/`pending_update_version` |
-| `tests/build.sh` | Scratch-dir fixtures for `build` + `tools/split` — split∘build byte-identity on the real `pr-agent`, 20-region coverage, per-module `bash -n`, `--check` drift/hint/no-residue, failed-build safety, unknown/duplicate banners, split modes + cwd resolution, `--where`, prefix ordering, non-UTF-8 byte preservation (no gh) |
+| `tests/build.sh` | Scratch-dir fixtures for `build` + `tools/split` — split∘build byte-identity on the real `pr-agent`, 20-region coverage, per-module `bash -n`, `--check` drift/hint/no-residue, failed-build safety, unknown/duplicate banners, split modes + cwd resolution, argument validation, `--where` including newline-less final lines, non-last newline enforcement, prefix ordering, non-UTF-8 byte preservation (no gh) |
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle, non-PR GC validation, and manual run/tell live-vs-stale lock gates (local git only) |
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
@@ -251,6 +251,12 @@ the intent.
   per-codepoint — `wrap` pins `local LC_ALL=en_US.UTF-8` so its own
   index/length math always matches `wcs[]`. Any function that mixes bash
   string ops with cell_ops codepoint indexing needs the same pin.
+- **Non-last `src/` modules must end in a newline.** Concatenation is
+  byte-exact, so an unterminated final line would merge the next module's
+  banner and hide it from future splits; `build` rejects the shape. The final
+  module may be newline-less because `tools/split` preserves the artifact's
+  missing final newline. Reference implementation: `file_ends_nl`/`src_files`;
+  fixtures: `tests/build.sh`.
 - **Byte-preserving text filters must pin the C locale.** BSD `sed` parses
   input under the ambient locale even when the regex is ASCII: under
   `LC_ALL=en_US.UTF-8`, a foreign non-UTF-8 byte makes it die with `RE error:
