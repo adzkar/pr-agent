@@ -73,8 +73,8 @@ effective_bots() { # -> BOTS as a comma list of whitespace-trimmed entries with 
                    # none sentinel removed. Consumers must not see the sentinel:
                    # retry/status matching compares without a [bot] gate, so a literal
                    # 'none' entry would silently do nothing there while looking
-                   # configured. Defined here rather than in the reviewer-bot init
-                   # section — load_settings runs before that section is parsed.
+                   # configured. Defined here, beside load_settings (its caller),
+                   # rather than in the reviewer-bot init section that also calls it.
   local rest="$BOTS" item out=''
   while [ -n "$rest" ]; do
     case "$rest" in
@@ -126,7 +126,6 @@ load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE
   resolve_enum STACK_MERGE PR_AGENT_STACK_MERGE off off auto; STACK_MERGE=$RES; SRC_STACK_MERGE=$RES_SRC
 }
 
-load_settings
 FULL_CHECK_EVERY=10   # cycles; forces a full feedback fetch even if nothing looks changed
 
 save_config() { # -> snapshot user-chosen settings to $STATE_DIR/config (v2): only env|saved provenance is written — resolver defaults stay unpinned so they can vary (mode-defaults, upgraded defaults); foreign lines preserved
