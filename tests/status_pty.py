@@ -586,6 +586,7 @@ def s_term_dumb():
     refresh_caches()
     ok("dumb term: records paint") if p.pump_until(b"#20", 25) else \
         bad("dumb term: records paint", "no data frame in 25s")
+    p.pump(1.0)  # pump_until can wake mid-write; let the rest of the frame land
     b = bounded(p.frame_lines(), 24, 80)
     ok("dumb term: frame bounded") if b is None else \
         bad("dumb term: frame bounded", b)

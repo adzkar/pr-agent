@@ -368,6 +368,11 @@ the intent.
   never stdout: a signal caught mid `status_gather >"$snap.new"` makes
   the EXIT trap inherit the interrupted redirect, and stdout-bound
   cnorm/rmcup would land in the snapshot file instead of the terminal.
+- **PTY frame assertions must let the write burst finish.** `pump_until` can
+  wake on a marker before the frame's final chunk has arrived; drain briefly
+  before slicing or measuring (`p.pump(1.0)` in the status fixtures), or a
+  trailing partial ANSI sequence can make an exactly bounded line measure
+  over-width.
 - **`running/<pr>` marker = "stopped by user".** `run_agent` treats a deleted
   marker as an intentional stop (rc 3), not a crash — remove the marker before
   killing a pid, never after. Publish markers only through
