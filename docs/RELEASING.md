@@ -9,6 +9,7 @@ to re-run: an interrupted run resumes via `./release X.Y.Z`.
 - On `main`, clean working tree, synced with `origin/main`
   (`git pull --ff-only`)
 - `gh` installed and authenticated (`gh auth status`)
+- `./build --check` passes — `pr-agent` matches `src/` (`release` enforces it)
 - `bash -n pr-agent` clean
 
 The script checks all of these itself and dies with a clear message when
@@ -38,13 +39,16 @@ Look at the PRs merged since the previous tag:
 
 From the repo root, this:
 
-1. bumps `VERSION="…"` in `pr-agent`
-2. commits `chore: release vX.Y.Z` and tags `vX.Y.Z` at `HEAD`
-3. pushes `main` + tag with `--atomic`
-4. creates the GitHub release with notes grouped from the merged PRs
+1. verifies `pr-agent` matches a fresh build of `src/` (`./build --check`)
+   before mutating anything
+2. bumps `VERSION="…"` in `src/000-header.sh`
+3. rebuilds the generated `pr-agent` with `./build`
+4. commits both files as `chore: release vX.Y.Z` and tags `vX.Y.Z` at `HEAD`
+5. pushes `main` + tag with `--atomic`
+6. creates the GitHub release with notes grouped from the merged PRs
    (`### Features` / `### Fixes` / `### Other`, falls back to
    `--generate-notes` when the range has none)
-5. uploads the `pr-agent` + `pr-agent.sha256` assets — what
+7. uploads the `pr-agent` + `pr-agent.sha256` assets — what
    `pr-agent update` downloads
 
 ### 3. Verify

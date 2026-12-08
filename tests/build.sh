@@ -32,6 +32,10 @@ scratch() {
 # residue DIR -> names of build/check temp files left in DIR (empty = clean)
 residue() { ls -A "$1" | grep -E '^pr-agent[.-](build|check)\.' || true; }
 
+echo "== committed pr-agent matches src/ =="
+out="$(cd "$REPO" && ./build --check 2>&1)" && ok "./build --check passes on the checkout" \
+  || bad "./build --check passes on the checkout" "$out"
+
 echo "== round trip on the real script =="
 R="$(scratch real)"
 (cd "$R" && tools/split >/dev/null && ./build)
@@ -228,6 +232,53 @@ case "$out" in *"src/000-header.sh lacks a trailing newline"*)
 esac
 cmp -s "$REPO/pr-agent" "$M/pr-agent" && ok "newline rejection leaves pr-agent unchanged" \
   || bad "newline rejection leaves pr-agent unchanged" "pr-agent changed"
+
+# --- ARCHITECTURE.md code map vs src/ ----------------------------------------
+echo "== code map =="
+# one File cell per table row, duplicates kept: every src file exactly once, and
+# no row without an existing file
+mapped="$(LC_ALL=C awk -F'|' '
+  /^## / { in_map = ($0 == "## Code map") }
+  in_map && /^\|/ && ++row > 2 { gsub(/[ `]/, "", $3); print $3 }
+' "$REPO/docs/ARCHITECTURE.md" | LC_ALL=C sort)"
+actual="$(cd "$REPO" && printf '%s\n' src/*.sh | LC_ALL=C sort)"
+eq "code map File column matches src/*.sh one-for-one" "$mapped" "$actual"
+
+echo "== no harness extracts functions or globals from pr-agent =="
+# function-level harnesses source src/ modules via tests/lib.sh src_load; the old
+# sed/grep idiom (/^fn()/,/^}/p, /^GLOBAL=/, grep '^fn()') silently lifts the wrong
+# text after a rename or move. grep-based global extraction is matched only with
+# a pr-agent target or eval context because anchored greps against configs/output
+# are legitimate assertions. release.sh's VERSION= reads/bumps are the one exemption.
+extract_re='/\^[A-Za-z_][A-Za-z0-9_]*\(\)'
+extract_re+='|/\^[A-Za-z_][A-Za-z0-9_]*/,/\^[}]'
+extract_re+='|/\^[A-Za-z_][A-Za-z0-9_]*='
+extract_re+='|grep[^|]*\^[A-Za-z_][A-Za-z0-9_]*\(\)'
+extract_re+='|grep[^|]*\^[A-Za-z_][A-Za-z0-9_]*=[^|;]*pr-agent'
+extract_re+='|eval[^|]*grep[^|]*\^[A-Za-z_][A-Za-z0-9_]*='
+hits="$(cd "$REPO" && grep -nE "$extract_re" tests/*.sh | grep -v '^tests/build\.sh:' \
+  | grep -vE '^tests/release\.sh:[0-9]+:.*\^VERSION=' || true)"
+eq "no tests/*.sh uses sed/grep to extract from pr-agent" "$hits" ""
+cat >"$T/fx/extract.sh" <<'EOF'
+eval "$(sed -n '/^me()/,/^}/p' pr-agent)"
+sed -n '/^map_init/,/^}/p' "$P"
+sed -n '/^one_liner()/p' pr-agent
+sed -n "/^PR_JQ='/,/'$/p" pr-agent
+x="$(grep '^me()' pr-agent)"
+x="$(grep "^me()" "$P")"
+x="$(grep '^PR_JQ=' pr-agent)"
+eval "$(grep '^PR_JQ=' "$P")"
+eval "$(grep "^PR_JQ=" pr-agent)"
+EOF
+cat >"$T/fx/extract-negative.sh" <<'EOF'
+grep -q '^CFG_BOTS=' "$S/config"
+out="$(./pr-agent config | grep '^MODEL=')"
+grepcount="$(grep -c '^CFG_MODEL=' "$D/config" || true)"
+EOF
+eq "the guard catches sed, grep, quote and global extraction variants" \
+  "$(grep -cE "$extract_re" "$T/fx/extract.sh" || true)" "9"
+eq "the guard ignores legitimate anchored greps" \
+  "$(grep -cE "$extract_re" "$T/fx/extract-negative.sh" || true)" "0"
 
 echo
 echo "build: $pass passed, $fail failed"

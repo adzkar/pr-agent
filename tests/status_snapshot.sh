@@ -154,19 +154,22 @@ check "models_ts numeric"              "true" "$(jq -r '.models_ts | type == "nu
 
 # loading snapshots are internal to status_watch; exercise the exact writer with
 # its live reads stubbed so both pin states are covered without a PTY dependency
-sed -n '/^status_skeleton()/,/^}/p' ./pr-agent >"$G/skeleton.fn"
+LIB="$PWD/tests/lib.sh"
 run_skeleton() { # model [sandbox ci conflicts main-sync] -> loading snapshot JSON
-  ( MODEL="$1"
-    STATE_DIR="$D" PID_FILE="$D/pid" LAUNCHD_PLIST="$D/no-plist"
+  # inputs (STATE_DIR, settings) before src_load; path overrides + stubs after —
+  # sourcing 180-status.sh redefines its functions and resets module globals
+  ( MODEL="$1" STATE_DIR="$D"
     AUTHOR_FILTER='' EBOTS='' SANDBOX="${2:-0}" CI_TRIGGER="${3:-0}" CONFLICT_TRIGGER="${4:-0}" MAIN_SYNC="${5:-0}"
     INTERVAL=120 PERM_MODE=dangerous CONCURRENCY=2 MAX_ROUNDS=10 MAX_FAILS=3 RETRY_MAX=3
     TABLE_ROWS=0 ACTIVITY_LINES=6 TITLE_W=0 TITLE_LINES=3
+    . "$LIB"
+    src_load status
+    PID_FILE="$D/pid" LAUNCHD_PLIST="$D/no-plist"
     is_running() { return 1; }
     scope_label() { printf '%s\n' 'open PRs by @me'; }
     hash_list() { printf '%s\n' "$1"; }
     pending_update_version() { :; }
     repo() { printf '%s\n' test/snap; }
-    . "$G/skeleton.fn"
     status_skeleton )
 }
 SKEL_PIN="$(run_skeleton swe)"

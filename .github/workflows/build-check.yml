@@ -1,0 +1,14 @@
+# Drift guard: the committed pr-agent must be byte-identical to a fresh
+# ./build of src/*.sh. macOS so it runs under /bin/bash 3.2 + BSD userland.
+name: build-check
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  build-check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: pr-agent matches src/
+        run: ./build --check

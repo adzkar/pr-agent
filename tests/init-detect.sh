@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fixtures for detect_reviewer_bots() in ./pr-agent — the bounded GraphQL
-# reviewer-bot detection. Extracted functions + stubbed gh — no real GitHub.
+# reviewer-bot detection. Sourced src/ modules + stubbed gh — no real GitHub.
 # Covers: __typename-based bot identification with [bot] synthesis, user/null
 # exclusion, state filtering, grouping/sorting/top-5 cap, failure survival,
 # and the run_bounded timeout.
@@ -10,9 +10,11 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-sed -n '/^worker_tree()/,/^}/p;/^worker_kill()/,/^}/p;/^run_bounded()/,/^}/p;/^detect_reviewer_bots()/,/^}/p' \
-  "$REPO/pr-agent" >"$T/funcs.sh"
-bash -n "$T/funcs.sh" || { echo "FAIL extraction syntax"; exit 1; }
+# funcs.sh -> detect_reviewer_bots (150-init.sh) + run_bounded/worker_*
+# (180-status.sh), sourced from src/ (tests/lib.sh src_load); STATE_DIR first —
+# 180-status.sh derives STATUS_* paths from it at source time (nothing here writes it)
+export STATE_DIR="$T/state"
+printf '. %q\nsrc_load init status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 # stub gh — emits $GH_STUB_PAYLOAD for api graphql; 'fail' mode exits nonzero, 'hang' mode sleeps past the bound
 G="$T/bin"; mkdir -p "$G"

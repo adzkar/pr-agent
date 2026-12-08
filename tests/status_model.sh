@@ -54,13 +54,16 @@ export PR_AGENT_MODEL_TIMEOUT=60   # these fixtures test correctness, not the re
 
 echo "status_model: JSONC normalization is string- and path-safe"
 
-sed -n '/^jsonc_strip_comments()/,/^}/p' ./pr-agent >"$G/jsonc-strip.fn"
-sed -n '/^jsonc_strip_trailing_commas()/,/^}/p' ./pr-agent >>"$G/jsonc-strip.fn"
+# jsonc LIB -> the JSONC strippers, sourced from src/180-status.sh in the
+# caller's (already cd'd) subshell; scratch STATE_DIR first — the module
+# derives STATUS_* paths from it at source time
+jsonc() { STATE_DIR="$G/jsonc-state"; . "$1"; src_load status; }
+LIB="$PWD/tests/lib.sh"
 printf '%s\n' '{"agent":{"model":"dash-config",},}' >"$G/-jsonc-dash"
-JSONC_DASH="$(cd "$G" && . ./jsonc-strip.fn && jsonc_strip_comments -jsonc-dash | jsonc_strip_trailing_commas | jq -r '.agent.model' || true)"
+JSONC_DASH="$(cd "$G" && jsonc "$LIB" && jsonc_strip_comments -jsonc-dash | jsonc_strip_trailing_commas | jq -r '.agent.model' || true)"
 check "dash-prefixed config path read" "dash-config" "$JSONC_DASH"
 printf '%s\n' '{"agent":{"model":"x"},"flag":tr/*x*/ue}' >"$G/jsonc-invalid"
-JSONC_BAD="$(cd "$G" && . ./jsonc-strip.fn && jsonc_strip_comments jsonc-invalid || true)"
+JSONC_BAD="$(cd "$G" && jsonc "$LIB" && jsonc_strip_comments jsonc-invalid || true)"
 case "$JSONC_BAD" in *"tr ue"*) got=kept-separate;; *) got="$JSONC_BAD";; esac
 check "block comment remains whitespace" "kept-separate" "$got"
 

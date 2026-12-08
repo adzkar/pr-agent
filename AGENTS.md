@@ -1,7 +1,7 @@
 # pr-agent — agent rules
 
-> Read this before editing. The whole tool is **one file**: `pr-agent`
-> (~5900 lines of bash). The canonical docs are `README.md` (usage) and
+> Read this before editing. The tool ships as one generated file, `pr-agent`,
+> built from `src/*.sh` by `./build`. Edit `src/`, never `pr-agent`. The canonical docs are `README.md` (usage) and
 > `docs/ARCHITECTURE.md` (code map + flows) — read the architecture doc
 > before touching anything past line 100.
 
@@ -9,37 +9,38 @@
 
 | Path | What it is |
 | --- | --- |
-| `pr-agent` | The entire tool — a self-contained bash script, no build step |
+| `pr-agent` | **Generated** — the shipped single-file tool (`cat src/*.sh`); committed, never edited by hand |
+| `src/` | The tool's source: one `NNN-name.sh` per section (`000-header.sh` … `190-dispatch.sh`), concatenated in `LC_ALL=C` order by `./build` |
 | `README.md` | User docs: install, commands, dashboard, config |
 | `docs/ARCHITECTURE.md` | Code structure map, state files, execution flows |
 | `docs/RELEASING.md` | Step-by-step release guide for maintainers |
-| `docs/adr/` | Architecture Decision Records (`0001-reviewer-bot-init.md`, `0002-stacked-pr-merge.md`, `0003-model-pin.md`) |
+| `docs/adr/` | Architecture Decision Records (`0001-reviewer-bot-init.md`, `0002-stacked-pr-merge.md`, `0003-model-pin.md`, `0004-source-split.md`) |
 | `build` | Generator — concatenates `src/[0-9][0-9][0-9]-*.sh` (`LC_ALL=C` order) into `pr-agent` via tmp + `bash -n` + `mv`, rejecting a non-last source file without a trailing newline (it would merge into the next module); `--check` rebuilds to `$TMPDIR` and `cmp`s against `pr-agent`; `--where N` maps a built-file line to `src/<file>:<line>` |
 | `tools/split` | Inverse of `build` — slices a single-file `pr-agent` at its `# --- ` banners into byte-exact `src/NNN-name.sh` via a fixed banner→filename table (unknown/duplicate banners are errors); `--into-src` overwrites and lists changed files (porting mode) |
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |
-| `tests/` | `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — extracted-function harness for `maybe_update_check`/`pending_update_version` |
-| `tests/build.sh` | Scratch-dir fixtures for `build` + `tools/split` — split∘build byte-identity on the real `pr-agent`, 20-region coverage, per-module `bash -n`, `--check` drift/hint/no-residue, failed-build safety, unknown/duplicate banners, split modes + cwd resolution, argument validation, `--where` including newline-less final lines, non-last newline enforcement, prefix ordering, non-UTF-8 byte preservation (no gh) |
+| `tests/` | `lib.sh` — `src_load MODULE…`: sources `src/NNN-<module>.sh` into a function-level harness (refuses `header`/`repo-state`/`dispatch`; refuses `status` until a scratch `STATE_DIR` is set); `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — module-sourcing harness for `maybe_update_check`/`pending_update_version` |
+| `tests/build.sh` | `./build --check` on the checkout, then scratch-dir fixtures for `build` + `tools/split` — split∘build byte-identity on the real `pr-agent`, 20-region coverage, per-module `bash -n`, `--check` drift/hint/no-residue, failed-build safety, unknown/duplicate banners, split modes + cwd resolution, argument validation, `--where` including newline-less final lines, non-last newline enforcement, prefix ordering, non-UTF-8 byte preservation, `docs/ARCHITECTURE.md` code-map↔`src/` consistency, and the guard that no `tests/*.sh` sed/grep-extracts functions or globals from `pr-agent` (no gh) |
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle, non-PR GC validation, and manual run/tell live-vs-stale lock gates (local git only) |
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
 | `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, pinned-head auto-merge polling/fallback, capability/refusal parking and backoff, topology persistence + in-flight/`merge_refused` resumes including external completion, sequential style, cascade verification/strays, executor-lock coverage/contention |
-| `tests/stack-watch.sh` | Extracted-function fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, serialized stale-lock recovery under racing breakers/externally held mutexes, ownership-checked releases, failed-adoption handoff rollback, live-lock/live-agent startup sweeps with `.stale.*` cleanup, empty-marker-tolerant sweep/`kill_agents` cleanup, aged marker-publish temp-residue cleanup, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
+| `tests/stack-watch.sh` | Module-sourcing fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, serialized stale-lock recovery under racing breakers/externally held mutexes, ownership-checked releases, failed-adoption handoff rollback, live-lock/live-agent startup sweeps with `.stale.*` cleanup, empty-marker-tolerant sweep/`kill_agents` cleanup, aged marker-publish temp-residue cleanup, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
-| `tests/init-parser.sh` | Extracted-function fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
-| `tests/init-config.sh` | Extracted-function fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
-| `tests/model-init.sh` | Extracted-function fixtures for model-pin init primitives — `normalize_model_input` grammar/`inherit` canonicalization, `del_config_value` targeted deletion, and `probe_model_candidate`'s bounded decision table/scratch cwd/temp reaping with stubbed `devin` (bash only) |
-| `tests/init-detect.sh` | Extracted-function fixtures for `detect_reviewer_bots` — stubbed-`gh` GraphQL payloads: typename-based bot identification + `[bot]` synthesis, user/null exclusion, state filtering, grouping/ordering/cap, failure + timeout survival |
+| `tests/init-parser.sh` | Module-sourcing fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
+| `tests/init-config.sh` | Module-sourcing fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
+| `tests/model-init.sh` | Module-sourcing fixtures for model-pin init primitives — `normalize_model_input` grammar/`inherit` canonicalization, `del_config_value` targeted deletion, and `probe_model_candidate`'s bounded decision table/scratch cwd/temp reaping with stubbed `devin` (bash only) |
+| `tests/init-detect.sh` | Module-sourcing fixtures for `detect_reviewer_bots` — stubbed-`gh` GraphQL payloads: typename-based bot identification + `[bot]` synthesis, user/null exclusion, state filtering, grouping/ordering/cap, failure + timeout survival |
 | `tests/init-command.sh` | Scratch-state + stubbed-`gh`/`devin` end-to-end for `pr-agent init` — positional/none/invalid inputs, scriptable `--model`/env pins, `inherit` deletion, invalid-input zero-write ordering, unverifiable-probe fail-open acceptance, noninteractive die, replacement/env/watcher warnings, suffixless + 404-only warn-only checks, repo resolution, config-only writes |
 | `tests/init-pty.sh` + `tests/init_pty.py` | Real-PTY interactive fixtures for `pr-agent init` and the `on` prompt — candidate selection, mixed/manual input, typo re-prompting, optional model valid/invalid/unknown/skip/inherit answers, blank/quit/Ctrl-C/EOF aborts, collect-then-write zero-write guarantees and no temp leaks, model-only flag/env paths that never prompt even on a tty, parent-owned TMPDIR staging, first-run `on` in-process model sync, candidate-observed existence-check skip (the master must be drained while reaping — macOS pty session leaders cannot exit with unread output queued) |
 | `tests/init-on.sh` | Scratch-state + stubbed-`gh`/`devin`/`nohup` fixtures for the `cmd_on` bots gate — noninteractive fail-closed, AUTHOR_FILTER/env/saved/`none` bypasses, empty-`CFG_BOTS` fallthrough, validation/devin-preflight ordering, env migration pinning including `PR_AGENT_MODEL` |
 | `tests/review_verdict.sh` | Fixture checks for the `PR_JQ` `.review` verdict derivation (jq only) |
-| `tests/author_match.sh` | Extracted-function fixtures for case-insensitive author/login matching (jq only) |
-| `tests/title_wrap.sh` | Extracted-function fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
-| `tests/display-settings.sh` | Extracted-function fixtures for the settings resolver — precedence, `SRC_*` provenance, invalid-input notes (bash only) |
-| `tests/devin-flags.sh` | Extracted-function fixtures for `devin_flags` — exact permission/model/sandbox emission ordering, the deliberate whitespace word-splitting failure mode, fresh/resume `run_agent` argv shapes with a stubbed `devin`, and atomic running-marker publication (bash only) |
+| `tests/author_match.sh` | Module-sourcing fixtures for case-insensitive author/login matching (jq only) |
+| `tests/title_wrap.sh` | Module-sourcing fixtures for `wrap` — the status TITLE column's multi-line cell wrap (bash only) |
+| `tests/display-settings.sh` | Module-sourcing fixtures for the settings resolver — precedence, `SRC_*` provenance, invalid-input notes (bash only) |
+| `tests/devin-flags.sh` | Module-sourcing fixtures for `devin_flags` — exact permission/model/sandbox emission ordering, the deliberate whitespace word-splitting failure mode, fresh/resume `run_agent` argv shapes with a stubbed `devin`, and atomic running-marker publication (bash only) |
 | `tests/status_snapshot.sh` | Scratch-state + stubbed-`gh` fixtures for the status gather/snapshot/layout split — record data, ordering, pending counts without `seen` writes, empty-running-marker interruption fallback, pinned full/loading header extras, lock-liveness reading markers, layout purity, incomplete-snapshot rejection, concurrent gathers, bounded-`gh` degradation to the stale cache, stdin-consuming model probes can't eat batched rows, torn/invalid/mis-shaped `map.json` degradation with log-epoch fallback, and the flat jq-invocation budget for a full gather |
 | `tests/status_grid.sh` | Handcrafted-snapshot fixtures driving `_layout` — logical-grid geometry (measured columns, TITLE allocation, optional LAST RUN/SESSION, pinned `TITLE_W`), bounded projection + `hoff`, blank-cell continuations, unicode/ANSI cells, compact tiny-terminal state |
-| `tests/status_nav.sh` | Extracted-function fixtures for the `-w` machinery — the `status_key` byte→key decoder (CSI/SS3, partial sequences, unknown-final requeue), `key_nav` clamps, `status_anchor` re-anchoring across rebuilds/evictions/resizes, `status_meta` geometry + record anchors |
+| `tests/status_nav.sh` | Module-sourcing fixtures for the `-w` machinery — the `status_key` byte→key decoder (CSI/SS3, partial sequences, unknown-final requeue), `key_nav` clamps, `status_anchor` re-anchoring across rebuilds/evictions/resizes, `status_meta` geometry + record anchors |
 | `tests/status_model.sh` | Scratch-state + real-sqlite + isolated-HOME fixtures for the MODEL source chain — pin authority/probe skip/header extras/control-byte stripping plus control-only-pin fallthrough, live Devin-config default precedence and drift including XDG relocation plus JSONC comment/trailing-comma tolerance (including split block terminators), exact sid+worktree sessions fallback matching, router truthfulness (`adaptive` stays `adaptive`), switch/reset refresh, canonicalized dirs, repo-dir fallback, cross-repo isolation, missing/corrupt/old-schema/`sqlite3`-less sources degrade to `unknown`, read-only acquisition |
 | `tests/status_pty.sh` + `tests/status_pty.py` | Real-PTY end-to-end for `status -w` — seeded scratch state (ten wrap-length records, one CJK) + stubbed `gh`/`mktemp`; two-axis navigation and bounds, frame physically bounded at every size, compact safe state, alt-screen/cursor/termios restoration on `q`, SIGINT, SIGTERM, and input EOF, `NO_COLOR`, garbage input, garbage `-w` intervals, `TERM=dumb` capability loss, legacy saved caps honored under `-w`, redirected-stdio single-snapshot checks, quit during persistent gather failure, mid-gather-SIGINT tempfile cleanup, worker bound-out keeps the stale snapshot, sustained key bursts can't postpone the refresh deadline, a MODEL pin appears in the first loading frame, a hung model probe can't stall records, tempfile-leak asserts, and the "navigation never gathers" bound |
 | `tests/upgrade.sh` | Upgrade-survival fixtures — a headerless pre-v2 config resolves saved/inert-marked values and stays byte-identical through `config`/`status`, old map/seen/log/session state survives gather + layout, a simulated older watcher's writes coexist (only the allowed blocked-flag maintenance differs), and a real `v0.3.0` binary rolled back onto post-upgrade state keeps working |
@@ -51,7 +52,7 @@ The script is installed at `/usr/local/bin/pr-agent`. Edit the repo copy, then
 install:
 
 ```sh
-install -m 755 pr-agent /usr/local/bin/pr-agent
+./build && install -m 755 pr-agent /usr/local/bin/pr-agent
 ```
 
 `/usr/local/bin/pr-agent` is a copy, not a symlink — **never edit it in place**,
@@ -72,13 +73,13 @@ was never released.
 The scratch-repo harnesses cover what CI doesn't: `tests/smoke.sh`
 exercises the worktree-blocked lifecycle on local git alone;
 `tests/review_verdict.sh` runs the `PR_JQ` verdict derivation over fixture
-payloads; `tests/author_match.sh` lifts the author-matching jq out of
-`pr-agent` and checks configured-vs-API login casing; `tests/release.sh`
+payloads; `tests/author_match.sh` sources the author-matching jq from
+`src/` and checks configured-vs-API login casing; `tests/release.sh`
 drives the `release` state machine and `cmd_update` end-to-end with a
-stubbed `gh`; `tests/update-check.sh` extracts the update-check functions
-from `pr-agent` and exercises the stamp/throttle edge cases; `display-settings.sh`
-extracts the settings resolver and checks precedence/provenance/invalid inputs;
-`tests/devin-flags.sh` extracts `devin_flags` and checks exact flag emission;
+stubbed `gh`; `tests/update-check.sh` sources the update-check functions
+from `src/` and exercises the stamp/throttle edge cases; `display-settings.sh`
+sources the settings resolver and checks precedence/provenance/invalid inputs;
+`tests/devin-flags.sh` sources `devin_flags` and checks exact flag emission;
 `tests/status_snapshot.sh` drives `_gather`/`_layout` over a scratch state dir
 and checks the snapshot contract + layout purity; `tests/status_grid.sh` drives
 `_layout` over handcrafted snapshots and checks grid geometry + projection;
@@ -90,6 +91,7 @@ fallbacks;
 release through the new status. Minimum checks:
 
 ```sh
+./build --check                        # pr-agent is byte-identical to a fresh build of src/
 bash -n pr-agent                       # syntax
 bash -n release                        # syntax
 shellcheck pr-agent release 2>/dev/null || true # lint if available
@@ -114,7 +116,7 @@ tests/display-settings.sh              # settings precedence/provenance fixtures
 tests/devin-flags.sh                   # devin_flags emission fixtures (no gh/devin)
 tests/status_snapshot.sh               # gather/snapshot/layout fixtures (stubbed gh)
 tests/status_grid.sh                   # grid geometry + projection fixtures (handcrafted snapshots)
-tests/status_nav.sh                    # -w decoder/nav-clamp/anchor fixtures (extracted functions)
+tests/status_nav.sh                    # -w decoder/nav-clamp/anchor fixtures (sourced modules)
 tests/status_model.sh                  # MODEL source-chain fixtures (real sqlite3, isolated HOME)
 tests/status_pty.sh                    # real-PTY interactive run: nav, bounds, lifecycle, NO_COLOR
 tests/upgrade.sh                       # legacy config/state/watcher/rollback survival (stubbed gh)
@@ -127,6 +129,11 @@ pr-agent config                        #   effective settings
 pr-agent peek N / pr-agent logs N      #   per-PR inspection
 ```
 
+Optional local guard (documented, not installed): a `.git/hooks/pre-commit`
+containing `./build --check` refuses commits whose `pr-agent` drifted from
+`src/`. CI (`.github/workflows/build-check.yml`) runs the same check on every
+pull request and push to `main`.
+
 Commands with side effects — `on`, `off`, `run`, `tell`, `retry`, `sync --apply`,
 `gc`, `update` — spawn agent sessions, post PR comments, delete worktrees, or
 overwrite the installed script. Don't run them as a smoke test unless that's
@@ -138,16 +145,20 @@ the intent.
   `mapfile`, `&>`, `${var^^}`, namerefs. Arrays via `local -a` are fine.
   Userland is BSD: `date -j -f`, `stat -f`, `sed -E` — do not "port" to GNU.
 - `set -euo pipefail` is on. Every `$( )` substitution must be failure-safe —
-  append `|| true` / `|| echo` where a nonzero exit is survivable. Extracted
-  test functions do not inherit those shell options: a fixture that relies on
-  `errexit`/`nounset` must opt in inside its `bash -c` child (for example,
-  `set -euo pipefail` before sourcing `funcs.sh`) or it cannot fail on the
-  regression it guards.
+  append `|| true` / `|| echo` where a nonzero exit is survivable. Sourced
+  modules (`src_load` from `tests/lib.sh`) do not inherit those shell options:
+  a fixture that relies on `errexit`/`nounset` must opt in inside its `bash -c`
+  child (for example, `set -euo pipefail` before `src_load`) or it cannot fail
+  on the regression it guards. Set inputs (`STATE_DIR`, `REPO_SLUG`, `HOME`)
+  before `src_load` and stubs/module-global overrides after it; never
+  `sed`/`grep`-extract from `pr-agent` (`tests/build.sh` enforces this).
 - Write unit separators as the escape `$'\x1f'`; never embed a literal control
   byte in source. Do not substitute tab IFS — it collapses empty fields.
 - Functions are small and carry a one-line `# args -> result` contract comment.
   Section banners look like `# --- name --------`; keep new code inside the
-  right banner (see the code map in `docs/ARCHITECTURE.md`).
+  right `src/` file (see the code map in `docs/ARCHITECTURE.md`). A new
+  section means a new `src/NNN-name.sh` and a new entry in `tools/split`'s
+  banner table.
 - `local` every variable inside functions. Globals are `UPPER_SNAKE`, locals
   `lower_snake`.
 - Colors only via the `C_*` vars from `setup_colors`; log via `log()`, fatal
@@ -158,10 +169,17 @@ the intent.
 
 ## Traps that have bitten before
 
-- **`docs/ARCHITECTURE.md` line ranges drift the moment `pr-agent` changes.**
-  Refresh the code-map ranges after editing the script (`grep -n '^# --- ' pr-agent`) —
-  each section ends one line before the next banner, and even a one-line insertion
-  shifts every later section.
+- **`pr-agent` is a generated file.** Edit `src/*.sh`, then `./build`; never
+  edit `pr-agent` directly — `./build --check` (and `release`, and CI) fail
+  on any drift. If you did edit it, `tools/split --into-src` ports the edit
+  back over `src/` (and lists the files it changed). Line numbers from
+  `bash -n pr-agent`/`shellcheck pr-agent` are built-file lines: map them
+  with `./build --where N`.
+- **Resolve `pr-agent` conflicts in `src/` only.** On a merge/rebase
+  conflict, resolve the `src/` files, then `./build && git add pr-agent`.
+  Never hand-merge `pr-agent`: every `src/` conflict shows up again in the
+  concatenated file, so a hand-resolved `pr-agent` can silently disagree
+  with `src/`.
 - **`watch_loop` re-`cd`s every cycle, on purpose.** The `cd "$(repo_dir)"`
   at loop entry covers a deleted *launch* dir; repeating it at the top of
   `while` covers `repo_dir` itself being deleted mid-run — forked jobs in
@@ -350,6 +368,11 @@ the intent.
   never stdout: a signal caught mid `status_gather >"$snap.new"` makes
   the EXIT trap inherit the interrupted redirect, and stdout-bound
   cnorm/rmcup would land in the snapshot file instead of the terminal.
+- **PTY frame assertions must let the write burst finish.** `pump_until` can
+  wake on a marker before the frame's final chunk has arrived; drain briefly
+  before slicing or measuring (`p.pump(1.0)` in the status fixtures), or a
+  trailing partial ANSI sequence can make an exactly bounded line measure
+  over-width.
 - **`running/<pr>` marker = "stopped by user".** `run_agent` treats a deleted
   marker as an intentional stop (rc 3), not a crash — remove the marker before
   killing a pid, never after. Publish markers only through

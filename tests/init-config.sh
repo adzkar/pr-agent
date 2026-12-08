@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Fixtures for save_config_value() in ./pr-agent — the targeted single-key
-# config writer. Extracted-function style: scratch STATE_DIR per fixture,
-# no GitHub, no watcher. The core guarantees: exact one-key replacement,
-# foreign content byte-preserved, no unrelated pinning, atomic temp+mv.
+# config writer. Sources 150-init.sh; scratch STATE_DIR per fixture, no GitHub,
+# no watcher. The core guarantees: exact one-key replacement, foreign content
+# byte-preserved, no unrelated pinning, atomic temp+mv.
 set -euo pipefail
 
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-sed -n '/^save_config_value()/,/^}/p' "$REPO/pr-agent" >"$T/funcs.sh"
-[ -s "$T/funcs.sh" ] || { echo "FAIL extraction — save_config_value not found"; exit 1; }
+# funcs.sh -> the module under test, sourced from src/ (tests/lib.sh src_load);
+# run.sh sets STATE_DIR before sourcing it
+printf '. %q\nsrc_load init\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 # run.sh STATE_DIR NAME VALUE -> rc; writes/rewrites STATE_DIR/config
 cat >"$T/run.sh" <<EOF

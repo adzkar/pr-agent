@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# release — cut a pr-agent release: bump VERSION, commit, tag, and publish a
-# GitHub release carrying `pr-agent` + `pr-agent.sha256` (what `pr-agent
-# update` downloads). Notes are grouped from the PRs merged since the
-# previous tag — falls back to --generate-notes when the range has none.
+# release — cut a pr-agent release: bump VERSION in src/000-header.sh,
+# rebuild pr-agent, commit both, tag, and publish a GitHub release carrying
+# `pr-agent` + `pr-agent.sha256` (what `pr-agent update` downloads). Notes
+# are grouped from the PRs merged since the previous tag — falls back to
+# --generate-notes when the range has none.
 #
 # Usage:
 #   ./release [patch|minor|major|X.Y.Z]    (default: patch)
@@ -63,6 +64,8 @@ release_notes() {
 # --- guards ------------------------------------------------------------------
 
 [ -f pr-agent ] || die "pr-agent not found — run from the repo root"
+[ -f src/000-header.sh ] || die "src/000-header.sh not found — pr-agent is built from src/"
+[ -x build ] || die "build not found or not executable — run from the repo root"
 command -v gh >/dev/null || die "gh not installed"
 gh auth status >/dev/null 2>&1 || die "gh not authenticated"
 branch="$(git branch --show-current)"
@@ -76,12 +79,15 @@ if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
     && [[ "$(git log -1 --format=%s)" =~ ^chore:\ release\ v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
     || die "local main differs from origin/main — sync first"
 fi
+# pr-agent is generated: it must be byte-identical to a fresh build of src/
+# (this also proves src/000-header.sh and pr-agent agree on VERSION)
+./build --check || die "pr-agent is out of date with src/ — run ./build and commit"
 bash -n pr-agent || die "pr-agent has syntax errors"
 
 # --- version -----------------------------------------------------------------
 
-cur="$(sed -nE 's/^VERSION="([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' pr-agent | head -1)"
-[ -n "$cur" ] || die 'no VERSION="x.y.z" line in pr-agent'
+cur="$(sed -nE 's/^VERSION="([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' src/000-header.sh | head -1 || true)"
+[ -n "$cur" ] || die 'no VERSION="x.y.z" line in src/000-header.sh'
 
 [ $# -le 1 ] || die "too many arguments — want patch, minor, major, or X.Y.Z"
 arg="${1:-patch}"
@@ -149,8 +155,11 @@ else
     && ! assets_complete "v$curn"; then
     die "v$curn is tagged but its release is unfinished — finish it first: ./release $curn"
   fi
-  sed -i '' -E "s/^VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"/VERSION=\"$next\"/" pr-agent
-  git add pr-agent
+  # VERSION lives in src/000-header.sh; the release commit carries it and
+  # the rebuilt artifact together
+  sed -i '' -E "s/^VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"/VERSION=\"$next\"/" src/000-header.sh
+  ./build
+  git add src/000-header.sh pr-agent
   git commit -m "chore: release v$next" >/dev/null
   git tag "v$next"
 fi

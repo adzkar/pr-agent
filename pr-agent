@@ -143,6 +143,7 @@
 #   # persist per-repo (watcher must be off: pr-agent off first):
 #   PR_AGENT_TABLE_ROWS=10 pr-agent on
 
+# GENERATED from src/ by ./build — edit src/*.sh, never this file.
 set -euo pipefail
 
 VERSION="1.0.1"   # release identity — bumped by ./release, shown by 'pr-agent version'
@@ -269,8 +270,8 @@ effective_bots() { # -> BOTS as a comma list of whitespace-trimmed entries with 
                    # none sentinel removed. Consumers must not see the sentinel:
                    # retry/status matching compares without a [bot] gate, so a literal
                    # 'none' entry would silently do nothing there while looking
-                   # configured. Defined here rather than in the reviewer-bot init
-                   # section — load_settings runs before that section is parsed.
+                   # configured. Defined here, beside load_settings (its caller),
+                   # rather than in the reviewer-bot init section that also calls it.
   local rest="$BOTS" item out=''
   while [ -n "$rest" ]; do
     case "$rest" in
@@ -322,7 +323,6 @@ load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE
   resolve_enum STACK_MERGE PR_AGENT_STACK_MERGE off off auto; STACK_MERGE=$RES; SRC_STACK_MERGE=$RES_SRC
 }
 
-load_settings
 FULL_CHECK_EVERY=10   # cycles; forces a full feedback fetch even if nothing looks changed
 
 save_config() { # -> snapshot user-chosen settings to $STATE_DIR/config (v2): only env|saved provenance is written — resolver defaults stay unpinned so they can vary (mode-defaults, upgraded defaults); foreign lines preserved
@@ -5911,6 +5911,9 @@ usage() { sed -n '2,/^$/p' "$SELF" | sed -e '/^set /d' -e 's/^# \{0,1\}//'; exit
 
 # OMZ-style release check: refresh the record in the background; the notice lands on a
 # later run. Internal/machine-readable commands skip it; the watcher logs it instead.
+# Settings resolve here, after every module is parsed, so src/020-settings.sh has no
+# source-time side effect and tests can source it (tests/lib.sh src_load).
+load_settings
 maybe_update_check
 case "${1:-}" in
   _loop)  if upd="$(pending_update_version)"; then

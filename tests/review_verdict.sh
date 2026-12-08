@@ -7,9 +7,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-eval "$(sed -n "/^PR_JSON_FIELDS='/,/'$/p" pr-agent)"   # lift the jq + field list out
-eval "$(sed -n "/^PR_JQ='/,/'$/p" pr-agent)"            # untriggered — never runs dispatch
-[ -n "${PR_JQ:-}" ] || { echo "FAIL could not extract PR_JQ"; exit 1; }
+. tests/lib.sh
+src_load pr-list   # PR_JSON_FIELDS + PR_JQ — the module never runs dispatch
+[ -n "${PR_JQ:-}" ] || { echo "FAIL PR_JQ not defined by src/050-pr-list.sh"; exit 1; }
 
 fail=0
 check() { # name want got -> report
