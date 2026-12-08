@@ -247,15 +247,38 @@ eq "code map File column matches src/*.sh one-for-one" "$mapped" "$actual"
 echo "== no harness extracts functions or globals from pr-agent =="
 # function-level harnesses source src/ modules via tests/lib.sh src_load; the old
 # sed/grep idiom (/^fn()/,/^}/p, /^GLOBAL=/, grep '^fn()') silently lifts the wrong
-# text after a rename or move. release.sh's VERSION= reads/bumps are the one exemption.
-extract_re="/\^[A-Za-z_][A-Za-z0-9_]*(\(\)|=)|grep[^|]*'\^[A-Za-z_][A-Za-z0-9_]*\(\)"
+# text after a rename or move. grep-based global extraction is matched only with
+# a pr-agent target or eval context because anchored greps against configs/output
+# are legitimate assertions. release.sh's VERSION= reads/bumps are the one exemption.
+extract_re='/\^[A-Za-z_][A-Za-z0-9_]*\(\)'
+extract_re+='|/\^[A-Za-z_][A-Za-z0-9_]*/,/\^[}]'
+extract_re+='|/\^[A-Za-z_][A-Za-z0-9_]*='
+extract_re+='|grep[^|]*\^[A-Za-z_][A-Za-z0-9_]*\(\)'
+extract_re+='|grep[^|]*\^[A-Za-z_][A-Za-z0-9_]*=[^|;]*pr-agent'
+extract_re+='|eval[^|]*grep[^|]*\^[A-Za-z_][A-Za-z0-9_]*='
 hits="$(cd "$REPO" && grep -nE "$extract_re" tests/*.sh | grep -v '^tests/build\.sh:' \
   | grep -vE '^tests/release\.sh:[0-9]+:.*\^VERSION=' || true)"
 eq "no tests/*.sh uses sed/grep to extract from pr-agent" "$hits" ""
-printf '%s\n' "eval \"\$(sed -n '/^me()/,/^}/p' pr-agent)\"" "x=\"\$(grep '^me()' pr-agent)\"" \
-  "  sed -n \"/^PR_JQ='/,/'\$/p\" pr-agent" >"$T/fx/extract.sh"
-eq "the guard catches function, grep and global extraction" \
-  "$(grep -cE "$extract_re" "$T/fx/extract.sh" || true)" "3"
+cat >"$T/fx/extract.sh" <<'EOF'
+eval "$(sed -n '/^me()/,/^}/p' pr-agent)"
+sed -n '/^map_init/,/^}/p' "$P"
+sed -n '/^one_liner()/p' pr-agent
+sed -n "/^PR_JQ='/,/'$/p" pr-agent
+x="$(grep '^me()' pr-agent)"
+x="$(grep "^me()" "$P")"
+x="$(grep '^PR_JQ=' pr-agent)"
+eval "$(grep '^PR_JQ=' "$P")"
+eval "$(grep "^PR_JQ=" pr-agent)"
+EOF
+cat >"$T/fx/extract-negative.sh" <<'EOF'
+grep -q '^CFG_BOTS=' "$S/config"
+out="$(./pr-agent config | grep '^MODEL=')"
+grepcount="$(grep -c '^CFG_MODEL=' "$D/config" || true)"
+EOF
+eq "the guard catches sed, grep, quote and global extraction variants" \
+  "$(grep -cE "$extract_re" "$T/fx/extract.sh" || true)" "9"
+eq "the guard ignores legitimate anchored greps" \
+  "$(grep -cE "$extract_re" "$T/fx/extract-negative.sh" || true)" "0"
 
 echo
 echo "build: $pass passed, $fail failed"
