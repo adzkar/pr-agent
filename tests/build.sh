@@ -197,6 +197,19 @@ N="$(scratch nonl "$T/fx/nonl")"
 cmp -s "$T/fx/nonl" "$N/pr-agent" && ok "missing final newline is preserved" \
   || bad "missing final newline is preserved" "$(cmp "$T/fx/nonl" "$N/pr-agent" 2>&1 || true)"
 
+echo "== no harness extracts functions or globals from pr-agent =="
+# function-level harnesses source src/ modules via tests/lib.sh src_load; the old
+# sed/grep idiom (/^fn()/,/^}/p, /^GLOBAL=/, grep '^fn()') silently lifts the wrong
+# text after a rename or move. release.sh's VERSION= reads/bumps are the one exemption.
+extract_re="/\^[A-Za-z_][A-Za-z0-9_]*(\(\)|=)|grep[^|]*'\^[A-Za-z_][A-Za-z0-9_]*\(\)"
+hits="$(cd "$REPO" && grep -nE "$extract_re" tests/*.sh | grep -v '^tests/build\.sh:' \
+  | grep -vE '^tests/release\.sh:[0-9]+:.*\^VERSION=' || true)"
+eq "no tests/*.sh uses sed/grep to extract from pr-agent" "$hits" ""
+printf '%s\n' "eval \"\$(sed -n '/^me()/,/^}/p' pr-agent)\"" "x=\"\$(grep '^me()' pr-agent)\"" \
+  "  sed -n \"/^PR_JQ='/,/'\$/p\" pr-agent" >"$T/fx/extract.sh"
+eq "the guard catches function, grep and global extraction" \
+  "$(grep -cE "$extract_re" "$T/fx/extract.sh" || true)" "3"
+
 echo
 echo "build: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
