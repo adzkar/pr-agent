@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Extracted-function fixtures for devin_flags: exact flag emission and ordering,
+# Module-sourcing fixtures for devin_flags: exact flag emission and ordering,
 # including the deliberate whitespace/word-splitting failure mode documented for
 # unvalidated env-passed MODEL values. Bash only — no devin invocation.
 set -euo pipefail
@@ -8,7 +8,10 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-sed -n '/^devin_flags()/,/^}/p' "$REPO/pr-agent" >"$T/funcs.sh"
+# funcs.sh -> the module under test, sourced from src/ (tests/lib.sh src_load);
+# callers set inputs (STATE_DIR, PERM_MODE, …) before sourcing it and define
+# stubs after, since sourcing redefines every 120-agent.sh function
+printf '. %q\nsrc_load agent\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "ok   $1"; }
@@ -60,7 +63,6 @@ eq "use-site expansion word-splits whitespace into garbled argv" \
 
 echo "devin_flags: run_agent uses the same emission on fresh and resume paths"
 
-sed -n '/^write_running_marker()/,/^}/p;/^run_agent()/,/^}/p' "$REPO/pr-agent" >>"$T/funcs.sh"
 mkdir -p "$T/wt"
 printf 'fix the review findings\n' >"$T/prompt"
 cat >"$T/devin" <<EOF

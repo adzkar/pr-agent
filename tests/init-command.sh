@@ -342,21 +342,15 @@ check "fresh repo: config is the only file" "config " "$got"
 echo "init: none sentinel — effective_bots normalization"
 
 # the sentinel must not reach consumers: effective_bots maps it (any case) to empty
-TT="$(mktemp -d /tmp/pr-agent-init-eb.XXXXXX)"
-sed -n '/^effective_bots()/,/^}/p' "$P" >"$TT/eb.sh"
+# eb VALUE -> effective_bots over BOTS=VALUE, sourced from src/020-settings.sh
+eb() { bash -c '. "$1"; src_load settings; BOTS="$2"; effective_bots' _ "${P%/*}/tests/lib.sh" "$1"; }
 for val in none NONE None ' none ' 'NONE  '; do
-  got="$(bash -c 'BOTS="$1"; . "$2"; effective_bots' _ "$val" "$TT/eb.sh")"
-  check "effective_bots '$val' → empty" "" "$got"
+  check "effective_bots '$val' → empty" "" "$(eb "$val")"
 done
-got="$(bash -c 'BOTS="a[bot]"; . "$1"; effective_bots' _ "$TT/eb.sh")"
-check "effective_bots real list passes through" "a[bot]" "$got"
-got="$(bash -c 'BOTS="$1"; . "$2"; effective_bots' _ 'a[bot],none' "$TT/eb.sh")"
-check "effective_bots drops a trailing mixed sentinel" "a[bot]" "$got"
-got="$(bash -c 'BOTS="$1"; . "$2"; effective_bots' _ 'none,a[bot]' "$TT/eb.sh")"
-check "effective_bots drops a leading mixed sentinel" "a[bot]" "$got"
-got="$(bash -c 'BOTS="$1"; . "$2"; effective_bots' _ ' a[bot] , NONE , other[bot] ' "$TT/eb.sh")"
-check "effective_bots trims entries and drops sentinels" "a[bot],other[bot]" "$got"
-rm -rf "$TT"
+check "effective_bots real list passes through" "a[bot]" "$(eb 'a[bot]')"
+check "effective_bots drops a trailing mixed sentinel" "a[bot]" "$(eb 'a[bot],none')"
+check "effective_bots drops a leading mixed sentinel" "a[bot]" "$(eb 'none,a[bot]')"
+check "effective_bots trims entries and drops sentinels" "a[bot],other[bot]" "$(eb ' a[bot] , NONE , other[bot] ')"
 
 # end-to-end: a saved none shows explicitly in config but never in the status "reacts to" line
 reset_state

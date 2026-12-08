@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fixtures for the status -w navigation internals in ./pr-agent — the key
+# Fixtures for the status -w navigation internals (src/180-status.sh) — the key
 # decoder (status_key/keybuf_drain), offset math (key_nav), the scroll
 # re-anchoring helpers (status_anchor/anchor_update), and _layout's viewport
 # geometry (voff/vreg/max_voff/max_hoff). No GitHub, no terminal: decoder
@@ -11,11 +11,12 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-sed -n '/^keybuf_drain()/,/^}/p;/^status_key()/,/^}/p;/^key_nav()/,/^}/p;
-        /^status_anchor()/,/^}/p;/^anchor_update()/,/^}/p;
-        /^worker_tree()/,/^}/p;/^worker_kill()/,/^}/p;/^run_bounded()/,/^}/p;
-        /^snapshot_valid()/,/^}/p' \
-  "$REPO/pr-agent" >"$T/funcs.sh"
+# funcs.sh -> 180-status.sh sourced from src/ (tests/lib.sh src_load). The
+# module derives STATUS_* paths from STATE_DIR at source time (scratch default
+# exported first — nothing here writes it) and resets its KEY*/WATCH_RESIZE/ST_*
+# globals, so every runner sources it *before* seeding those.
+export STATE_DIR="$T/state"
+printf '. %q\nsrc_load status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "ok   $1"; }
@@ -28,8 +29,8 @@ eq()  { [ "$2" = "$3" ] && ok "$1" || bad "$1" "got '$2' want '$3'"; }
 cat >"$T/decode.sh" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
-KEYBUF=''; KEY=none; KEY_EOF_S=''; KEY_EOF_N=0; WATCH_RESIZE=0
 . "$T/funcs.sh"
+KEYBUF=''; KEY=none; KEY_EOF_S=''; KEY_EOF_N=0; WATCH_RESIZE=0
 status_key < <(printf '%b' "\$1")
 printf '%s\n' "\$KEY"
 EOF
@@ -74,8 +75,8 @@ deq 'bare CSI ltr'    '\e[q'   none
 
 # ESC+q across two calls: q stays queued and quits
 OUT="$(/bin/bash -c 'set -uo pipefail
-  KEYBUF=""; KEY=none; KEY_EOF_S=""; KEY_EOF_N=0; WATCH_RESIZE=0
   . "'"$T"'/funcs.sh"
+  KEYBUF=""; KEY=none; KEY_EOF_S=""; KEY_EOF_N=0; WATCH_RESIZE=0
   status_key < <(printf "\eq"); printf "%s," "$KEY"
   status_key < /dev/null; printf "%s" "$KEY"')"
 eq 'ESC then q still quits' "$OUT" 'none,quit'
@@ -85,8 +86,8 @@ eq 'ESC then q still quits' "$OUT" 'none,quit'
 for spec in '\e[q|none,quit' '\eOq|none,quit' '\e[j|none,down'; do
   bytes="${spec%%|*}"; want="${spec##*|}"
   OUT="$(/bin/bash -c 'set -uo pipefail
-    KEYBUF=""; KEY=none; KEY_EOF_S=""; KEY_EOF_N=0; WATCH_RESIZE=0
     . "'"$T"'/funcs.sh"
+    KEYBUF=""; KEY=none; KEY_EOF_S=""; KEY_EOF_N=0; WATCH_RESIZE=0
     status_key < <(printf "'"$bytes"'"); printf "%s," "$KEY"
     status_key < /dev/null; printf "%s" "$KEY"')"
   eq "unknown final $bytes requeues" "$OUT" "$want"
@@ -94,8 +95,8 @@ done
 
 # EOF: instantaneous failures burst → eof once the threshold is hit
 OUT="$(/bin/bash -c 'set -uo pipefail
-  KEYBUF=""; KEY=none; KEY_EOF_S=""; KEY_EOF_N=0; WATCH_RESIZE=0
   . "'"$T"'/funcs.sh"
+  KEYBUF=""; KEY=none; KEY_EOF_S=""; KEY_EOF_N=0; WATCH_RESIZE=0
   for i in 1 2 3 4 5 6 7; do status_key </dev/null; done
   printf "%s" "$KEY"')"
 eq 'EOF burst -> eof' "$OUT" 'eof'
@@ -104,8 +105,8 @@ eq 'EOF burst -> eof' "$OUT" 'eof'
 cat >"$T/knav.sh" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
-ST_VREG=6; ST_MAXVOFF=40; ST_MAXHOFF=20
 . "$T/funcs.sh"
+ST_VREG=6; ST_MAXVOFF=40; ST_MAXHOFF=20
 voff=\$2; hoff=\$3
 key_nav "\$1" && printf '%s %s\n' "\$voff" "\$hoff" || echo none
 EOF
@@ -132,8 +133,8 @@ eq 'quit passes through'  "$("$T/knav.sh" quit  9 7)"  'none'
 cat >"$T/anch.sh" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
-ST_REC_N=(101 102 103); ST_REC_B=(0 3 6); ST_REC_C=(3 2 4)
 . "$T/funcs.sh"
+ST_REC_N=(101 102 103); ST_REC_B=(0 3 6); ST_REC_C=(3 2 4)
 status_anchor "\$@"
 EOF
 chmod +x "$T/anch.sh"
@@ -156,8 +157,8 @@ eq 'resize bigger window'   "$("$T/anch.sh" 101 2 6 '101 102 103' 2)" '1'   # d2
 cat >"$T/anchup.sh" <<EOF
 #!/usr/bin/env bash
 set -uo pipefail
-ST_REC_N=(101 102 103); ST_REC_B=(0 3 6); ST_REC_C=(3 2 4); ST_VOFF=\$1
 . "$T/funcs.sh"
+ST_REC_N=(101 102 103); ST_REC_B=(0 3 6); ST_REC_C=(3 2 4); ST_VOFF=\$1
 anchor_update
 printf '%s %s %s\n' "\$ANCHOR_N" "\$ANCHOR_D" "\$ANCHOR_C"
 EOF

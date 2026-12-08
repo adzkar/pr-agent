@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Harness for the OMZ-style update check in ./pr-agent: extracts ver_gt /
-# maybe_update_check / pending_update_version and stubs latest_release_tag.
+# Harness for the OMZ-style update check in ./pr-agent: sources ver_gt /
+# maybe_update_check / pending_update_version from src/170-update.sh and stubs latest_release_tag.
 # No GitHub touched. Run from anywhere: tests/update-check.sh
 set -euo pipefail
 
@@ -8,11 +8,9 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-sed -n '/^ver_gt()/,/^}/p;/^maybe_update_check()/,/^}/p;/^pending_update_version()/,/^}/p' \
-  "$REPO/pr-agent" >"$T/funcs.sh"
-
-# run.sh STATE_ROOT SCENARIO -> source funcs + stub gh-less latest_release_tag,
-# run the scenario, print "survived" if the function didn't kill the shell.
+# run.sh STATE_ROOT SCENARIO -> source 170-update.sh from src/, then stub the
+# gh-less latest_release_tag (after src_load — sourcing redefines it), run the
+# scenario, print "survived" if the function didn't kill the shell.
 cat >"$T/run.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -20,8 +18,9 @@ STATE_ROOT="\$1"; scenario="\$2"
 UPDATE_CHECK="\${UPDATE_CHECK:-1}"
 UPDATE_CHECK_EVERY="\${UPDATE_CHECK_EVERY:-10}"
 VERSION="0.1.0"
+. "$REPO/tests/lib.sh"
+src_load update
 latest_release_tag() { touch "\$STATE_ROOT/.called"; echo v9.9.9; }
-. "$T/funcs.sh"
 case "\$scenario" in
   check)   maybe_update_check; wait ;;
   pending) pending_update_version || true ;;

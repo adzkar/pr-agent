@@ -8,8 +8,8 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-sed -n '/^normalize_bots_input()/,/^}/p' "$REPO/pr-agent" >"$T/funcs.sh"
-[ -s "$T/funcs.sh" ] || { echo "FAIL extraction — normalize_bots_input not found"; exit 1; }
+# funcs.sh -> the module under test, sourced from src/ (tests/lib.sh src_load)
+printf '. %q\nsrc_load init\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 # candidates file — TSV rows in displayed order; only field 1 is consumed
 CAND="$T/candidates"

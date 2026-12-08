@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fixtures for the settings resolver in ./pr-agent: env > saved > mode/default
 # precedence, SRC_* provenance, invalid-input handling, and the config report.
-# Extracted functions, fake STATE_DIR — no GitHub, no terminal, no file
+# Module-sourcing fixtures, fake STATE_DIR — no GitHub, no terminal, no file
 # mutation. Run from anywhere.
 set -euo pipefail
 
@@ -9,19 +9,21 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-sed -n '/^effective_bots()/,/^}/p;/^cfg_src()/,/^}/p;/^resolve_str()/,/^}/p;/^resolve_num()/,/^}/p;/^resolve_enum()/,/^}/p;/^setting_src()/,/^}/p;/^apply_status_defaults()/,/^}/p;/^load_settings()/,/^}/p;/^cmd_config()/,/^}/p;/^save_config()/,/^}/p' \
-  "$REPO/pr-agent" >"$T/funcs.sh"
+# funcs.sh -> the settings resolvers (020-settings.sh) + cmd_config
+# (160-commands.sh), sourced from src/ (tests/lib.sh src_load). Each runner sets
+# STATE_DIR before sourcing it and its SETTINGS/DISPLAY_SETTINGS/stub overrides
+# after — sourcing 020-settings.sh resets those module globals.
+printf '. %q\nsrc_load settings commands\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 # run.sh STATE_DIR KEY... -> source funcs, load_settings, report each named
-# setting as KEY=value(src) plus the rejection notes. SETTING_NOTES/RES must
-# exist before sourcing.
+# setting as KEY=value(src) plus the rejection notes.
 cat >"$T/run.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="\$1"; shift
+. "$T/funcs.sh"
 SETTING_NOTES='' RES='' RES_SRC=''
 DISPLAY_SETTINGS='TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES'
-. "$T/funcs.sh"
 load_settings
 for k in "\$@"; do printf '%s=%s(%s)\n' "\$k" "\${!k:-∅}" "\$(setting_src "\$k")"; done
 printf 'NOTES=%s\n' "\$SETTING_NOTES"
@@ -32,9 +34,9 @@ cat >"$T/mode.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="\$1"
+. "$T/funcs.sh"
 SETTING_NOTES='' RES='' RES_SRC=''
 DISPLAY_SETTINGS='TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES'
-. "$T/funcs.sh"
 load_settings
 apply_status_defaults "\$2"
 printf 'TITLE_LINES=%s(%s)\n' "\$TITLE_LINES" "\$(setting_src TITLE_LINES)"
@@ -45,11 +47,11 @@ cat >"$T/cfg.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="\$1"
+. "$T/funcs.sh"
 SETTING_NOTES='' RES='' RES_SRC=''
 SETTINGS='TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES'
 DISPLAY_SETTINGS='TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES'
 repo() { echo owner/repo; }
-. "$T/funcs.sh"
 load_settings
 cmd_config
 EOF
@@ -60,10 +62,10 @@ cat >"$T/save.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="\$1"
+. "$T/funcs.sh"
 SETTING_NOTES='' RES='' RES_SRC=''
 SETTINGS='INTERVAL TABLE_ROWS TITLE_LINES MODEL'
 DISPLAY_SETTINGS='TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES'
-. "$T/funcs.sh"
 load_settings
 if [ -n "\${2:-}" ]; then apply_status_defaults "\$2"; fi
 save_config
@@ -76,9 +78,9 @@ cat >"$T/mark.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="\$1"
+. "$T/funcs.sh"
 SETTING_NOTES='' RES='' RES_SRC=''
 DISPLAY_SETTINGS='TABLE_ROWS ACTIVITY_LINES TITLE_W TITLE_LINES'
-. "$T/funcs.sh"
 load_settings
 printf 'INTERVAL=%s(%s)\n' "\$INTERVAL" "\$(setting_src INTERVAL)"
 printf 'TITLE_LINES=%s(%s)\n' "\$TITLE_LINES" "\$(setting_src TITLE_LINES)"

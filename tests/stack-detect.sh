@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fixtures for the stacked-chain detection/report layer (#59). Drives the extracted
+# Fixtures for the stacked-chain detection/report layer (#59). Drives the src/-sourced
 # pure detection functions over fixture caches (chain shapes, gate precedence) and a
 # scratch git repo (containment/key), plus full `pr-agent stack` golden-output runs
 # against a stubbed gh. No real GitHub, no watcher.
@@ -19,16 +19,12 @@ T="$(mktemp -d /tmp/pr-agent-stack-detect.XXXXXX)"
 trap 'rm -rf "$T"' EXIT
 us=$'\x1f'
 
-# --- extraction: the detection functions + the deps they call ----------------------
-sed -n '/^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
-        /^chain_row_field()/,/^}/p;/^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p
-        /^chain_gate_verdict()/,/^}/p;/^chain_containment()/,/^}/p;/^stack_key()/,/^}/p
-        /^stack_print_chain()/,/^}/p
-        /^targets()/,/^}/p;/^me()/p;/^repo_dir()/p;/^default_base()/,/^}/p
-        /^base_sha()/,/^}/p;/^map_init()/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
-  pr-agent >"$T/funcs.sh"
+# --- modules: the detection functions + the deps they call, sourced from src/ ------
+# funcs.sh is a src_load shim (tests/lib.sh); runners set STATE_DIR and the
+# 010-repo-state paths before sourcing it and define test doubles after
+printf '. %q\nsrc_load repo-context map pr-list main-sync stack\n' "$PWD/tests/lib.sh" >"$T/funcs.sh"
 for f in chain_rows chain_frozen find_chains chain_members chain_gate chain_containment stack_key; do
-  check "extracted $f" "1" "$(grep -c "^$f()" "$T/funcs.sh")"
+  check "src defines $f" "function" "$(bash -c '. "$1"; type -t "$2"' _ "$T/funcs.sh" "$f")"
 done
 
 cat >"$T/run.sh" <<EOF

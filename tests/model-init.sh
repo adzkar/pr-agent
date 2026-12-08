@@ -2,7 +2,7 @@
 # Fixtures for the model-pin init primitives in ./pr-agent:
 # normalize_model_input (pure parser), del_config_value (targeted atomic
 # deletion), and probe_model_candidate (bounded best-effort devin probe).
-# Extracted-function style: scratch state/TMPDIR, stubbed devin, no GitHub.
+# Module-sourcing style: scratch state/TMPDIR, stubbed devin, no GitHub.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,19 +10,13 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-{
-  sed -n '/^normalize_model_input()/,/^}/p' "$REPO/pr-agent"
-  sed -n '/^del_config_value()/,/^}/p' "$REPO/pr-agent"
-  sed -n '/^probe_model_candidate()/,/^}/p' "$REPO/pr-agent"
-  sed -n '/^canonicalize_devin()/,/^}/p' "$REPO/pr-agent"
-  sed -n '/^INIT_TEMPS=()/,/^}/p' "$REPO/pr-agent"
-  sed -n '/^worker_tree()/,/^}/p' "$REPO/pr-agent"
-  sed -n '/^worker_kill()/,/^}/p' "$REPO/pr-agent"
-  sed -n '/^run_bounded()/,/^}/p' "$REPO/pr-agent"
-} >"$T/funcs.sh"
-for fn in normalize_model_input del_config_value probe_model_candidate run_bounded; do
-  grep -q "^$fn()" "$T/funcs.sh" || { echo "FAIL extraction — $fn not found"; exit 1; }
-done
+# funcs.sh -> the init primitives (150-init.sh), canonicalize_devin
+# (140-watcher.sh) and the run_bounded/worker_* helpers (180-status.sh), sourced
+# from src/ (tests/lib.sh src_load). 180-status.sh derives STATUS_* paths from
+# STATE_DIR at source time, so a scratch default is exported first; run-del
+# sets its own per-fixture STATE_DIR before sourcing.
+export STATE_DIR="$T/state"
+printf '. %q\nsrc_load watcher init status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "ok   $1"; }

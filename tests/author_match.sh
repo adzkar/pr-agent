@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fixture checks for case-insensitive author/login matching — no gh, no repo.
-# Lifts PR_AUTHOR_JQ and the feedback functions out of `pr-agent` and feeds
+# Sources PR_AUTHOR_JQ and the feedback functions from src/ modules and feeds
 # synthetic items through the exact jq the script ships: configured logins
 # (PR_AUTHOR_FILTER, AUTHOR_FILTER, BOTS, @me/$me) match API-sourced .author
 # case-insensitively, while a missing .author (deleted/ghost accounts) still
@@ -8,16 +8,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-eval "$(sed -n "/^PR_AUTHOR_JQ='/,/'$/p" pr-agent)"
-eval "$(grep '^me()' pr-agent)"
-eval "$(sed -n '/^scope_label()/,/^}/p' pr-agent)"
-eval "$(sed -n '/^filter_feedback()/,/^}/p' pr-agent)"
-eval "$(sed -n '/^format_feedback()/,/^}/p' pr-agent)"
-eval "$(sed -n '/^review_failure_plan()/,/^}/p' pr-agent)"
-[ -n "${PR_AUTHOR_JQ:-}" ] || { echo "FAIL could not extract PR_AUTHOR_JQ"; exit 1; }
-
-STATE_DIR="$(mktemp -d)"; trap 'rm -rf "$STATE_DIR"' EXIT
+STATE_DIR="$(mktemp -d)"; trap 'rm -rf "$STATE_DIR"' EXIT   # inputs before src_load
 mkdir -p "$STATE_DIR/seen"
+# me / PR_AUTHOR_JQ + scope_label / filter_feedback / review_failure_plan /
+# format_feedback, sourced from their src/ modules
+. tests/lib.sh
+src_load repo-context pr-list feedback review-retry formatting
+[ -n "${PR_AUTHOR_JQ:-}" ] || { echo "FAIL PR_AUTHOR_JQ not defined by src/050-pr-list.sh"; exit 1; }
+
 echo owner >"$STATE_DIR/me"          # me() reads the cached login
 # defaults mirror the script: every regex non-empty, AUTHOR_FILTER off
 AUTHOR_FILTER="" BOTS="devin-bot[bot]" EBOTS="devin-bot[bot]" SKIP_RE="in-progress -->"

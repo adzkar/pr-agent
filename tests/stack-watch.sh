@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fixtures for the watcher automation layer (#62). Extracted-function harness: the scan machinery
+# Fixtures for the watcher automation layer (#62). Module-sourcing harness: the scan machinery
 # runs for real over fixture caches and scratch state; the heavy merge engine is stubbed. Covers
 # settings resolution, scan gating (idle/blocked/scope/lock rules), owner-aware serialized
 # stale-lock recovery, synchronous lock acquisition with rollback, forked-child lock
@@ -19,24 +19,13 @@ check_in() { # name haystack needle -> report
 T="$(mktemp -d /tmp/pr-agent-stack-watch.XXXXXX)"
 trap 'rm -rf "$T"' EXIT
 
-# --- extraction ------------------------------------------------------------------------
+# --- modules ---------------------------------------------------------------------------
+# funcs.sh is a src_load shim (tests/lib.sh) over the scan machinery's src/ modules.
+# Every runner passes STATE_DIR + the 010-repo-state paths + settings in through
+# `env -i` (before sourcing) and defines its stubs after the source line — sourcing
+# redefines every function and resets module globals (RST_*, RUN_LOCK_*, LAUNCHD_*).
 
-sed -n '/^RST_WT=/p
-        /^run_lock_live()/,/^}/p;/^run_lock_claim()/,/^}/p;/^run_lock_owned()/,/^}/p;/^run_lock_owned_or_parent()/,/^}/p;/^run_lock_mutex_enter()/,/^}/p;/^run_lock_mutex_exit()/,/^}/p;/^run_lock_break()/,/^}/p;/^run_lock_break_stale()/,/^}/p;/^run_lock_acquire()/,/^}/p;/^run_lock_release()/,/^}/p;/^run_lock_release_inherited()/,/^}/p
-        /^watch_sweep_orphans()/,/^}/p;/^kill_agents()/,/^}/p
-        /^restack_release_locks()/,/^}/p;/^restack_trap_cleanup()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_run()/,/^}/p
-        /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^chain_merge_blocked_members()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p
-        /^chain_member_rows()/,/^}/p;/^chain_gate()/,/^}/p;/^chain_gate_verdict()/,/^}/p;/^stack_key()/,/^}/p
-        /^chain_idle()/,/^}/p;/^stack_acquire_locks()/,/^}/p
-        /^stack_fork_child()/,/^}/p;/^stack_scan()/,/^}/p;/^scan_sync_candidates()/,/^}/p;/^sync_scan()/,/^}/p
-        /^targets()/,/^}/p;/^me()/p;/^repo()/p;/^repo_dir()/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
-        /^branch_head()/,/^}/p;/^sync_key()/,/^}/p;/^pr_behind_base()/,/^}/p;/^fetch_base()/,/^}/p
-        /^depf_match()/,/^}/p;/^unblock_pending()/,/^}/p;/^apply_unblock()/,/^}/p;/^scope_label()/,/^}/p
-        /^pr_info()/,/^}/p
-        /^map_init()/p;/^map_get()/,/^}/p;/^map_set()/p;/^map_del()/p;/^map_num()/p
-        /^with_map_lock()/,/^}/p;/^_map_jq()/,/^}/p;/^with_lock()/,/^}/p;/^notify()/,/^}/p;/^log()/,/^}/p
-        /^PR_AUTHOR_JQ=/,/^$/p' \
-  pr-agent >"$T/funcs.sh"
+printf '. %q\nsrc_load settings repo-context map pr-list main-sync stack watcher\n' "$PWD/tests/lib.sh" >"$T/funcs.sh"
 
 mkh() { # name -> harness state dir
   local sd="$T/$1"
@@ -93,7 +82,7 @@ runsync() { # statedir [extraenv...] -> run sync_scan ${SYNCMODE:-watch} with th
 
 echo "stack-watch: settings resolution"
 
-# extraction covers resolve_enum already (display-settings.sh); here assert the watch defaults end-to-end
+# display-settings.sh covers resolve_enum already; here assert the watch defaults end-to-end
 out="$(env -i PATH=/usr/bin:/bin HOME="$T" PR_AGENT_STATE_DIR="$T/cfgstate" PR_AGENT_UPDATE_CHECK=0 bash -c '
   mkdir -p "$PR_AGENT_STATE_DIR/repos/test__chain"
   sd="$PR_AGENT_STATE_DIR/repos/test__chain"
@@ -397,7 +386,7 @@ import json, subprocess
 d = {"prs":{"10":{"stack_blocked_key":"k","stack_key":"k"}}}
 json.dump(d, open("$SD5/map.json","w"))
 PY
-# the key won't match unless it is the real chain key — compute it through the extraction
+# the key won't match unless it is the real chain key — compute it through the sourced modules
 key="$(env -i PATH=/usr/bin:/bin STATE_DIR="$SD5" PRS_CACHE="$FIX" MAP_FILE="$SD5/map.json" PR_AUTHOR_FILTER=@me bash -c '. "'"$T"'/funcs.sh" 2>/dev/null; stack_key 10' 2>/dev/null || echo k)"
 python3 - <<PY
 import json

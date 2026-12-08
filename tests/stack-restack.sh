@@ -372,14 +372,11 @@ print(1 if any(k.startswith('stack_') for k in d) else 0)")"
 
 echo "stack-restack: atomic lease — a moved remote branch rejects the whole batch"
 
-# extraction: lift the engine functions for direct unit tests
-sed -n '/^restack_worktree()/,/^}/p;/^restack_cleanup()/,/^}/p;/^restack_plan()/,/^}/p
-        /^restack_merge_member()/,/^}/p;/^restack_rebase_chain()/,/^}/p;/^restack_merge_chain()/,/^}/p;/^restack_push()/,/^}/p
-        /^restack_repair_worktrees()/,/^}/p;/^worktree_holding()/,/^}/p
-        /^chain_rows()/,/^}/p;/^chain_inflight()/,/^}/p;/^chain_frozen()/,/^}/p;/^find_chains()/,/^}/p;/^chain_members()/,/^}/p;/^chain_member_rows()/,/^}/p
-        /^targets()/,/^}/p;/^me()/p;/^repo_dir()/p;/^default_base()/,/^}/p;/^base_sha()/,/^}/p
-        /^map_init()/p;/^map_get()/,/^}/p;/^PR_AUTHOR_JQ=/,/^$/p' \
-  pr-agent >"$T/funcs.sh"
+# modules: source the engine + its deps from src/ for direct unit tests. funcs.sh
+# is a src_load shim (tests/lib.sh); the probe helper below is appended after
+# src_load so sourcing can't redefine it, and run.sh sets STATE_DIR and the
+# 010-repo-state paths before sourcing
+printf '. %q\nsrc_load repo-context map pr-list worktree main-sync stack\n' "$PWD/tests/lib.sh" >"$T/funcs.sh"
 cat >>"$T/funcs.sh" <<'EOF'
 restack_cleanup_probe() { # wt -> clean wt with RST_WT published, print the post-cleanup global
   RST_WT="$1"
