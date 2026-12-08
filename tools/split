@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# tools/split — split a single-file pr-agent at its `# --- ` section banners
+# into src/NNN-name.sh, byte-exact: `./build` (cat src/*.sh) reproduces FILE.
+# Does the initial split and ports branches written against the single file.
+#
+# Usage:
+#   tools/split [--into-src] [FILE [OUT_DIR]]   # defaults: pr-agent, src (repo root)
+#
+# Default mode refuses to touch an existing OUT_DIR unless it already holds
+# exactly the files this split would write (idempotent re-run). --into-src
+# overwrites the generated files, lists the ones that changed, and warns
+# (never deletes) about extra NNN-*.sh files.
+
+set -euo pipefail
+
+die() { echo "split: $*" >&2; exit 1; }
+
+# temp dir lives in a global: the EXIT trap fires after locals unwind
+SPLIT_TMP=''
+# cleanup -> remove the staging dir an interrupted run left behind
+cleanup() { [ -z "$SPLIT_TMP" ] || rm -rf "$SPLIT_TMP"; }
+trap cleanup EXIT
+
+# banner_file BANNER_LINE -> src filename for a known section banner; rc 1 if unknown
+banner_file() {
+  case "$1" in
+    '# --- per-repo state '*)          echo 010-repo-state.sh ;;
+    '# --- settings:'*)                echo 020-settings.sh ;;
+    '# --- repo context '*)            echo 030-repo-context.sh ;;
+    '# --- map '*)                     echo 040-map.sh ;;
+    '# --- PR list '*)                 echo 050-pr-list.sh ;;
+    '# --- feedback collection '*)     echo 060-feedback.sh ;;
+    '# --- failed review runs '*)      echo 070-review-retry.sh ;;
+    '# --- formatting '*)              echo 080-formatting.sh ;;
+    '# --- worktree '*)                echo 090-worktree.sh ;;
+    '# --- main-sync '*)               echo 100-main-sync.sh ;;
+    '# --- stacked-pr chains '*)       echo 110-stack.sh ;;
+    '# --- agent '*)                   echo 120-agent.sh ;;
+    '# --- per-PR check '*)            echo 130-check.sh ;;
+    '# --- watcher '*)                 echo 140-watcher.sh ;;
+    '# --- reviewer-bot init '*)       echo 150-init.sh ;;
+    '# --- manual per-PR commands '*)  echo 160-commands.sh ;;
+    '# --- self-update '*)             echo 170-update.sh ;;
+    '# --- status rendering '*)        echo 180-status.sh ;;
+    '# --- dispatch '*)                echo 190-dispatch.sh ;;
+    *) return 1 ;;
+  esac
+}
+
+# abspath PATH -> PATH made absolute against the caller's $PWD
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *)  printf '%s\n' "$PWD/$1" ;;
+  esac
+}
+
+# split_into FILE DIR -> write FILE's regions into DIR (must exist, empty)
+split_into() {
+  local file="$1" dir="$2" banners line text name start prev_name prev_start seen=' '
+  banners="$(LC_ALL=C grep -n '^# --- ' "$file" || true)"
+  [ -n "$banners" ] || die "$file has no '# --- ' section banners"
+  prev_name='000-header.sh'; prev_start=1
+  while IFS= read -r line; do
+    start="${line%%:*}"; text="${line#*:}"
+    name="$(banner_file "$text")" || die "unknown banner at line $start: '$text' — add it to banner_file in tools/split"
+    case "$seen" in *" $name "*) die "duplicate banner at line $start: '$text' (maps to $name again)" ;; esac
+    seen="$seen$name "
+    [ "$start" -gt "$prev_start" ] || die "banner at line $start leaves an empty header region"
+    LC_ALL=C sed -n "${prev_start},$((start - 1))p" "$file" >"$dir/$prev_name"
+    prev_name="$name"; prev_start="$start"
+  done <<<"$banners"
+  # last region runs to EOF; tail keeps a missing final newline missing
+  LC_ALL=C tail -n +"$prev_start" "$file" >"$dir/$prev_name"
+}
+
+into_src=0
+pos=0
+file='' out=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --into-src) into_src=1 ;;
+    -h|--help)  sed -n '2,/^$/p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -*)         die "unknown option '$1' — usage: tools/split [--into-src] [FILE [OUT_DIR]]" ;;
+    *)
+      pos=$((pos + 1))
+      [ "$pos" -le 2 ] || die "usage: tools/split [--into-src] [FILE [OUT_DIR]]"
+      if [ "$pos" -eq 1 ]; then
+        file="$(abspath "$1")"
+      else
+        out="$(abspath "$1")"
+      fi
+      ;;
+  esac
+  shift
+done
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+[ -n "$file" ] || file="$PWD/pr-agent"
+[ -n "$out" ]  || out="$PWD/src"
+[ -f "$file" ] || die "no such file: $file"
+
+SPLIT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/split.XXXXXX")"
+split_into "$file" "$SPLIT_TMP"
+
+# extras: NNN-*.sh already in OUT_DIR that this split would not write
+extras=''
+if [ -d "$out" ]; then
+  for f in "$out"/[0-9][0-9][0-9]-*.sh; do
+    [ -f "$f" ] || continue
+    [ -f "$SPLIT_TMP/${f##*/}" ] || extras="$extras ${f##*/}"
+  done
+fi
+
+if [ "$into_src" = 0 ]; then
+  if [ -d "$out" ] && [ -n "$(ls -A "$out" 2>/dev/null || true)" ]; then
+    [ -z "$extras" ] || die "$out has files this split would not write:$extras — use --into-src to port"
+    for f in "$SPLIT_TMP"/*; do
+      cmp -s "$f" "$out/${f##*/}" 2>/dev/null \
+        || die "$out exists and ${f##*/} would change — use --into-src to overwrite"
+    done
+    echo "split: $out already matches $file"
+    exit 0
+  fi
+  mkdir -p "$out"
+  for f in "$SPLIT_TMP"/*; do cp "$f" "$out/${f##*/}"; done
+  echo "split: wrote $(ls "$SPLIT_TMP" | wc -l | tr -d ' ') files to $out"
+  exit 0
+fi
+
+mkdir -p "$out"
+changed=0
+for f in "$SPLIT_TMP"/*; do
+  if ! cmp -s "$f" "$out/${f##*/}" 2>/dev/null; then
+    cp "$f" "$out/${f##*/}"
+    echo "changed: ${out##*/}/${f##*/}"
+    changed=$((changed + 1))
+  fi
+done
+[ "$changed" -gt 0 ] || echo "split: no changes"
+for x in $extras; do
+  echo "split: warning: ${out##*/}/$x is not produced by this split (left in place)" >&2
+done

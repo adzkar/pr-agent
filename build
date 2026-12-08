@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# build — generate the single-file `pr-agent` from src/NNN-*.sh. pr-agent is
+# the shipped artifact (release asset, install copy, `pr-agent update`
+# download); src/*.sh is what humans and agents edit.
+#
+# Usage:
+#   ./build            # src/*.sh -> pr-agent (tmp + bash -n + mv, chmod 755)
+#   ./build --check    # rebuild to a temp file and cmp against pr-agent; rc 1 on drift
+#   ./build --where N  # map line N of pr-agent to src/<file>:<line>
+#
+# Concatenation order is LC_ALL=C sort order of src/[0-9][0-9][0-9]-*.sh.
+# Every non-last src file must end in a newline — cat would merge an
+# unterminated final line into the next file's banner.
+
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+die() { echo "build: $*" >&2; exit 1; }
+
+# temp paths live in globals: the EXIT trap fires after locals unwind
+BUILD_TMP=''
+CHECK_TMP=''
+# cleanup -> remove whichever temp file an interrupted run left behind
+cleanup() {
+  [ -z "$BUILD_TMP" ] || rm -f "$BUILD_TMP"
+  [ -z "$CHECK_TMP" ] || rm -f "$CHECK_TMP"
+}
+trap cleanup EXIT
+
+# file_ends_nl FILE -> rc 0 when FILE is empty or ends in a newline byte
+file_ends_nl() {
+  [ -s "$1" ] || return 0
+  [ "$(tail -c 1 "$1" | wc -l | tr -d ' ')" = "1" ]
+}
+
+# src_files -> sorted src/NNN-*.sh paths on stdout, one per line;
+# dies when the set is empty, two files share a numeric prefix, or a
+# non-last file lacks the newline that keeps its last line separate
+src_files() {
+  local list f prev='' p i last
+  local -a files=()
+  list="$(for f in src/[0-9][0-9][0-9]-*.sh; do
+            [ -f "$f" ] && printf '%s\n' "$f"
+          done | LC_ALL=C sort || true)"
+  [ -n "$list" ] || die "no src/[0-9][0-9][0-9]-*.sh files to build from"
+  while IFS= read -r f; do
+    files+=("$f")
+    p="${f#src/}"; p="${p%%-*}"
+    [ "$p" != "$prev" ] || die "duplicate prefix $p in src/ — give each file a unique NNN"
+    prev="$p"
+  done <<<"$list"
+  last=$((${#files[@]} - 1))
+  i=0
+  while [ "$i" -lt "$last" ]; do
+    file_ends_nl "${files[$i]}" \
+      || die "${files[$i]} lacks a trailing newline — non-last src files must end with one"
+    i=$((i + 1))
+  done
+  printf '%s\n' "$list"
+}
+
+# concat_to OUT -> cat every src file, in order, into OUT
+concat_to() {
+  local out="$1" list f
+  local -a files=()
+  list="$(src_files)" || exit 1
+  while IFS= read -r f; do files+=("$f"); done <<<"$list"
+  cat "${files[@]}" >"$out"
+}
+
+# do_build -> regenerate pr-agent atomically; a failed bash -n leaves it untouched
+do_build() {
+  BUILD_TMP="$(mktemp "./pr-agent.build.XXXXXX")"
+  concat_to "$BUILD_TMP"
+  bash -n "$BUILD_TMP" || die "generated script fails bash -n — pr-agent left unchanged (map lines with ./build --where N)"
+  chmod 755 "$BUILD_TMP"
+  mv -f "$BUILD_TMP" pr-agent
+  BUILD_TMP=''
+}
+
+# do_check -> rc 0 when pr-agent equals a fresh build of src/, else message + rc 1
+do_check() {
+  local list f newer=1
+  list="$(src_files)" || exit 1
+  CHECK_TMP="$(mktemp "${TMPDIR:-/tmp}/pr-agent-check.XXXXXX")"
+  concat_to "$CHECK_TMP"
+  if [ -f pr-agent ] && cmp -s "$CHECK_TMP" pr-agent; then
+    return 0
+  fi
+  echo "build: pr-agent is out of date with src/ — edit src/*.sh and run ./build (never edit pr-agent directly)" >&2
+  if [ -f pr-agent ]; then
+    while IFS= read -r f; do
+      [ pr-agent -nt "$f" ] || { newer=0; break; }
+    done <<<"$list"
+    [ "$newer" = 0 ] || echo "build: looks hand-edited — tools/split --into-src to recover the edit" >&2
+  fi
+  return 1
+}
+
+# do_where N -> print src/<file>:<line> for line N of the built pr-agent
+do_where() {
+  local n="$1" list f len acc=0
+  case "$n" in ''|*[!0-9]*) die "--where needs a line number, got '$n'" ;; esac
+  n=$((10#$n))
+  [ "$n" -ge 1 ] || die "--where needs a line number >= 1"
+  list="$(src_files)" || exit 1
+  while IFS= read -r f; do
+    len="$(LC_ALL=C awk 'END { print NR }' "$f")"
+    if [ "$n" -le $((acc + len)) ]; then
+      echo "$f:$((n - acc))"
+      return 0
+    fi
+    acc=$((acc + len))
+  done <<<"$list"
+  die "line $n is past the end of the build ($acc lines)"
+}
+
+case "${1:-}" in
+  '')       do_build ;;
+  --check)  [ $# -eq 1 ] || die "usage: ./build --check"; do_check ;;
+  --where)  [ $# -eq 2 ] || die "usage: ./build --where N"; do_where "$2" ;;
+  -h|--help) [ $# -eq 1 ] || die "usage: ./build [--check | --where N]"; sed -n '2,/^$/p' "${BASH_SOURCE[0]}" ;;
+  *)        die "unknown argument '$1' — usage: ./build [--check | --where N]" ;;
+esac
