@@ -18,7 +18,7 @@
 | `build` | Generator — concatenates `src/[0-9][0-9][0-9]-*.sh` (`LC_ALL=C` order) into `pr-agent` via tmp + `bash -n` + `mv`, rejecting a non-last source file without a trailing newline (it would merge into the next module); `--check` rebuilds to `$TMPDIR` and `cmp`s against `pr-agent`; `--where N` maps a built-file line to `src/<file>:<line>` |
 | `tools/split` | Inverse of `build` — slices a single-file `pr-agent` at its `# --- ` banners into byte-exact `src/NNN-name.sh` via a fixed banner→filename table (unknown/duplicate banners are errors); `--into-src` overwrites and lists changed files (porting mode) |
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |
-| `tests/` | `lib.sh` — `src_load MODULE…`: sources `src/NNN-<module>.sh` into a function-level harness (refuses `header`/`repo-state`/`dispatch`; refuses `status` until a scratch `STATE_DIR` is set); `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — module-sourcing harness for `maybe_update_check`/`pending_update_version` |
+| `tests/` | `lib.sh` — `src_load MODULE…`: sources `src/NNN-<module>.sh` into a function-level harness (refuses only `dispatch`; sourcing has no side effects, so path globals stay unset until `bootstrap` — a harness with a scratch `STATE_DIR` calls `state_paths`); `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — module-sourcing harness for `maybe_update_check`/`pending_update_version` |
 | `tests/build.sh` | `./build --check` on the checkout, then scratch-dir fixtures for `build` + `tools/split` — split∘build byte-identity on the real `pr-agent`, 20-region coverage, per-module `bash -n`, `--check` drift/hint/no-residue, failed-build safety, unknown/duplicate banners, split modes + cwd resolution, argument validation, `--where` including newline-less final lines, non-last newline enforcement, prefix ordering, non-UTF-8 byte preservation, `docs/ARCHITECTURE.md` code-map↔`src/` consistency, and the guard that no `tests/*.sh` sed/grep-extracts functions or globals from `pr-agent` (no gh) |
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle, non-PR GC validation, and manual run/tell live-vs-stale lock gates (local git only) |
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
@@ -26,6 +26,7 @@
 | `tests/stack-merge.sh` | Stubbed-`gh` fixtures for merge orchestration — retarget/head pinning, pinned-head auto-merge polling/fallback, capability/refusal parking and backoff, topology persistence + in-flight/`merge_refused` resumes including external completion, sequential style, cascade verification/strays, executor-lock coverage/contention |
 | `tests/stack-watch.sh` | Module-sourcing fixtures for watcher stack automation — opt-in resolution, scan gating, slot-before-lock ordering, serialized stale-lock recovery under racing breakers/externally held mutexes, ownership-checked releases, failed-adoption handoff rollback, live-lock/live-agent startup sweeps with `.stale.*` cleanup, empty-marker-tolerant sweep/`kill_agents` cleanup, aged marker-publish temp-residue cleanup, synchronous lock ownership/child cleanup, in-flight refork exclusion, prelocked membership drift, in-flight/parked chain main-sync exclusion and stale `sync_pending` cleanup |
 | `tests/devin-preflight.sh` | Scratch-state + stubbed-`gh`/`launchctl`/`nohup` fixtures for `need_devin` — unresolvable/builtin/directory deaths before any gh call or state write, ordering before validation, relative-path and relative-`PATH`-resolution canonicalization into the launchd plist |
+| `tests/bootstrap.sh` | Module-sourcing fixtures for `bootstrap`/`state_paths` — sourcing header/repo-state/watcher/status creates nothing and leaves every state global unset; `bootstrap` sets `STATE_ROOT` (HOME default + `PR_AGENT_STATE_DIR`), `REPO_SLUG`, `STATE_DIR` and every path global including `LAUNCHD_PLIST`/`STATUS_*`, creates the state subdirs, and migrates the legacy flat layout only then; `state_paths` touches nothing; `dispatch` stays refused (bash only) |
 | `tests/init-parser.sh` | Module-sourcing fixtures for `normalize_bots_input` — login grammar, numeric candidate selection, dedupe, `none` sentinel, comma/overflow/octal rejections (bash only) |
 | `tests/init-config.sh` | Module-sourcing fixtures for `save_config_value` — anchored single-key replacement, foreign/duplicate/legacy preservation, sourcing round-trip, misuse rejection, no unrelated pinning (bash only) |
 | `tests/model-init.sh` | Module-sourcing fixtures for model-pin init primitives — `normalize_model_input` grammar/`inherit` canonicalization, `del_config_value` targeted deletion, and `probe_model_candidate`'s bounded decision table/scratch cwd/temp reaping with stubbed `devin` (bash only) |
@@ -102,6 +103,7 @@ tests/stack-restack.sh                 # restack engine fixtures (scratch git re
 tests/stack-merge.sh                   # merge orchestration/resume/refusal/auto-merge fixtures (stubbed gh)
 tests/stack-watch.sh                   # watcher stack automation + chain-owned sync/lock fixtures
 tests/devin-preflight.sh               # need_devin fail-closed fixtures (stubbed gh/launchctl/nohup)
+tests/bootstrap.sh                     # bootstrap/state_paths: no source-time side effects (no gh)
 tests/init-parser.sh                   # reviewer-bot input parser fixtures (no gh)
 tests/init-config.sh                   # targeted config-writer fixtures (no gh)
 tests/model-init.sh                    # model init parser/deletion/probe fixtures (no gh)
@@ -149,8 +151,12 @@ the intent.
   modules (`src_load` from `tests/lib.sh`) do not inherit those shell options:
   a fixture that relies on `errexit`/`nounset` must opt in inside its `bash -c`
   child (for example, `set -euo pipefail` before `src_load`) or it cannot fail
-  on the regression it guards. Set inputs (`STATE_DIR`, `REPO_SLUG`, `HOME`)
-  before `src_load` and stubs/module-global overrides after it; never
+  on the regression it guards. Sourcing has no side effects — no module
+  touches the filesystem or expands `$HOME`/`$STATE_*`/`$REPO_SLUG` at the top
+  level; dispatch calls `bootstrap` (010) once before `load_settings`, and new
+  path globals belong in `state_paths`. A harness sets inputs (`STATE_DIR`,
+  `REPO_SLUG`, `HOME`), calls `state_paths` if it needs the derived paths, and
+  sets stubs/module-global overrides after `src_load`; never
   `sed`/`grep`-extract from `pr-agent` (`tests/build.sh` enforces this).
 - Write unit separators as the escape `$'\x1f'`; never embed a literal control
   byte in source. Do not substitute tab IFS — it collapses empty fields.

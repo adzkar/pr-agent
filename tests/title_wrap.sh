@@ -8,9 +8,9 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# funcs.sh -> 180-status.sh sourced from src/ (tests/lib.sh src_load); the
-# module derives STATUS_* paths from STATE_DIR at source time, so a scratch one
-# is exported first (nothing here writes state)
+# funcs.sh -> 180-status.sh sourced from src/ (tests/lib.sh src_load); a
+# scratch STATE_DIR is exported so nothing can reach real state (nothing here
+# writes state)
 export STATE_DIR="$T/state"
 printf '. %q\nsrc_load status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 

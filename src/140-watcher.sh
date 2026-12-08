@@ -98,8 +98,7 @@ watch_loop() {
   done
 }
 
-LAUNCHD_LABEL="dev.pr-agent.$REPO_SLUG"
-LAUNCHD_PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+# LAUNCHD_LABEL / LAUNCHD_PLIST are set by state_paths (010) during bootstrap.
 
 install_launchd() {
   mkdir -p "$(dirname "$LAUNCHD_PLIST")"

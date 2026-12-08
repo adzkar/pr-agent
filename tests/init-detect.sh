@@ -11,8 +11,8 @@ trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # funcs.sh -> detect_reviewer_bots (150-init.sh) + run_bounded/worker_*
-# (180-status.sh), sourced from src/ (tests/lib.sh src_load); STATE_DIR first —
-# 180-status.sh derives STATUS_* paths from it at source time (nothing here writes it)
+# (180-status.sh), sourced from src/ (tests/lib.sh src_load); a scratch
+# STATE_DIR keeps any stray state read off real state (nothing here writes it)
 export STATE_DIR="$T/state"
 printf '. %q\nsrc_load init status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 

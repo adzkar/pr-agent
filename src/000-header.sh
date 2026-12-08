@@ -148,10 +148,10 @@ set -euo pipefail
 
 VERSION="1.0.1"   # release identity — bumped by ./release, shown by 'pr-agent version'
 UPDATE_REPO="adzkar/pr-agent"   # upstream home of this script — where 'update' pulls releases from
-STATE_ROOT="${PR_AGENT_STATE_DIR:-$HOME/.local/state/pr-agent}"
 DEVIN_BIN="${DEVIN_BIN:-devin}"
+# SELF stays top-level: BASH_SOURCE[0] names a different frame inside a function.
+# STATE_ROOT and every other $HOME-derived global is set by bootstrap (010).
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-mkdir -p "$STATE_ROOT/repos"
 
 die() { echo "pr-agent: $*" >&2; exit 1; }
 
