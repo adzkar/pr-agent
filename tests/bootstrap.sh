@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Fixtures for bootstrap()/state_paths() in src/010-repo-state.sh — sourcing
-# header + repo-state (+ watcher/status, whose path globals state_paths owns)
-# must touch nothing; only bootstrap creates state dirs, migrates the legacy
-# flat layout, and sets STATE_ROOT/REPO_SLUG/STATE_DIR + every path global.
-# Scratch HOME/state root under env -i, non-git cwd, no gh (bash only).
+# every non-dispatch module must touch nothing; only bootstrap creates state
+# dirs, migrates the legacy flat layout, and sets STATE_ROOT/REPO_SLUG/STATE_DIR
+# + every path global. Scratch HOME/state root/TMPDIR under env -i, non-git cwd,
+# no gh (bash only).
 set -euo pipefail
 
 T="$(mktemp -d)"
@@ -16,28 +16,40 @@ ok()  { pass=$((pass+1)); echo "ok   $1"; }
 bad() { fail=$((fail+1)); echo "FAIL $1 — $2"; }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "want [$2] got [$3]"; fi; }
 
-# probe ENV... -- SCRIPT -> stdout of SCRIPT run after src_load in a clean env
-# from a non-git cwd; SCRIPT sees helper `show NAME...` printing NAME=value|<unset>
+# probe ENV... -- SCRIPT -> stdout of SCRIPT run after loading every non-dispatch
+# src module in a clean env from a non-git cwd; SCRIPT sees helper `show NAME...`
+# printing NAME=value|<unset>
 probe() {
   local -a envs=()
   while [ "$1" != -- ]; do envs+=("$1"); shift; done; shift
-  ( cd "$T/cwd" && env -i PATH=/usr/bin:/bin "${envs[@]}" bash -c '
+  ( cd "$T/cwd" && env -i PATH=/usr/bin:/bin TMPDIR="$T/tmp" "${envs[@]}" bash -c '
       set -euo pipefail
-      . "$1"; src_load header repo-state watcher status
+      . "$1"
+      _boot_mods=()
+      for _boot_f in "$SRC_LIB_DIR"/[0-9][0-9][0-9]-*.sh; do
+        _boot_base=${_boot_f##*/}; _boot_base=${_boot_base%.sh}
+        _boot_mod=${_boot_base#???-}
+        [ "$_boot_mod" = dispatch ] || _boot_mods+=("$_boot_mod")
+      done
+      [ "${#_boot_mods[@]}" -gt 0 ] || { echo "probe: no src modules found" >&2; exit 2; }
+      src_load "${_boot_mods[@]}"
+      unset _boot_f _boot_base _boot_mod _boot_mods
       show() { local n; for n in "$@"; do if [ -n "${!n+x}" ]; then echo "$n=${!n}"; else echo "$n=<unset>"; fi; done; }
       eval "$2"' _ "$LIB" "$1" )
 }
 count() { find "$1" -mindepth 1 2>/dev/null | wc -l | tr -d ' '; }
 val() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
 
-mkdir -p "$T/cwd"
+mkdir -p "$T/cwd" "$T/tmp"
 GLOBALS='STATE_ROOT REPO_SLUG STATE_DIR PID_FILE MAP_FILE LOG_FILE PRS_CACHE PRS_EXTRA PRS_LOCK LAUNCHD_LABEL LAUNCHD_PLIST STATUS_PENDING STATUS_PENDING_TS STATUS_MODELS'
 
-echo "== sourcing has no side effects =="
+echo "== sourcing every non-dispatch module has no side effects =="
 
 H="$T/home1"; mkdir -p "$H"
 out="$(probe HOME="$H" -- "show $GLOBALS")"
-check "scratch HOME untouched after src_load" 0 "$(count "$H")"
+check "scratch HOME untouched after src_load"   0 "$(count "$H")"
+check "scratch cwd untouched after src_load"    0 "$(count "$T/cwd")"
+check "scratch TMPDIR untouched after src_load" 0 "$(count "$T/tmp")"
 for g in $GLOBALS; do check "$g unset after src_load" "<unset>" "$(val "$out" "$g")"; done
 
 echo "== bootstrap: default STATE_ROOT under HOME, PR_AGENT_REPO slug =="
