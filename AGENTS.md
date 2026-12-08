@@ -94,7 +94,7 @@ release through the new status. Minimum checks:
 ./build --check                        # pr-agent is byte-identical to a fresh build of src/
 bash -n pr-agent                       # syntax
 bash -n release                        # syntax
-shellcheck pr-agent release 2>/dev/null || true # lint if available
+shellcheck src/*.sh release 2>/dev/null || true # lint if available (replaces build --where for lint output)
 tests/build.sh                         # split/build round trip + --check/--where fixtures (no gh)
 tests/smoke.sh                         # worktree-blocked lifecycle in a scratch repo (no gh)
 tests/stack-detect.sh                  # stacked-chain detection/gate/containment/report fixtures (stubbed gh)
@@ -173,8 +173,10 @@ the intent.
   edit `pr-agent` directly — `./build --check` (and `release`, and CI) fail
   on any drift. If you did edit it, `tools/split --into-src` ports the edit
   back over `src/` (and lists the files it changed). Line numbers from
-  `bash -n pr-agent`/`shellcheck pr-agent` are built-file lines: map them
-  with `./build --where N`.
+  `bash -n pr-agent` lines are built-file lines: map them with
+  `./build --where N`. Shellcheck reports `src/<file>:<line>` directly
+  (`shellcheck src/*.sh`, configured by the repo-root `.shellcheckrc`), so
+  lint output needs no mapping.
 - **Resolve `pr-agent` conflicts in `src/` only.** On a merge/rebase
   conflict, resolve the `src/` files, then `./build && git add pr-agent`.
   Never hand-merge `pr-agent`: every `src/` conflict shows up again in the
