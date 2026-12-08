@@ -156,9 +156,11 @@ The build is `cat` in a bash 3.2 / BSD-userland script.
   it and `src/` disagree.
 - `git log --follow` does not trace a split file. Use
   `git blame -C -C src/110-stack.sh` to follow lines back across the split.
-- Rollback is one revert: delete `src/`, `build`, `tools/split`, and
-  `.gitattributes`, and drop the `src/` handling from `release`. The committed
-  `pr-agent` stays valid throughout.
+- Rollback is one revert of the source-split migration as a whole: delete
+  `src/`, `build`, `tools/split`, `tests/build.sh`, `.gitattributes`, and
+  `.github/workflows/build-check.yml`; drop the `src/` handling from `release`;
+  and back out the module-sourcing harness migration (`tests/lib.sh` plus the
+  `src_load` callers). The committed `pr-agent` stays valid throughout.
 
 ### Porting in-flight branches
 
