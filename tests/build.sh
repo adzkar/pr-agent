@@ -32,6 +32,10 @@ scratch() {
 # residue DIR -> names of build/check temp files left in DIR (empty = clean)
 residue() { ls -A "$1" | grep -E '^pr-agent[.-](build|check)\.' || true; }
 
+echo "== committed pr-agent matches src/ =="
+out="$(cd "$REPO" && ./build --check 2>&1)" && ok "./build --check passes on the checkout" \
+  || bad "./build --check passes on the checkout" "$out"
+
 echo "== round trip on the real script =="
 R="$(scratch real)"
 (cd "$R" && tools/split >/dev/null && ./build)

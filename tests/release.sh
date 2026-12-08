@@ -72,14 +72,18 @@ eq()   { [ "$2" = "$3" ] && ok "$1" || bad "$1" "got '$2' want '$3'"; }
 yes()  { [ -e "$2" ] && ok "$1" || bad "$1" "missing $2"; }
 ver()  { sed -nE 's/^VERSION="(.*)".*/\1/p' pr-agent; }
 
-# new_repo NAME VERSION -> repo+remote+gh state, cds into repo
+# new_repo NAME VERSION -> repo+remote+gh state, cds into repo; the stub
+# VERSION line lives in src/000-header.sh and pr-agent is built from it
 new_repo() {
   mkdir -p "$T/state-$1"; export GH_STUB_STATE="$T/state-$1"
   git init --bare -q "$T/$1.git"
   git init -q "$T/$1"
   ( cd "$T/$1"
     git checkout -qb main
-    printf '#!/usr/bin/env bash\nVERSION="%s" # release identity\n' "$2" > pr-agent
+    mkdir src
+    printf '#!/usr/bin/env bash\nVERSION="%s" # release identity\n' "$2" > src/000-header.sh
+    cp "$REPO/build" build; chmod +x build
+    ./build
     cp "$REPO/release" release; chmod +x release
     git add -A; git commit -qm init
     git remote add origin "$T/$1.git"
@@ -94,7 +98,9 @@ try_release() {
   printf -v "$__var" '%s' "$out"
 }
 
-bump() { sed -i '' -E "s/^VERSION=\"[0-9.]+\"/VERSION=\"$1\"/" pr-agent; }
+# bump VERSION -> rewrite VERSION in src/000-header.sh and rebuild pr-agent (unstaged)
+bump() { sed -i '' -E "s/^VERSION=\"[0-9.]+\"/VERSION=\"$1\"/" src/000-header.sh; ./build; }
+sver() { sed -nE 's/^VERSION="(.*)".*/\1/p' src/000-header.sh; }   # src-side VERSION
 
 # --- update scenarios (stub: releases carry downloadable files under <tag>.files/) ---
 
@@ -122,6 +128,10 @@ new_repo r1 0.1.0
 try_release o
 eq "rc 0" "$RC" 0; has "output" "$o" 'released v0.1.1 (was 0.1.0)'
 eq "VERSION bumped" "$(ver)" 0.1.1
+eq "src VERSION bumped" "$(sver)" 0.1.1
+eq "release commit touches exactly src header + artifact" \
+  "$(git show --name-only --format= HEAD | sort | tr '\n' ' ')" "pr-agent src/000-header.sh "
+eq "tree clean after release" "$(git status --porcelain)" ""
 yes "release created" "$GH_STUB_STATE/v0.1.1"
 eq "assets uploaded" "$(cat "$GH_STUB_STATE/v0.1.1.assets" | tr '\n' ' ')" "pr-agent pr-agent.sha256 "
 eq "tag pushed" "$(git -C "$T/r1.git" tag)" v0.1.1
@@ -162,7 +172,7 @@ yes "release created" "$GH_STUB_STATE/v0.1.1"
 
 echo "== S7: resume with unpushed release commit + tag =="
 new_repo r7 0.1.0
-bump 0.1.9; git add pr-agent; git commit -qm 'chore: release v0.1.9'; git tag v0.1.9
+bump 0.1.9; git add src/000-header.sh pr-agent; git commit -qm 'chore: release v0.1.9'; git tag v0.1.9
 try_release o 0.1.9
 eq "rc 0" "$RC" 0
 eq "commit pushed" "$(git -C "$T/r7.git" rev-parse main)" "$(git rev-parse HEAD)"
@@ -177,7 +187,7 @@ has "differs" "$o" 'local main differs'
 
 echo "== S9: resume when commit exists but tag does not =="
 new_repo r9 0.1.0
-bump 0.3.0; git add pr-agent; git commit -qm 'chore: release v0.3.0'
+bump 0.3.0; git add src/000-header.sh pr-agent; git commit -qm 'chore: release v0.3.0'
 try_release o 0.3.0
 eq "rc 0" "$RC" 0
 eq "tag created+pushed" "$(git -C "$T/r9.git" tag)" v0.3.0
@@ -191,7 +201,7 @@ has "tag exists" "$o" 'tag v9.9.9 already exists'
 
 echo "== S11: stale tag re-anchored at HEAD =="
 new_repo r11 0.1.0
-bump 0.5.0; git add pr-agent; git commit -qm 'chore: release v0.5.0'
+bump 0.5.0; git add src/000-header.sh pr-agent; git commit -qm 'chore: release v0.5.0'
 git tag v0.5.0 'HEAD~1'   # tag stranded on the pre-bump commit (as after rebase)
 try_release o 0.5.0
 eq "rc 0" "$RC" 0; has "re-anchored" "$o" 're-anchored stale tag v0.5.0'
@@ -201,7 +211,7 @@ yes "release created" "$GH_STUB_STATE/v0.5.0"
 
 echo "== S12: unreleased release commit at HEAD blocks leapfrog =="
 new_repo r12 0.1.0
-bump 0.6.0; git add pr-agent; git commit -qm 'chore: release v0.6.0'
+bump 0.6.0; git add src/000-header.sh pr-agent; git commit -qm 'chore: release v0.6.0'
 try_release o            # unpushed variant
 has "unpushed die" "$o" 'v0.6.0 is committed but its release is unfinished — finish it first: ./release 0.6.0'
 git push -q origin main  # pushed variant — same die
@@ -246,7 +256,7 @@ eq "assets complete" "$(tr '\n' ' ' <"$GH_STUB_STATE/v0.1.1.assets")" "pr-agent 
 
 echo "== S17: unfinished tag still blocks when HEAD has moved on =="
 new_repo r17 0.1.0
-bump 0.7.0; git add pr-agent; git commit -qm 'chore: release v0.7.0'
+bump 0.7.0; git add src/000-header.sh pr-agent; git commit -qm 'chore: release v0.7.0'
 git tag v0.7.0; git push -q origin main 'refs/tags/v0.7.0:refs/tags/v0.7.0'
 touch "$GH_STUB_STATE/v0.7.0"          # partial release: exists, no assets file
 git commit -q --allow-empty -m docs; git push -q origin main   # HEAD moved on
@@ -472,6 +482,42 @@ eq "rollback rc" "$RC" 0
 eq "old VERSION installed" "$(uver "$T/upd/pr-agent")" "0.1.0"
 v="$(PR_AGENT_STATE_DIR="$T/upstate" "$T/upd/pr-agent" version 2>/dev/null || true)"
 eq "rolled-back binary runs" "pr-agent 0.1.0" "$v"
+
+echo "== S36: drift between src/ and pr-agent dies before any commit or tag =="
+# drift_case LABEL REPO -> assert ./release died on drift with repo, remote and gh untouched
+drift_case() {
+  local head
+  head="$(git rev-parse HEAD)"
+  try_release o
+  eq "$1: rc!=0" "$([ $RC -ne 0 ] && echo y)" y
+  has "$1: drift msg" "$o" "pr-agent is out of date with src/ — run ./build and commit"
+  eq "$1: no new commit" "$(git rev-parse HEAD)" "$head"
+  eq "$1: no local tag" "$(git tag)" ""
+  eq "$1: no remote tag" "$(git -C "$T/$2.git" tag)" ""
+  eq "$1: no gh release" "$(ls "$GH_STUB_STATE")" ""
+  eq "$1: tree untouched" "$(git status --porcelain)" ""
+}
+new_repo r36 0.1.0
+printf '# hand edit\n' >>pr-agent
+git commit -qam 'hand-edit the artifact'; git push -q origin main
+drift_case "hand-edited pr-agent" r36
+new_repo r36b 0.1.0
+sed -i '' -E 's/^VERSION="[0-9.]+"/VERSION="0.4.0"/' src/000-header.sh
+git commit -qam 'unbuilt src change'; git push -q origin main
+drift_case "unbuilt src/000-header.sh" r36b
+eq "unbuilt src: artifact VERSION unchanged" "$(ver)" 0.1.0
+
+echo "== S37: a checkout without src/ or build is refused =="
+new_repo r37 0.1.0
+git rm -q build; git commit -qm 'drop build'; git push -q origin main
+try_release o
+has "missing build" "$o" "build not found or not executable"
+eq "no tag without build" "$(git tag)" ""
+new_repo r37b 0.1.0
+git rm -qr src; git commit -qm 'drop src'; git push -q origin main
+try_release o
+has "missing src header" "$o" "src/000-header.sh not found"
+eq "no tag without src" "$(git tag)" ""
 
 echo
 echo "$pass passed, $fail failed"

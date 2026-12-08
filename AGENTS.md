@@ -1,7 +1,7 @@
 # pr-agent — agent rules
 
-> Read this before editing. The whole tool is **one file**: `pr-agent`
-> (~5900 lines of bash). The canonical docs are `README.md` (usage) and
+> Read this before editing. The tool ships as one generated file, `pr-agent`,
+> built from `src/*.sh` by `./build`. Edit `src/`, never `pr-agent`. The canonical docs are `README.md` (usage) and
 > `docs/ARCHITECTURE.md` (code map + flows) — read the architecture doc
 > before touching anything past line 100.
 
@@ -9,7 +9,8 @@
 
 | Path | What it is |
 | --- | --- |
-| `pr-agent` | The entire tool — a self-contained bash script, no build step |
+| `pr-agent` | **Generated** — the shipped single-file tool (`cat src/*.sh`); committed, never edited by hand |
+| `src/` | The tool's source: one `NNN-name.sh` per section (`000-header.sh` … `190-dispatch.sh`), concatenated in `LC_ALL=C` order by `./build` |
 | `README.md` | User docs: install, commands, dashboard, config |
 | `docs/ARCHITECTURE.md` | Code structure map, state files, execution flows |
 | `docs/RELEASING.md` | Step-by-step release guide for maintainers |
@@ -18,7 +19,7 @@
 | `tools/split` | Inverse of `build` — slices a single-file `pr-agent` at its `# --- ` banners into byte-exact `src/NNN-name.sh` via a fixed banner→filename table (unknown/duplicate banners are errors); `--into-src` overwrites and lists changed files (porting mode) |
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |
 | `tests/` | `release.sh` — scratch-repo + stubbed-`gh` harness for `release` and `update` (incl. failed/truncated downloads, failed stage cleanup, stale staged files, and rollback); `update-check.sh` — extracted-function harness for `maybe_update_check`/`pending_update_version` |
-| `tests/build.sh` | Scratch-dir fixtures for `build` + `tools/split` — split∘build byte-identity on the real `pr-agent`, 20-region coverage, per-module `bash -n`, `--check` drift/hint/no-residue, failed-build safety, unknown/duplicate banners, split modes + cwd resolution, `--where`, prefix ordering, non-UTF-8 byte preservation (no gh) |
+| `tests/build.sh` | `./build --check` on the checkout, then scratch-dir fixtures for `build` + `tools/split` — split∘build byte-identity on the real `pr-agent`, 20-region coverage, per-module `bash -n`, `--check` drift/hint/no-residue, failed-build safety, unknown/duplicate banners, split modes + cwd resolution, `--where`, prefix ordering, non-UTF-8 byte preservation (no gh) |
 | `tests/smoke.sh` | Scratch-repo smoke for the worktree-blocked lifecycle, non-PR GC validation, and manual run/tell live-vs-stale lock gates (local git only) |
 | `tests/stack-detect.sh` | Fixture caches + scratch git repos + stubbed-`gh` golden runs for `pr-agent stack` — chain shapes (forks, duplicate heads, orphaned/cross-repo segments, default-base cycles and component isolation), gate precedence including multi-paused input, containment freshness/deleted refs, chain keys, unknown chain ids, and report-only state purity |
 | `tests/stack-restack.sh` | Scratch-repo + bare-remote fixtures for the restack engine — rebase cascade, merge-carrying member preservation, conflict fallback/halt, atomic leases, worktree repair, backoff/deferral, lock-contention reporting, and signal-interruption cleanup (python3 for the process-group interrupt fixture) |
@@ -51,7 +52,7 @@ The script is installed at `/usr/local/bin/pr-agent`. Edit the repo copy, then
 install:
 
 ```sh
-install -m 755 pr-agent /usr/local/bin/pr-agent
+./build && install -m 755 pr-agent /usr/local/bin/pr-agent
 ```
 
 `/usr/local/bin/pr-agent` is a copy, not a symlink — **never edit it in place**,
@@ -90,6 +91,7 @@ fallbacks;
 release through the new status. Minimum checks:
 
 ```sh
+./build --check                        # pr-agent is byte-identical to a fresh build of src/
 bash -n pr-agent                       # syntax
 bash -n release                        # syntax
 shellcheck pr-agent release 2>/dev/null || true # lint if available
@@ -127,6 +129,11 @@ pr-agent config                        #   effective settings
 pr-agent peek N / pr-agent logs N      #   per-PR inspection
 ```
 
+Optional local guard (documented, not installed): a `.git/hooks/pre-commit`
+containing `./build --check` refuses commits whose `pr-agent` drifted from
+`src/`. CI (`.github/workflows/build-check.yml`) runs the same check on every
+pull request and push to `main`.
+
 Commands with side effects — `on`, `off`, `run`, `tell`, `retry`, `sync --apply`,
 `gc`, `update` — spawn agent sessions, post PR comments, delete worktrees, or
 overwrite the installed script. Don't run them as a smoke test unless that's
@@ -147,7 +154,9 @@ the intent.
   byte in source. Do not substitute tab IFS — it collapses empty fields.
 - Functions are small and carry a one-line `# args -> result` contract comment.
   Section banners look like `# --- name --------`; keep new code inside the
-  right banner (see the code map in `docs/ARCHITECTURE.md`).
+  right `src/` file (see the code map in `docs/ARCHITECTURE.md`). A new
+  section means a new `src/NNN-name.sh` and a new entry in `tools/split`'s
+  banner table.
 - `local` every variable inside functions. Globals are `UPPER_SNAKE`, locals
   `lower_snake`.
 - Colors only via the `C_*` vars from `setup_colors`; log via `log()`, fatal
@@ -158,10 +167,17 @@ the intent.
 
 ## Traps that have bitten before
 
-- **`docs/ARCHITECTURE.md` line ranges drift the moment `pr-agent` changes.**
-  Refresh the code-map ranges after editing the script (`grep -n '^# --- ' pr-agent`) —
-  each section ends one line before the next banner, and even a one-line insertion
-  shifts every later section.
+- **`pr-agent` is a generated file.** Edit `src/*.sh`, then `./build`; never
+  edit `pr-agent` directly — `./build --check` (and `release`, and CI) fail
+  on any drift. If you did edit it, `tools/split --into-src` ports the edit
+  back over `src/` (and lists the files it changed). Line numbers from
+  `bash -n pr-agent`/`shellcheck pr-agent` are built-file lines: map them
+  with `./build --where N`.
+- **Resolve `pr-agent` conflicts in `src/` only.** On a merge/rebase
+  conflict, resolve the `src/` files, then `./build && git add pr-agent`.
+  Never hand-merge `pr-agent`: every `src/` conflict shows up again in the
+  concatenated file, so a hand-resolved `pr-agent` can silently disagree
+  with `src/`.
 - **`watch_loop` re-`cd`s every cycle, on purpose.** The `cd "$(repo_dir)"`
   at loop entry covers a deleted *launch* dir; repeating it at the top of
   `while` covers `repo_dir` itself being deleted mid-run — forked jobs in

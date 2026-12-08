@@ -143,6 +143,7 @@
 #   # persist per-repo (watcher must be off: pr-agent off first):
 #   PR_AGENT_TABLE_ROWS=10 pr-agent on
 
+# GENERATED from src/ by ./build — edit src/*.sh, never this file.
 set -euo pipefail
 
 VERSION="1.0.1"   # release identity — bumped by ./release, shown by 'pr-agent version'
