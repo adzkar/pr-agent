@@ -192,6 +192,20 @@ N="$(scratch nonl "$T/fx/nonl")"
 (cd "$N" && tools/split >/dev/null && ./build)
 cmp -s "$T/fx/nonl" "$N/pr-agent" && ok "missing final newline is preserved" \
   || bad "missing final newline is preserved" "$(cmp "$T/fx/nonl" "$N/pr-agent" 2>&1 || true)"
+eq "newline-less final line maps through --where" \
+  "$(cd "$N" && ./build --where 4)" "src/190-dispatch.sh:2"
+M="$(scratch midnonl)"
+mkdir "$M/src"
+printf '#!/usr/bin/env bash\n# h' >"$M/src/000-header.sh"
+printf '# --- dispatch ---\necho tail\n' >"$M/src/010-dispatch.sh"
+rc=0; out="$(cd "$M" && ./build 2>&1)" || rc=$?
+eq "build rejects a non-last src file without a trailing newline" "$rc" "1"
+case "$out" in *"src/000-header.sh lacks a trailing newline"*)
+  ok "newline rejection names the offending src file" ;;
+  *) bad "newline rejection names the offending src file" "$out" ;;
+esac
+cmp -s "$REPO/pr-agent" "$M/pr-agent" && ok "newline rejection leaves pr-agent unchanged" \
+  || bad "newline rejection leaves pr-agent unchanged" "pr-agent changed"
 
 echo
 echo "build: $pass passed, $fail failed"
