@@ -154,6 +154,28 @@ mkdir -p "$S/sub"
 (cd "$S/sub" && ../tools/split ../pr-agent out >/dev/null)
 eq "explicit FILE/OUT_DIR resolve against the caller's cwd" \
   "$(ls "$S/sub/out" 2>/dev/null | wc -l | tr -d ' ')" "20"
+out="$(cd "$S/sub" && ../tools/split ../pr-agent --into-src 2>&1)"
+case "$out" in *"split: no changes"*) ok "--into-src after FILE is still parsed as a flag" ;;
+  *) bad "--into-src after FILE is still parsed as a flag" "$out" ;; esac
+(cd "$S/sub" && ../tools/split ../pr-agent lateout --into-src >/dev/null)
+eq "--into-src after FILE/OUT_DIR is still parsed as a flag" \
+  "$(ls "$S/sub/lateout" 2>/dev/null | wc -l | tr -d ' ')" "20"
+[ ! -e "$S/sub/--into-src" ] && ok "late --into-src creates no literal option directory" \
+  || bad "late --into-src creates no literal option directory" "sub/--into-src exists"
+
+echo "== argument validation =="
+rc=0; out="$(cd "$S/sub" && ../tools/split ../pr-agent one two 2>&1)" || rc=$?
+eq "split rejects a third positional argument" "$rc" "1"
+case "$out" in *"usage: tools/split"*) ok "split positional rejection prints its usage" ;;
+  *) bad "split positional rejection prints its usage" "$out" ;; esac
+rc=0; out="$(cd "$R" && ./build --check extra 2>&1)" || rc=$?
+eq "--check rejects an extra argument" "$rc" "1"
+case "$out" in *"usage: ./build --check"*) ok "--check rejection prints its usage" ;;
+  *) bad "--check rejection prints its usage" "$out" ;; esac
+rc=0; out="$(cd "$R" && ./build --where 1 extra 2>&1)" || rc=$?
+eq "--where rejects an extra argument" "$rc" "1"
+case "$out" in *"usage: ./build --where N"*) ok "--where rejection prints its usage" ;;
+  *) bad "--where rejection prints its usage" "$out" ;; esac
 
 echo "== --where =="
 eq "line 1 maps to the header" "$(cd "$R" && ./build --where 1)" "src/000-header.sh:1"

@@ -117,8 +117,8 @@ do_where() {
 
 case "${1:-}" in
   '')       do_build ;;
-  --check)  do_check ;;
-  --where)  [ $# -ge 2 ] || die "usage: ./build --where N"; do_where "$2" ;;
-  -h|--help) sed -n '2,/^$/p' "${BASH_SOURCE[0]}" ;;
+  --check)  [ $# -eq 1 ] || die "usage: ./build --check"; do_check ;;
+  --where)  [ $# -eq 2 ] || die "usage: ./build --where N"; do_where "$2" ;;
+  -h|--help) [ $# -eq 1 ] || die "usage: ./build [--check | --where N]"; sed -n '2,/^$/p' "${BASH_SOURCE[0]}" ;;
   *)        die "unknown argument '$1' — usage: ./build [--check | --where N]" ;;
 esac
