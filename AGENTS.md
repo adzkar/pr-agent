@@ -14,7 +14,7 @@
 | `README.md` | User docs: install, commands, dashboard, config |
 | `docs/ARCHITECTURE.md` | Code structure map, state files, execution flows |
 | `docs/RELEASING.md` | Step-by-step release guide for maintainers |
-| `docs/adr/` | Architecture Decision Records (`0001-reviewer-bot-init.md`, `0002-stacked-pr-merge.md`, `0003-model-pin.md`) |
+| `docs/adr/` | Architecture Decision Records (`0001-reviewer-bot-init.md`, `0002-stacked-pr-merge.md`, `0003-model-pin.md`, `0004-source-split.md`) |
 | `build` | Generator — concatenates `src/[0-9][0-9][0-9]-*.sh` (`LC_ALL=C` order) into `pr-agent` via tmp + `bash -n` + `mv`; `--check` rebuilds to `$TMPDIR` and `cmp`s against `pr-agent`; `--where N` maps a built-file line to `src/<file>:<line>` |
 | `tools/split` | Inverse of `build` — slices a single-file `pr-agent` at its `# --- ` banners into byte-exact `src/NNN-name.sh` via a fixed banner→filename table (unknown/duplicate banners are errors); `--into-src` overwrites and lists changed files (porting mode) |
 | `release` | Maintainer script — cuts versioned GitHub releases (`./release [patch|minor|major|X.Y.Z]`) |

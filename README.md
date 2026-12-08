@@ -371,9 +371,13 @@ PR_AGENT_TABLE_ROWS=10 pr-agent on
   plus stale state for numbers that turn out not to be PRs. Run it periodically
   to reclaim disk.
 
-## Hacking on pr-agent
+## Contributing
 
-The whole tool is one bash script — see [AGENTS.md](AGENTS.md) for
+Edit `src/*.sh`, run `./build`, then run the test list in
+[AGENTS.md](AGENTS.md). `pr-agent` is generated from `src/` and committed, so
+commit both and never edit it directly.
+
+The tool ships as one bash script — see [AGENTS.md](AGENTS.md) for
 edit/verify/install rules and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for
 the code map and execution flows. Maintainers cut releases with
 `./release [patch|minor|major|X.Y.Z]`, which bumps `VERSION`, tags `vX.Y.Z`,

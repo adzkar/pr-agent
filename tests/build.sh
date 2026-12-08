@@ -197,6 +197,17 @@ N="$(scratch nonl "$T/fx/nonl")"
 cmp -s "$T/fx/nonl" "$N/pr-agent" && ok "missing final newline is preserved" \
   || bad "missing final newline is preserved" "$(cmp "$T/fx/nonl" "$N/pr-agent" 2>&1 || true)"
 
+# --- ARCHITECTURE.md code map vs src/ ----------------------------------------
+echo "== code map =="
+# one File cell per table row, duplicates kept: every src file exactly once, and
+# no row without an existing file
+mapped="$(LC_ALL=C awk -F'|' '
+  /^## / { in_map = ($0 == "## Code map") }
+  in_map && /^\|/ && ++row > 2 { gsub(/[ `]/, "", $3); print $3 }
+' "$REPO/docs/ARCHITECTURE.md" | LC_ALL=C sort)"
+actual="$(cd "$REPO" && printf '%s\n' src/*.sh | LC_ALL=C sort)"
+eq "code map File column matches src/*.sh one-for-one" "$mapped" "$actual"
+
 echo
 echo "build: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
