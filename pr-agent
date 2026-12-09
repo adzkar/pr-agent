@@ -148,10 +148,10 @@ set -euo pipefail
 
 VERSION="1.0.1"   # release identity — bumped by ./release, shown by 'pr-agent version'
 UPDATE_REPO="adzkar/pr-agent"   # upstream home of this script — where 'update' pulls releases from
-STATE_ROOT="${PR_AGENT_STATE_DIR:-$HOME/.local/state/pr-agent}"
 DEVIN_BIN="${DEVIN_BIN:-devin}"
+# SELF stays top-level: BASH_SOURCE[0] names a different frame inside a function.
+# STATE_ROOT and every other $HOME-derived global is set by bootstrap (010).
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-mkdir -p "$STATE_ROOT/repos"
 
 die() { echo "pr-agent: $*" >&2; exit 1; }
 
@@ -176,7 +176,6 @@ migrate_legacy_state() { # move the pre-per-repo flat layout into repos/<slug>
   rm -f "$STATE_ROOT/pid" "$STATE_ROOT/cycle_active"
   [ -f "$STATE_ROOT/current" ] || echo "$slug" >"$STATE_ROOT/current"
 }
-migrate_legacy_state
 
 resolve_repo_slug() {
   local name
@@ -185,15 +184,31 @@ resolve_repo_slug() {
   cat "$STATE_ROOT/current" 2>/dev/null || echo "_none"
 }
 
-REPO_SLUG="$(resolve_repo_slug)"
-STATE_DIR="$STATE_ROOT/repos/$REPO_SLUG"
-PID_FILE="$STATE_DIR/pid"
-MAP_FILE="$STATE_DIR/map.json"
-LOG_FILE="$STATE_DIR/watch.log"
-PRS_CACHE="$STATE_DIR/prs.jsonl"
-PRS_EXTRA="$STATE_DIR/prs_extra.jsonl"
-PRS_LOCK="$STATE_DIR/prs.lock"
-mkdir -p "$STATE_DIR"/{locks,running,seen,feedback,logs}
+state_paths() { # STATE_DIR, REPO_SLUG, HOME -> path globals (assignments only; touches no files)
+  PID_FILE="$STATE_DIR/pid"
+  MAP_FILE="$STATE_DIR/map.json"
+  LOG_FILE="$STATE_DIR/watch.log"
+  PRS_CACHE="$STATE_DIR/prs.jsonl"
+  PRS_EXTRA="$STATE_DIR/prs_extra.jsonl"
+  PRS_LOCK="$STATE_DIR/prs.lock"
+  LAUNCHD_LABEL="dev.pr-agent.$REPO_SLUG"   # watcher (140)
+  LAUNCHD_PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+  STATUS_PENDING="$STATE_DIR/status_pending"   # status (180)
+  STATUS_PENDING_TS="$STATE_DIR/status_pending.ts"   # epoch of the last fully-recounted rebuild
+  STATUS_MODELS="$STATE_DIR/status_models"
+}
+
+# Sourcing the modules has no filesystem or $HOME/$STATE_* side effect: dispatch
+# calls bootstrap once, before load_settings, so tests can src_load 000/010.
+bootstrap() { # env + cwd -> STATE_ROOT, REPO_SLUG, STATE_DIR + state_paths globals; creates the state dirs
+  STATE_ROOT="${PR_AGENT_STATE_DIR:-$HOME/.local/state/pr-agent}"
+  mkdir -p "$STATE_ROOT/repos"
+  migrate_legacy_state
+  REPO_SLUG="$(resolve_repo_slug)"
+  STATE_DIR="$STATE_ROOT/repos/$REPO_SLUG"
+  state_paths
+  mkdir -p "$STATE_DIR"/{locks,running,seen,feedback,logs}
+}
 
 # --- settings: env > saved per-repo config > default; provenance tracked -------
 
@@ -3134,8 +3149,7 @@ watch_loop() {
   done
 }
 
-LAUNCHD_LABEL="dev.pr-agent.$REPO_SLUG"
-LAUNCHD_PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+# LAUNCHD_LABEL / LAUNCHD_PLIST are set by state_paths (010) during bootstrap.
 
 install_launchd() {
   mkdir -p "$(dirname "$LAUNCHD_PLIST")"
@@ -4164,9 +4178,7 @@ fmt_ago() { # seconds -> 45s / 3m12s / 1h05m
   if [ "$s" -lt 60 ]; then echo "${s}s"; elif [ "$s" -lt 3600 ]; then echo "$((s/60))m$((s%60))s"; else echo "$((s/3600))h$(((s%3600)/60))m"; fi
 }
 
-STATUS_PENDING="$STATE_DIR/status_pending"
-STATUS_PENDING_TS="$STATE_DIR/status_pending.ts"   # epoch of the last fully-recounted rebuild
-STATUS_MODELS="$STATE_DIR/status_models"
+# STATUS_PENDING / STATUS_PENDING_TS / STATUS_MODELS are set by state_paths (010) during bootstrap.
 SESSIONS_DB_OK=''   # sessions-index probe verdict, cached per process: '' unprobed, 0 usable, 1 not
 COL_W=() COLS='' NEXT_POLL='' CELL_T='' CELL_C=''
 WRAP_LINES=() WRAP_FULL=0 WRAP_W=()
@@ -5911,8 +5923,9 @@ usage() { sed -n '2,/^$/p' "$SELF" | sed -e '/^set /d' -e 's/^# \{0,1\}//'; exit
 
 # OMZ-style release check: refresh the record in the background; the notice lands on a
 # later run. Internal/machine-readable commands skip it; the watcher logs it instead.
-# Settings resolve here, after every module is parsed, so src/020-settings.sh has no
-# source-time side effect and tests can source it (tests/lib.sh src_load).
+# State bootstrap and settings resolve here, after every module is parsed, so no
+# module has a source-time side effect and tests can source them (tests/lib.sh src_load).
+bootstrap
 load_settings
 maybe_update_check
 case "${1:-}" in

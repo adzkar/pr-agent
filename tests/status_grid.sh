@@ -12,8 +12,8 @@ trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export NO_COLOR=1
 
-# cell_ops comes from 180-status.sh, sourced from src/; STATE_DIR first — the
-# module derives STATUS_* paths from it at source time (nothing here writes it)
+# cell_ops comes from 180-status.sh, sourced from src/; a scratch STATE_DIR
+# keeps any stray state read off real state (nothing here writes it)
 STATE_DIR="$T/state"
 . "$REPO/tests/lib.sh"
 src_load status

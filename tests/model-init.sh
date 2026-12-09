@@ -12,9 +12,9 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # funcs.sh -> the init primitives (150-init.sh), canonicalize_devin
 # (140-watcher.sh) and the run_bounded/worker_* helpers (180-status.sh), sourced
-# from src/ (tests/lib.sh src_load). 180-status.sh derives STATUS_* paths from
-# STATE_DIR at source time, so a scratch default is exported first; run-del
-# sets its own per-fixture STATE_DIR before sourcing.
+# from src/ (tests/lib.sh src_load). A scratch STATE_DIR default is exported
+# so nothing can reach real state; run-del sets its own per-fixture STATE_DIR
+# before sourcing.
 export STATE_DIR="$T/state"
 printf '. %q\nsrc_load watcher init status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 

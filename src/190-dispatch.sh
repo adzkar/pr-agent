@@ -2,8 +2,9 @@
 
 # OMZ-style release check: refresh the record in the background; the notice lands on a
 # later run. Internal/machine-readable commands skip it; the watcher logs it instead.
-# Settings resolve here, after every module is parsed, so src/020-settings.sh has no
-# source-time side effect and tests can source it (tests/lib.sh src_load).
+# State bootstrap and settings resolve here, after every module is parsed, so no
+# module has a source-time side effect and tests can source them (tests/lib.sh src_load).
+bootstrap
 load_settings
 maybe_update_check
 case "${1:-}" in

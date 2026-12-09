@@ -5,9 +5,7 @@ fmt_ago() { # seconds -> 45s / 3m12s / 1h05m
   if [ "$s" -lt 60 ]; then echo "${s}s"; elif [ "$s" -lt 3600 ]; then echo "$((s/60))m$((s%60))s"; else echo "$((s/3600))h$(((s%3600)/60))m"; fi
 }
 
-STATUS_PENDING="$STATE_DIR/status_pending"
-STATUS_PENDING_TS="$STATE_DIR/status_pending.ts"   # epoch of the last fully-recounted rebuild
-STATUS_MODELS="$STATE_DIR/status_models"
+# STATUS_PENDING / STATUS_PENDING_TS / STATUS_MODELS are set by state_paths (010) during bootstrap.
 SESSIONS_DB_OK=''   # sessions-index probe verdict, cached per process: '' unprobed, 0 usable, 1 not
 COL_W=() COLS='' NEXT_POLL='' CELL_T='' CELL_C=''
 WRAP_LINES=() WRAP_FULL=0 WRAP_W=()

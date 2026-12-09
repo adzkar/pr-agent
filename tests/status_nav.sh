@@ -11,10 +11,10 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# funcs.sh -> 180-status.sh sourced from src/ (tests/lib.sh src_load). The
-# module derives STATUS_* paths from STATE_DIR at source time (scratch default
-# exported first — nothing here writes it) and resets its KEY*/WATCH_RESIZE/ST_*
-# globals, so every runner sources it *before* seeding those.
+# funcs.sh -> 180-status.sh sourced from src/ (tests/lib.sh src_load). A
+# scratch STATE_DIR is exported (nothing here writes it); the module resets its
+# KEY*/WATCH_RESIZE/ST_* globals, so every runner sources it *before* seeding
+# those.
 export STATE_DIR="$T/state"
 printf '. %q\nsrc_load status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
