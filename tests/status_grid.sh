@@ -12,11 +12,11 @@ trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export NO_COLOR=1
 
-# cell_ops comes from 180-status.sh, sourced from src/; a scratch STATE_DIR
+# cell_ops comes from 180-status-cells.sh, sourced from src/; a scratch STATE_DIR
 # keeps any stray state read off real state (nothing here writes it)
 STATE_DIR="$T/state"
 . "$REPO/tests/lib.sh"
-src_load status
+src_load status-cells
 
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "ok   $1"; }

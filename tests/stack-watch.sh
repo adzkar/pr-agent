@@ -25,7 +25,7 @@ trap 'rm -rf "$T"' EXIT
 # `env -i` (before sourcing) and defines its stubs after the source line — sourcing
 # redefines every function and resets module globals (RST_*, RUN_LOCK_*, LAUNCHD_*).
 
-printf '. %q\nsrc_load settings repo-context map pr-list main-sync stack watcher\n' "$PWD/tests/lib.sh" >"$T/funcs.sh"
+printf '. %q\nsrc_load settings repo-context map pr-list main-sync stack-detect stack-restack stack-merge stack-watch watcher\n' "$PWD/tests/lib.sh" >"$T/funcs.sh"
 
 mkh() { # name -> harness state dir
   local sd="$T/$1"

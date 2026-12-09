@@ -34,14 +34,20 @@ banner_file() {
     '# --- formatting '*)              echo 080-formatting.sh ;;
     '# --- worktree '*)                echo 090-worktree.sh ;;
     '# --- main-sync '*)               echo 100-main-sync.sh ;;
-    '# --- stacked-pr chains '*)       echo 110-stack.sh ;;
+    '# --- stacked-pr chains '*)       echo 110-stack-detect.sh ;;
+    '# --- stack restack engine '*)    echo 112-stack-restack.sh ;;
+    '# --- stack merge orchestration '*) echo 114-stack-merge.sh ;;
+    '# --- stack watch automation '*)  echo 116-stack-watch.sh ;;
     '# --- agent '*)                   echo 120-agent.sh ;;
     '# --- per-PR check '*)            echo 130-check.sh ;;
     '# --- watcher '*)                 echo 140-watcher.sh ;;
     '# --- reviewer-bot init '*)       echo 150-init.sh ;;
     '# --- manual per-PR commands '*)  echo 160-commands.sh ;;
     '# --- self-update '*)             echo 170-update.sh ;;
-    '# --- status rendering '*)        echo 180-status.sh ;;
+    '# --- status rendering '*)        echo 180-status-cells.sh ;;
+    '# --- status gather '*)           echo 182-status-gather.sh ;;
+    '# --- status layout '*)           echo 184-status-layout.sh ;;
+    '# --- status watch loop '*)       echo 186-status-watch.sh ;;
     '# --- dispatch '*)                echo 190-dispatch.sh ;;
     *) return 1 ;;
   esac

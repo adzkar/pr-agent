@@ -3,7 +3,7 @@
 #
 #   . "$REPO/tests/lib.sh"
 #   STATE_DIR="$scratch"      # inputs first
-#   src_load settings status  # sources src/020-settings.sh + src/180-status.sh
+#   src_load settings status-cells  # sources src/020-settings.sh + src/180-status-cells.sh
 #   gh() { …; }               # stubs/overrides last: sourcing redefines them
 #
 # Sourcing has no side effects: path globals (MAP_FILE, LAUNCHD_PLIST, STATUS_*…)

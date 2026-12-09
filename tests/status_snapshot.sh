@@ -157,13 +157,13 @@ check "models_ts numeric"              "true" "$(jq -r '.models_ts | type == "nu
 LIB="$PWD/tests/lib.sh"
 run_skeleton() { # model [sandbox ci conflicts main-sync] -> loading snapshot JSON
   # inputs (STATE_DIR, settings) before src_load; path overrides + stubs after —
-  # sourcing 180-status.sh redefines its functions and resets module globals
+  # sourcing the status modules redefines its functions and resets module globals
   ( MODEL="$1" STATE_DIR="$D"
     AUTHOR_FILTER='' EBOTS='' SANDBOX="${2:-0}" CI_TRIGGER="${3:-0}" CONFLICT_TRIGGER="${4:-0}" MAIN_SYNC="${5:-0}"
     INTERVAL=120 PERM_MODE=dangerous CONCURRENCY=2 MAX_ROUNDS=10 MAX_FAILS=3 RETRY_MAX=3
     TABLE_ROWS=0 ACTIVITY_LINES=6 TITLE_W=0 TITLE_LINES=3
     . "$LIB"
-    src_load status
+    src_load status-cells status-gather status-layout status-watch
     PID_FILE="$D/pid" LAUNCHD_PLIST="$D/no-plist"
     is_running() { return 1; }
     scope_label() { printf '%s\n' 'open PRs by @me'; }

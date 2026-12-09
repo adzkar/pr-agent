@@ -54,10 +54,10 @@ export PR_AGENT_MODEL_TIMEOUT=60   # these fixtures test correctness, not the re
 
 echo "status_model: JSONC normalization is string- and path-safe"
 
-# jsonc LIB -> the JSONC strippers, sourced from src/180-status.sh in the
+# jsonc LIB -> the JSONC strippers, sourced from src/182-status-gather.sh in the
 # caller's (already cd'd) subshell; scratch STATE_DIR so nothing can reach
 # real state
-jsonc() { STATE_DIR="$G/jsonc-state"; . "$1"; src_load status; }
+jsonc() { STATE_DIR="$G/jsonc-state"; . "$1"; src_load status-gather; }
 LIB="$PWD/tests/lib.sh"
 printf '%s\n' '{"agent":{"model":"dash-config",},}' >"$G/-jsonc-dash"
 JSONC_DASH="$(cd "$G" && jsonc "$LIB" && jsonc_strip_comments -jsonc-dash | jsonc_strip_trailing_commas | jq -r '.agent.model' || true)"

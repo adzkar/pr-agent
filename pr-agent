@@ -1507,6 +1507,7 @@ chain_gate_verdict() { # gate-output member -> the member's verdict field from c
   printf '%s\n' "$1" | awk -v us="$us" -v id="$2" '{ split($0, f, us); if (f[1] == id) print f[2] }'
 }
 
+# --- stack restack engine ---------------------------------------------------------
 RST_WT='' RST_LOCKS=() RST_STACK_LOCK=''   # live scratch worktree + owned member/chain lock records — globals because EXIT traps can't see locals
 
 restack_release_locks() { # -> release every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
@@ -2000,6 +2001,7 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
   return 0
 }
 
+# --- stack merge orchestration ----------------------------------------------------
 repo_merge_caps() { # [refresh] -> "allow_merge_commit allow_auto_merge" from one gh api call, cached in $STATE_DIR/merge_caps (1h TTL; re-probed on demand)
   local f="$STATE_DIR/merge_caps"
   if [ "${1:-}" != "refresh" ] && [ -f "$f" ] && [ $(( $(date +%s) - $(stat -f %m "$f") )) -lt 3600 ]; then
@@ -2614,6 +2616,7 @@ stack_merge_run() { # chain-id mode(manual|watch) -> hold the chain executor loc
   return "$rc"
 }
 
+# --- stack watch automation -------------------------------------------------------
 chain_idle() { # members... -> 0 when no member has a live running/ marker or a live locks/<pr> owner (D6)
   local m
   for m in "$@"; do
@@ -4457,6 +4460,7 @@ draw_span() { # text style span curw -> one row: blank PR cell + a single cell s
   printf '%s\n' "${C_DIM}│${C_RESET} $(padw '' "${COL_W[0]}" 0) ${C_DIM}│${C_RESET} $2$(padw "$1" "$3" "$4")$C_RESET ${C_DIM}│${C_RESET}"
 }
 
+# --- status gather ----------------------------------------------------------------
 status_prs() { # -> PR numbers shown in status, most recent activity first: watch targets ∪ agent history
   local want map f; local -a files=()
   want="$( { targets | tr ' ' '\n'; jq -r '.prs | keys[]' "$MAP_FILE" 2>/dev/null || true; } \
@@ -5031,6 +5035,7 @@ status_skeleton() { # -> the "loading" snapshot: live watcher/cfg reads, empty
       prs: [], activity: []}'
 }
 
+# --- status layout ----------------------------------------------------------------
 review_cell() { # reviewDecision isDraft -> sets CELL_T / CELL_C
   if [ "$2" = "true" ]; then CELL_T="draft"; CELL_C="$C_DIM"; return; fi
   case "$1" in
@@ -5554,6 +5559,7 @@ status_layout() { # snapshot-file cols [term-rows [watch-every [meta-out [hoff [
   return 0
 }
 
+# --- status watch loop ------------------------------------------------------------
 status_interactive() { # -> 0 when -w can drive the keyboard viewport: usable
                        # input + output TTYs and the terminal controls it needs
   [ -t 0 ] && [ -t 1 ] || return 1

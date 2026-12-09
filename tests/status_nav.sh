@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fixtures for the status -w navigation internals (src/180-status.sh) — the key
+# Fixtures for the status -w navigation internals (src/18x-status-*.sh) — the key
 # decoder (status_key/keybuf_drain), offset math (key_nav), the scroll
 # re-anchoring helpers (status_anchor/anchor_update), and _layout's viewport
 # geometry (voff/vreg/max_voff/max_hoff). No GitHub, no terminal: decoder
@@ -11,12 +11,12 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# funcs.sh -> 180-status.sh sourced from src/ (tests/lib.sh src_load). A
+# funcs.sh -> the status modules sourced from src/ (tests/lib.sh src_load). A
 # scratch STATE_DIR is exported (nothing here writes it); the module resets its
 # KEY*/WATCH_RESIZE/ST_* globals, so every runner sources it *before* seeding
 # those.
 export STATE_DIR="$T/state"
-printf '. %q\nsrc_load status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
+printf '. %q\nsrc_load status-cells status-gather status-layout status-watch\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "ok   $1"; }
