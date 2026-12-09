@@ -146,7 +146,7 @@
 # GENERATED from src/ by ./build — edit src/*.sh, never this file.
 set -euo pipefail
 
-VERSION="1.0.1"   # release identity — bumped by ./release, shown by 'pr-agent version'
+VERSION="1.0.2"   # release identity — bumped by ./release, shown by 'pr-agent version'
 UPDATE_REPO="adzkar/pr-agent"   # upstream home of this script — where 'update' pulls releases from
 DEVIN_BIN="${DEVIN_BIN:-devin}"
 # SELF stays top-level: BASH_SOURCE[0] names a different frame inside a function.
