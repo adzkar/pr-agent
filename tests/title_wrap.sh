@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fixtures for wrap() in ./pr-agent — the word-wrap behind the status TITLE
-# column's multi-line cells. Sources 180-status.sh; no GitHub, no terminal.
+# column's multi-line cells. Sources 180-status-cells.sh; no GitHub, no terminal.
 # Run from anywhere: tests/title_wrap.sh
 set -euo pipefail
 
@@ -8,11 +8,11 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# funcs.sh -> 180-status.sh sourced from src/ (tests/lib.sh src_load); a
+# funcs.sh -> 180-status-cells.sh sourced from src/ (tests/lib.sh src_load); a
 # scratch STATE_DIR is exported so nothing can reach real state (nothing here
 # writes state)
 export STATE_DIR="$T/state"
-printf '. %q\nsrc_load status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
+printf '. %q\nsrc_load status-cells\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 # run.sh TEXT W MAX -> source funcs, wrap at one logical cell width, print
 # "FULL=<uncapped lines>" then WRAP_LINES with per-line cell widths as [w]

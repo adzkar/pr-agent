@@ -46,7 +46,7 @@ out="$(cd "$R" && tools/split 2>&1)" && ok "default re-run on an identical src/ 
   || bad "default re-run on an identical src/ is a no-op" "$out"
 
 echo "== region coverage =="
-eq "exactly 20 src files" "$(ls "$R"/src/[0-9][0-9][0-9]-*.sh | wc -l | tr -d ' ')" "20"
+eq "exactly 26 src files" "$(ls "$R"/src/[0-9][0-9][0-9]-*.sh | wc -l | tr -d ' ')" "26"
 eq "line counts sum to pr-agent's" \
   "$(cat "$R"/src/*.sh | wc -l | tr -d ' ')" "$(wc -l <"$REPO/pr-agent" | tr -d ' ')"
 nobanner=''
@@ -58,7 +58,7 @@ eq "every non-header file starts at its banner" "$nobanner" ""
 head -1 "$R/src/000-header.sh" | grep -q '^#!' && ok "000-header.sh starts with the shebang" \
   || bad "000-header.sh starts with the shebang" "$(head -1 "$R/src/000-header.sh")"
 eq "src file names follow the D4 table" "$(cd "$R/src" && ls | tr '\n' ' ')" \
-  "000-header.sh 010-repo-state.sh 020-settings.sh 030-repo-context.sh 040-map.sh 050-pr-list.sh 060-feedback.sh 070-review-retry.sh 080-formatting.sh 090-worktree.sh 100-main-sync.sh 110-stack.sh 120-agent.sh 130-check.sh 140-watcher.sh 150-init.sh 160-commands.sh 170-update.sh 180-status.sh 190-dispatch.sh "
+  "000-header.sh 010-repo-state.sh 020-settings.sh 030-repo-context.sh 040-map.sh 050-pr-list.sh 060-feedback.sh 070-review-retry.sh 080-formatting.sh 090-worktree.sh 100-main-sync.sh 110-stack-detect.sh 112-stack-restack.sh 114-stack-merge.sh 116-stack-watch.sh 120-agent.sh 130-check.sh 140-watcher.sh 150-init.sh 160-commands.sh 170-update.sh 180-status-cells.sh 182-status-gather.sh 184-status-layout.sh 186-status-watch.sh 190-dispatch.sh "
 
 echo "== each module parses alone =="
 unparsed=''
@@ -157,13 +157,13 @@ mkdir -p "$S/sub"
   || bad "split from a subdirectory never creates a stray src/" "sub/src exists"
 (cd "$S/sub" && ../tools/split ../pr-agent out >/dev/null)
 eq "explicit FILE/OUT_DIR resolve against the caller's cwd" \
-  "$(ls "$S/sub/out" 2>/dev/null | wc -l | tr -d ' ')" "20"
+  "$(ls "$S/sub/out" 2>/dev/null | wc -l | tr -d ' ')" "26"
 out="$(cd "$S/sub" && ../tools/split ../pr-agent --into-src 2>&1)"
 case "$out" in *"split: no changes"*) ok "--into-src after FILE is still parsed as a flag" ;;
   *) bad "--into-src after FILE is still parsed as a flag" "$out" ;; esac
 (cd "$S/sub" && ../tools/split ../pr-agent lateout --into-src >/dev/null)
 eq "--into-src after FILE/OUT_DIR is still parsed as a flag" \
-  "$(ls "$S/sub/lateout" 2>/dev/null | wc -l | tr -d ' ')" "20"
+  "$(ls "$S/sub/lateout" 2>/dev/null | wc -l | tr -d ' ')" "26"
 [ ! -e "$S/sub/--into-src" ] && ok "late --into-src creates no literal option directory" \
   || bad "late --into-src creates no literal option directory" "sub/--into-src exists"
 
@@ -184,7 +184,7 @@ case "$out" in *"usage: ./build --where N"*) ok "--where rejection prints its us
 echo "== --where =="
 eq "line 1 maps to the header" "$(cd "$R" && ./build --where 1)" "src/000-header.sh:1"
 stack_line="$(grep -n '^# --- stacked-pr chains' "$REPO/pr-agent" | cut -d: -f1)"
-eq "stack banner maps to 110-stack.sh:1" "$(cd "$R" && ./build --where "$stack_line")" "src/110-stack.sh:1"
+eq "stack banner maps to 110-stack-detect.sh:1" "$(cd "$R" && ./build --where "$stack_line")" "src/110-stack-detect.sh:1"
 eq "last line maps to the end of 190-dispatch.sh" \
   "$(cd "$R" && ./build --where "$(wc -l <"$REPO/pr-agent" | tr -d ' ')")" \
   "src/190-dispatch.sh:$(wc -l <"$R/src/190-dispatch.sh" | tr -d ' ')"
@@ -210,7 +210,7 @@ LC_ALL=C grep -q "^# --- worktree $(printf '\377')" "$T/fx/bytes" && ok "byte fi
   || bad "byte fixture carries a non-UTF-8 banner line" "awk did not inject"
 B="$(scratch bytes "$T/fx/bytes")"
 (cd "$B" && LC_ALL=en_US.UTF-8 tools/split >/dev/null && LC_ALL=en_US.UTF-8 ./build)
-eq "byte fixture still splits into 20 files" "$(ls "$B"/src/*.sh | wc -l | tr -d ' ')" "20"
+eq "byte fixture still splits into 26 files" "$(ls "$B"/src/*.sh | wc -l | tr -d ' ')" "26"
 cmp -s "$T/fx/bytes" "$B/pr-agent" && ok "non-UTF-8 byte survives split + build under en_US.UTF-8" \
   || bad "non-UTF-8 byte survives split + build under en_US.UTF-8" "$(cmp "$T/fx/bytes" "$B/pr-agent" 2>&1 || true)"
 printf '#!/usr/bin/env bash\n# h\n# --- dispatch ---\necho tail' >"$T/fx/nonl"

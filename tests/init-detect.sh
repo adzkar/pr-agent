@@ -11,10 +11,10 @@ trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # funcs.sh -> detect_reviewer_bots (150-init.sh) + run_bounded/worker_*
-# (180-status.sh), sourced from src/ (tests/lib.sh src_load); a scratch
+# (182-status-gather.sh), sourced from src/ (tests/lib.sh src_load); a scratch
 # STATE_DIR keeps any stray state read off real state (nothing here writes it)
 export STATE_DIR="$T/state"
-printf '. %q\nsrc_load init status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
+printf '. %q\nsrc_load init status-cells status-gather\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 # stub gh — emits $GH_STUB_PAYLOAD for api graphql; 'fail' mode exits nonzero, 'hang' mode sleeps past the bound
 G="$T/bin"; mkdir -p "$G"

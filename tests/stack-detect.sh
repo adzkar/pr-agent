@@ -22,7 +22,7 @@ us=$'\x1f'
 # --- modules: the detection functions + the deps they call, sourced from src/ ------
 # funcs.sh is a src_load shim (tests/lib.sh); runners set STATE_DIR and the
 # 010-repo-state paths before sourcing it and define test doubles after
-printf '. %q\nsrc_load repo-context map pr-list main-sync stack\n' "$PWD/tests/lib.sh" >"$T/funcs.sh"
+printf '. %q\nsrc_load repo-context map pr-list main-sync stack-detect stack-watch\n' "$PWD/tests/lib.sh" >"$T/funcs.sh"
 for f in chain_rows chain_frozen find_chains chain_members chain_gate chain_containment stack_key; do
   check "src defines $f" "function" "$(bash -c '. "$1"; type -t "$2"' _ "$T/funcs.sh" "$f")"
 done

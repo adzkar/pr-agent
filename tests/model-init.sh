@@ -11,12 +11,12 @@ trap 'rm -rf "$T"' EXIT
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # funcs.sh -> the init primitives (150-init.sh), canonicalize_devin
-# (140-watcher.sh) and the run_bounded/worker_* helpers (180-status.sh), sourced
+# (140-watcher.sh) and the run_bounded/worker_* helpers (182-status-gather.sh), sourced
 # from src/ (tests/lib.sh src_load). A scratch STATE_DIR default is exported
 # so nothing can reach real state; run-del sets its own per-fixture STATE_DIR
 # before sourcing.
 export STATE_DIR="$T/state"
-printf '. %q\nsrc_load watcher init status\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
+printf '. %q\nsrc_load watcher init status-cells status-gather\n' "$REPO/tests/lib.sh" >"$T/funcs.sh"
 
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "ok   $1"; }

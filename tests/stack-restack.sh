@@ -376,7 +376,7 @@ echo "stack-restack: atomic lease — a moved remote branch rejects the whole ba
 # is a src_load shim (tests/lib.sh); the probe helper below is appended after
 # src_load so sourcing can't redefine it, and run.sh sets STATE_DIR and the
 # 010-repo-state paths before sourcing
-printf '. %q\nsrc_load repo-context map pr-list worktree main-sync stack\n' "$PWD/tests/lib.sh" >"$T/funcs.sh"
+printf '. %q\nsrc_load repo-context map pr-list worktree main-sync stack-detect stack-restack\n' "$PWD/tests/lib.sh" >"$T/funcs.sh"
 cat >>"$T/funcs.sh" <<'EOF'
 restack_cleanup_probe() { # wt -> clean wt with RST_WT published, print the post-cleanup global
   RST_WT="$1"
