@@ -137,19 +137,31 @@ Configuration:
 
 | Key | Values | Meaning |
 | --- | --- | --- |
-| `PR_AGENT_STACK_MERGE` | `off` (default) / `auto` | `auto` lets the watcher execute fully-ready chains and advance in-flight ones every poll cycle — off means no watcher automation (manual `--apply` still executes chains end-to-end, and chain-owned members stay excluded from main-sync either way; see the caveats). |
+| `PR_AGENT_STACK_MERGE` | `on` (default) / `auto` / `off` | `on` lets the watcher restack fully-ready chains that fell out of date — it never retargets or merges a PR, and leaves in-flight and parked merges alone. `auto` restacks *and* merges: it executes fully-ready chains end-to-end and advances in-flight ones every poll cycle. `off` means no watcher automation. An unrecognized value falls back to the default (`on`) and is reported by `pr-agent config`. Manual `--apply` executes chains end-to-end, merge included, under every value, and chain-owned members stay excluded from main-sync either way; see the caveats. |
 | `PR_AGENT_STACK_STYLE` | `tip` (default) / `sequential` | `tip` retargets just the tip PR and lets GitHub's cascade absorb the chain. `sequential` retargets and merges members bottom-up; on repos with "require branches to be up-to-date" protection, sequential halts after the first merge (each merge advances the base, making the next member out-of-date) — tip style doesn't hit this. |
 
 Caveats worth knowing:
 
+- **The default force-pushes approved stacks.** With `PR_AGENT_STACK_MERGE=on` the watcher
+  rewrites a chain's branches (one atomic `--force-with-lease` push) once every member is open,
+  approved, not a draft, not paused and in the watch scope, the bottom PR isn't conflicting, and
+  the chain is behind the default base or its own parents. Local copies of those branches then
+  need a reset or rebase, and repos that dismiss stale approvals lose them on each restack — if
+  the default branch moves often this repeats: approve, restack, dismissed, approve again. Set
+  `PR_AGENT_STACK_MERGE=off` and restart the watcher to turn it off. Standalone PRs are never
+  restacked.
+- **Switching `auto` → `on` doesn't cancel a merge already under way.** The watcher stops
+  advancing it, but auto-merge already armed on GitHub still fires; disarm it there, then finish
+  the chain with `--apply` or release it with `pr-agent reset <bottom-pr>`.
 - **Approval dismissal is a hard halt.** If a review is dismissed or a member turns conflicting
   after the restack lands, the merge refuses to proceed — re-approve and re-run; the idempotent
   restack skip means the re-run goes straight to merge.
 - **CODEOWNERS/expanded-diff:** retargeting expands the tip's diff to the whole stack, which can
   revoke mergeability under strict CODEOWNERS rules. The halt output names the exact unwind
   command (`gh pr edit <tip> --base <original-base>`).
-- **Backoff:** a chain whose restack fails repeatedly blocks on its chain key and needs a manual
-  `--apply` once fixed. Merge refusals use the same `MAX_FAILS` budget: pending checks, unknown
+- **Backoff:** a chain whose restack conflicts, or fails repeatedly, blocks on its chain key. The
+  watcher tries again once a member branch or the default base changes (a persisting conflict is
+  then commented again); a manual `--apply` retries immediately, and also merges. Merge refusals use the same `MAX_FAILS` budget: pending checks, unknown
   post-retarget mergeability, and an armed auto-merge don't consume it, but a permanent
   protection/head-pin refusal leaves the chain in `merge_refused` and automation parked until a
   manual `--apply` — no silent retry spin.
@@ -167,7 +179,8 @@ Caveats worth knowing:
   `sync_pending` dashboard marker. Resume the chain with
   `pr-agent stack --apply`; if the state is stranded (interrupted run you don't intend to
   finish), `pr-agent reset <bottom-pr>` clears it and sync coverage resumes. If you never run
-  the stack commands, no such state exists and sync behavior is unchanged.
+  the stack commands or `auto`, no such state exists. In `on` mode, members being restacked in a
+  poll also sit out that poll's sync.
 
 ## The dashboard
 
@@ -326,6 +339,7 @@ watcher's inherited `DEVIN_MODEL`.
 | `PR_AGENT_BOT_STATUS_RE` | `\b(underway\|already running\|queued)\b` | jq regex (case-insensitive, unanchored); top-level comments from `[bot]`/`BOTS` authors that are just status narration, not findings — reviews/line comments always pass, and "in progress" is deliberately absent (too common in findings prose) |
 | `PR_AGENT_SETUP` | — | Command run inside a new worktree instead of the built-in env-file + `node_modules`/bun setup |
 | `PR_AGENT_MAIN_SYNC` | `0` | Each poll also auto-syncs open PRs behind the default base |
+| `PR_AGENT_STACK_MERGE` | `on` | Watcher automation for fully approved stacked chains: `on` (restack only — force-pushes, never merges), `auto` (restack and merge) or `off` — see **Stacked PRs** |
 | `PR_AGENT_STACK_STYLE` | `tip` | Merge strategy for `pr-agent stack --apply`: `tip` (retarget only the tip PR onto the default base so GitHub cascades the intermediates) or `sequential` (retarget and merge bottom-up) |
 | `PR_AGENT_TABLE_ROWS` | `0` | PR records in the status table (`0` = every record renders — interactive overflow scrolls/clips; `N` = cap the list) |
 | `PR_AGENT_ACTIVITY_LINES` | `6` | Lines in the status "recent activity" section (`0` = hide — frees rows for the table) |

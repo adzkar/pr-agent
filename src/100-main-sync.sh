@@ -216,6 +216,9 @@ sync_scan() { # mode(report|apply|watch) [dep-filter-pr] -> detect PRs behind ba
   for pr in $(scan_sync_candidates); do
     case " $ifm_sync " in *" $pr "*) map_del "$pr" sync_pending; chain_owned+="$pr "; continue ;; esac   # the chain owns the member
     if [ "$(map_get "$pr" paused)" = "1" ]; then map_del "$pr" sync_pending; continue; fi
+    # a restack-only child claimed this member in the same poll: a sync queued behind it would start
+    # on a stale "behind" verdict once the restack frees its slot — re-evaluate next poll instead
+    if [ "$mode" = "watch" ]; then case " ${STACK_CLAIMED:-} " in *" $pr "*) continue ;; esac; fi
     [ -n "$depf" ] && { depf_match "$pr" "$depf" || continue; }
     head="$(branch_head "$pr")"; branch="$(pr_info "$pr" branch)"; key="$(sync_key "$head" "$bsha")"
     if pr_behind_base "$pr" "$bsha"; then

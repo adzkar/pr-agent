@@ -86,7 +86,7 @@ watch_loop() {
         while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
         ( check_pr "$pr" "$sig" || true ) &
       done
-      if [ "$STACK_MERGE" = "auto" ]; then stack_scan watch || true; fi
+      if [ "$STACK_MERGE" != "off" ]; then stack_scan watch || true; fi
       if [ "$MAIN_SYNC" = "1" ]; then sync_scan watch || true; fi
     elif [ "$gh_down" -eq 0 ]; then
       gh_down=1; log "WARNING can't reach GitHub (gh auth status?) — retrying every ${INTERVAL}s"

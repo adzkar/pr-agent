@@ -54,6 +54,8 @@ runscan() { # statedir [extraenv...] -> run stack_scan watch with the fixture ca
     . "'"$T"'/funcs.sh"
     # spies/stubs: the forked child just records its invocation; merge machinery never runs here
     stack_fork_child() { echo "fork bottom=$1 members=$(shift; echo $*)" >>"$STATE_DIR/spy.log"; }
+    stack_restack_child() { echo "restack bottom=$1 members=$(shift; echo $*)" >>"$STATE_DIR/spy.log"; }
+    fetch_base() { echo fetch >>"$STATE_DIR/fetch.log"; return 0; }
     check_sync() { echo "sync $1" >>"$STATE_DIR/spy.log"; }
     export -f stack_fork_child check_sync 2>/dev/null || true
     stack_scan watch
@@ -74,6 +76,7 @@ runsync() { # statedir [extraenv...] -> run sync_scan ${SYNCMODE:-watch} with th
     branch_head() { echo head$1; }
     pr_behind_base() { return 0; }   # everything behind — would sync unless excluded
     scan_sync_candidates() { echo "10 11"; }
+    STACK_CLAIMED="${CLAIM:-}"
     sync_scan "${SYNCMODE:-watch}"
     wait 2>/dev/null || true
     cat "$STATE_DIR/spy.log" 2>/dev/null || true
@@ -88,9 +91,25 @@ out="$(env -i PATH=/usr/bin:/bin HOME="$T" PR_AGENT_STATE_DIR="$T/cfgstate" PR_A
   sd="$PR_AGENT_STATE_DIR/repos/test__chain"
   echo test/chain >"$sd/repo"; echo alice >"$sd/me"; echo "10" >"$sd/targets"; echo main >"$sd/base"; echo /nonexistent >"$sd/repo_dir"
   ./pr-agent config 2>/dev/null | grep -i "stack_merge" || true')"
-case "$out" in *off*) echo "  ok   STACK_MERGE defaults off" ;; *) echo "  FAIL STACK_MERGE default — got: $out"; fail=1 ;; esac
+cfgval() { printf '%s\n' "$1" | awk 'tolower($0) ~ /stack_merge/ { for (i = 1; i <= NF; i++) if ($i ~ /^(on|off|auto)$/) { print $i; exit } }'; }
+check "STACK_MERGE defaults on" "on" "$(cfgval "$out")"
 out2="$(env -i PATH=/usr/bin:/bin HOME="$T" PR_AGENT_STATE_DIR="$T/cfgstate" PR_AGENT_UPDATE_CHECK=0 PR_AGENT_STACK_MERGE=bogus bash -c './pr-agent config 2>/dev/null | grep -i "stack_merge\|notes" || true')"
-case "$out2" in *off*) echo "  ok   invalid STACK_MERGE falls back to off" ;; *) echo "  FAIL invalid enum fallback — got: $out2"; fail=1 ;; esac
+check "invalid STACK_MERGE falls back to the default" "on" "$(cfgval "$out2")"
+
+resolve_merge() { # env-value saved-value -> "value provenance pinned-line" through load_settings + save_config
+  local sd; sd="$(mktemp -d "$T/resolve.XXXXXX")"
+  env -i PATH=/usr/bin:/bin HOME="$T" STATE_DIR="$sd" PR_AGENT_STACK_MERGE="$1" SAVED="$2" bash -c '
+    . "'"$T"'/funcs.sh"
+    [ -z "$SAVED" ] || echo "CFG_STACK_MERGE=$SAVED" >"$STATE_DIR/config"
+    load_settings
+    save_config
+    echo "$STACK_MERGE $SRC_STACK_MERGE $(grep "^CFG_STACK_MERGE=" "$STATE_DIR/config" || true)"
+  ' 2>/dev/null
+}
+check "default is never pinned by save_config" "on default "                    "$(resolve_merge '' '')"
+check "explicit on accepted"                   "on env CFG_STACK_MERGE=on"      "$(resolve_merge on '')"
+check "saved off respected"                    "off saved CFG_STACK_MERGE=off"   "$(resolve_merge '' off)"
+check "saved auto respected"                   "auto saved CFG_STACK_MERGE=auto" "$(resolve_merge '' auto)"
 
 echo "stack-watch: lock owner metadata follows the holding shell"
 
@@ -494,6 +513,176 @@ echo "stack-watch: members without an active chain still sync"
 SD9="$(mkh s9)"
 out="$(runsync "$SD9" STACK_MERGE=auto)"
 check "members sync when not in-flight" "2" "$(printf '%s\n' "$out" | grep -c '^sync' || true)"
+
+echo "stack-watch: restack-only (on) scan gating"
+
+seed() { # name map-json -> state dir with that map
+  local sd; sd="$(mkh "$1")"
+  printf '%s\n' "$2" >"$sd/map.json"
+  printf '%s' "$sd"
+}
+forklines() { printf '%s\n' "$1" | grep -E '^(fork|restack) ' || true; }
+
+SO1="$(mkh on1)"
+out="$(runscan "$SO1" STACK_MERGE=on)"
+check "ready chain takes the restack-only child" "restack bottom=10 members=10 11" "$(forklines "$out")"
+check "locks acquired before the fork" "1" "$([ -d "$SO1/locks/10" ] && [ -d "$SO1/locks/11" ] && [ -d "$SO1/locks/stack-10" ] && echo 1 || echo 0)"
+check "auto never takes the restack-only child" "fork bottom=10 members=10 11" "$(forklines "$(runscan "$(mkh on1a)" STACK_MERGE=auto)")"
+check "auto scan does not add a base fetch" "0" "$([ -f "$T/on1a/fetch.log" ] && echo 1 || echo 0)"
+
+for ph in merging verifying merge_blocked merge_refused; do
+  SOP="$(seed "on-$ph" '{"prs":{"10":{"stack_phase":"'"$ph"'","stack_members":"10 11"}}}')"
+  cp "$SOP/map.json" "$SOP/before.json"
+  check "on leaves $ph chains alone" "" "$(runscan "$SOP" STACK_MERGE=on)"
+  check "$ph state untouched" "same" "$(cmp -s "$SOP/map.json" "$SOP/before.json" && echo same || echo changed)"
+done
+
+check "paused member: no restack" "" "$(runscan "$(seed onpause '{"prs":{"11":{"paused":"1"}}}')" STACK_MERGE=on)"
+SO2="$(mkh onscope)"; echo 10 >"$SO2/targets"
+check "out-of-scope member: no restack" "" "$(runscan "$SO2" STACK_MERGE=on)"
+SO3="$(mkh onagent)"; echo "pid 1 new" >"$SO3/running/11"
+check "live agent defers the restack" "" "$(runscan "$SO3" STACK_MERGE=on)"
+
+variant() { # name jq-filter -> fixture cache variant path
+  jq -c "$2" "$FIX" >"$T/$1.jsonl"; printf '%s' "$T/$1.jsonl"
+}
+for v in 'unapproved:if .number==11 then .review="" else . end' 'draft:if .number==11 then .draft=true else . end' \
+         'changes:if .number==10 then .review="CHANGES_REQUESTED" else . end' 'conflict:if .number==10 then .mergeable="CONFLICTING" else . end' \
+         'standalone:select(.number==10)'; do
+  n="${v%%:*}"; SOV="$(mkh "on-$n")"
+  check "$n: no restack" "" "$(runscan "$SOV" STACK_MERGE=on PRS_CACHE="$(variant "$n" "${v#*:}")")"
+  check "$n: no base fetch" "0" "$([ -f "$SOV/fetch.log" ] && echo 1 || echo 0)"
+done
+
+check "blocked key backs off" "" "$(runscan "$(seed onblk '{"prs":{"10":{"stack_blocked_key":"'"$key"'","stack_phase":"blocked"}}}')" STACK_MERGE=on)"
+check "converged key: no fork" "" "$(runscan "$(seed oncur '{"prs":{"10":{"stack_restacked_key":"'"$key"'","stack_phase":"restacked"}}}')" STACK_MERGE=on)"
+check "converged key: auto still forks" "fork bottom=10 members=10 11" "$(forklines "$(runscan "$(seed autocur '{"prs":{"10":{"stack_restacked_key":"'"$key"'","stack_phase":"restacked"}}}')" STACK_MERGE=auto)")"
+check "stale restacked key forks" "restack bottom=10 members=10 11" "$(forklines "$(runscan "$(seed onstale '{"prs":{"10":{"stack_restacked_key":"old","stack_phase":"restacked"}}}')" STACK_MERGE=on)")"
+
+echo "stack-watch: members claimed by a restack-only child sit out this poll's main-sync"
+
+out="$(runsync "$(mkh onsync)" STACK_MERGE=on CLAIM="10 11 ")"
+check "claimed members not synced" "" "$out"
+out="$(runsync "$(mkh onsync1)" STACK_MERGE=on CLAIM="10 ")"
+check "unclaimed PRs still sync" "sync 11" "$out"
+
+echo "stack-watch: restack-only child — locks, re-check, cleanup"
+
+runchild() { # statedir script [env...] -> run stack_restack_child 10 10 11 with pre-acquired locks after eval'ing script
+  local sd="$1" script="$2"; shift 2
+  mkdir -p "$sd/locks/10" "$sd/locks/11" "$sd/locks/stack-10"
+  env -i PATH=/usr/bin:/bin STATE_DIR="$sd" PRS_CACHE="$FIX" MAP_FILE="$sd/map.json" LOG_FILE="$sd/logs/l" \
+      PR_AUTHOR_FILTER=@me MAX_FAILS=3 NOTIFY=0 "$@" bash -c '
+    set -euo pipefail
+    . "'"$T"'/funcs.sh"
+    refresh_prs() { return 0; }
+    stack_merge_run() { echo MERGE >>"$STATE_DIR/spy.log"; }
+    merge_tip() { echo MERGE >>"$STATE_DIR/spy.log"; }
+    restack_run_locked() { echo rewrite >>"$STATE_DIR/spy.log"; ls "$STATE_DIR/locks" | tr "\n" " " >"$STATE_DIR/held"; return 0; }
+    eval "$0"
+    stack_restack_child 10 10 11
+  ' "$script" >/dev/null 2>"$sd/childerr.log" || true
+  cat "$sd/spy.log" 2>/dev/null || true
+}
+nlocks() { ls "$1/locks" | wc -l | tr -d ' '; }
+
+SC1="$(mkh ch1)"
+check "child restacks and never merges" "rewrite" "$(runchild "$SC1" :)"
+check "member + chain locks held during the rewrite" "10 11 stack-10 " "$(cat "$SC1/held" 2>/dev/null)"
+check "every lock released at exit" "0" "$(nlocks "$SC1")"
+check "no-op restack logs nothing" "" "$(cat "$SC1/logs/l" 2>/dev/null)"
+SC2="$(mkh ch2)"
+check "approval withdrawn while queued: no rewrite" "" "$(runchild "$SC2" : PRS_CACHE="$T/unapproved.jsonl")"
+check "withdrawn approval releases locks" "0" "$(nlocks "$SC2")"
+SC3="$(seed ch3 '{"prs":{"10":{"stack_phase":"merging","stack_members":"10 11"}}}')"
+check "merge started while queued: no rewrite" "" "$(runchild "$SC3" :)"
+check "merging chain releases locks" "0" "$(nlocks "$SC3")"
+SC4="$(mkh ch4)"
+check "unreachable GitHub: no rewrite" "" "$(runchild "$SC4" 'refresh_prs() { return 1; }')"
+SC5="$(mkh ch5)"
+runchild "$SC5" 'restack_run_locked() { kill -TERM "$(sh -c "echo \$PPID")"; sleep 1; }' >/dev/null
+check "interrupted child releases every lock" "0" "$(nlocks "$SC5")"
+SC6="$(mkh ch6)"
+for _ in 1 2 3; do runchild "$SC6" 'restack_run_locked() { return 1; }' >/dev/null; done
+check "hard failures feed the existing backoff" "3 blocked" "$(jq -r '.prs["10"] | "\(.stack_fails) \(.stack_phase)"' "$SC6/map.json")"
+check "backed-off chain is not forked again" "" "$(runscan "$SC6" STACK_MERGE=on)"
+
+echo "stack-watch: restack-only end-to-end on real git, gh limited to pr list"
+
+E="$T/e2e"; mkdir -p "$E/bin" "$E/home"
+g() { env HOME="$E/home" git "$@"; }
+g config --global user.email t@t; g config --global user.name t
+g init -q --bare "$E/remote.git"; g init -q "$E/repo"; R="$E/repo"
+g -C "$R" checkout -q -b main; echo a >"$R/a"; g -C "$R" add a; g -C "$R" commit -qm a1
+g -C "$R" checkout -q -b feat/a; echo fa >"$R/fa"; g -C "$R" add fa; g -C "$R" commit -qm fa1
+g -C "$R" checkout -q -b feat/b; echo fb >"$R/fb"; g -C "$R" add fb; g -C "$R" commit -qm fb1
+g -C "$R" remote add origin "$E/remote.git"; g -C "$R" push -q origin main feat/a feat/b; g -C "$R" fetch -q origin
+g -C "$R" checkout -q --detach
+g clone -q -b main "$E/remote.git" "$E/other"
+advance() { # file content -> land a commit on origin/main from another clone, so the watched repo's origin/main goes stale
+  echo "$2" >"$E/other/$1"; g -C "$E/other" add "$1"; g -C "$E/other" commit -qm "main $1"; g -C "$E/other" push -q origin main
+}
+cat >"$E/bin/gh" <<STUB
+#!/usr/bin/env bash
+if [ "\$1/\$2" = pr/list ]; then
+  for r in "10 feat/a main" "11 feat/b feat/a"; do
+    set -- \$r
+    printf '{"number":%s,"title":"t","state":"OPEN","draft":false,"review":"APPROVED","updated":"x","branch":"%s","head":"%s","base":"%s","mergeable":"MERGEABLE","ci":"pass","ci_failed":[],"cross":false,"author":"alice"}\n' \
+      "\$1" "\$2" "\$(git -C "$E/remote.git" rev-parse "refs/heads/\$2")" "\$3"
+  done
+  exit 0
+fi
+echo "\$1 \$2" >>"$E/gh.log"
+STUB
+chmod +x "$E/bin/gh"
+SE="$(mkh e2e-state)"; echo "$R" >"$SE/repo_dir"
+poll() { # -> one real on-mode poll: refresh, scan, wait for children
+  env -i HOME="$E/home" PATH="$E/bin:/usr/bin:/bin" STATE_DIR="$SE" REPO_SLUG=test__chain LOG_FILE="$SE/logs/l" MAP_FILE="$SE/map.json" \
+      PRS_CACHE="$SE/prs.jsonl" PRS_EXTRA="$SE/extra.jsonl" PR_AUTHOR_FILTER=@me CONCURRENCY=2 MAX_FAILS=3 NOTIFY=0 STACK_MERGE=on bash -c '
+    set -euo pipefail
+    . "'"$PWD"'/tests/lib.sh"
+    src_load settings repo-context map pr-list worktree main-sync stack-detect stack-restack stack-merge stack-watch watcher status-gather
+    refresh_prs 0
+    stack_scan watch
+    wait
+  ' >>"$E/out.log" 2>&1 || echo "poll rc $?" >>"$E/out.log"
+}
+rref() { git -C "$E/remote.git" rev-parse "refs/heads/$1"; }
+has() { git -C "$E/remote.git" merge-base --is-ancestor "refs/heads/$1" "refs/heads/$2" && echo yes || echo no; }
+nlog() { wc -l <"$SE/logs/l" 2>/dev/null | tr -d ' ' || true; }
+: >"$SE/logs/l"
+
+b0="$(rref feat/b)"
+poll
+check "current chain: no push" "$b0" "$(rref feat/b)"
+check "current chain: nothing logged" "0" "$(nlog)"
+check "current chain: converged state recorded" "restacked" "$(jq -r '.prs["10"].stack_phase' "$SE/map.json")"
+
+advance m1 one
+poll
+check "bottom restacked onto the moved base" "yes" "$(has main feat/a)"
+check "tip restacked onto the bottom" "yes" "$(has feat/a feat/b)"
+check "restack logged once" "1" "$(grep -c 'restacked approved chain (10 → 11)' "$SE/logs/l" || true)"
+b1="$(rref feat/b)"; n1="$(nlog)"; cp "$SE/map.json" "$E/map1.json"
+poll; poll
+check "repeat polls: no push" "$b1" "$(rref feat/b)"
+check "repeat polls: no log lines" "$n1" "$(nlog)"
+check "repeat polls: state untouched" "same" "$(cmp -s "$SE/map.json" "$E/map1.json" && echo same || echo changed)"
+
+advance m2 two
+poll
+check "base moves again: restacked again" "yes" "$(has main feat/a)"
+check "no gh call besides pr list (no edit, merge or comment)" "" "$(cat "$E/gh.log" 2>/dev/null)"
+check "no lock left behind" "0" "$(nlocks "$SE")"
+check "no scratch worktree left behind" "0" "$(ls -d "$E"/*restack* 2>/dev/null | wc -l | tr -d ' ')"
+
+advance fa clash
+b2="$(rref feat/b)"
+poll; poll
+check "conflict: nothing pushed" "$b2" "$(rref feat/b)"
+check "conflict: one comment, no retry spam" "pr comment" "$(cat "$E/gh.log" 2>/dev/null)"
+check "conflict: logged once" "1" "$(grep -c 'halted on a merge conflict' "$SE/logs/l" || true)"
+[ "$fail" -eq 0 ] || { echo "--- e2e output"; cat "$E/out.log"; }
 
 echo
 if [ "$fail" -eq 0 ]; then echo "stack-watch: PASS"; else echo "stack-watch: FAILURES"; exit 1; fi

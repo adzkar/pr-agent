@@ -104,10 +104,13 @@
 #                         review watcher skips. After a verified sync push, dep-gated
 #                         drafts ('do not review before #N' banner, all N merged) are
 #                         marked ready and unbannered. (default 0)
-#   PR_AGENT_STACK_MERGE  auto = each poll also advances in-flight stacked chains and executes
-#                         fully-ready ones end-to-end (restack → tip retarget → merge → cascade
-#                         verification). Off by default — zero behavior change. Requires the repo
-#                         to allow merge-commit merges. (default off)
+#   PR_AGENT_STACK_MERGE  on = each poll restacks fully-approved stacked chains that fell out of
+#                         date (atomic force-with-lease push) — never retargets or merges, and
+#                         leaves in-flight merges alone. auto = also advances in-flight chains and
+#                         executes ready ones end-to-end (restack → tip retarget → merge → cascade
+#                         verification; the repo must allow merge-commit merges). off = no stack
+#                         automation. The push can dismiss approvals where branch protection
+#                         dismisses stale reviews. (default on)
 #   PR_AGENT_STACK_STYLE  tip (default) = retarget just the tip PR and let GitHub's merge cascade
 #                         absorb the chain; sequential = retarget + merge members bottom-up.
 #                         Sequential halts on repos requiring up-to-date branches. (default tip)
@@ -335,7 +338,7 @@ load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE
   resolve_str  UPDATE_CHECK PR_AGENT_UPDATE_CHECK 1;        UPDATE_CHECK=$RES;    SRC_UPDATE_CHECK=$RES_SRC
   resolve_num  UPDATE_CHECK_EVERY PR_AGENT_UPDATE_CHECK_EVERY 86400; UPDATE_CHECK_EVERY=$RES; SRC_UPDATE_CHECK_EVERY=$RES_SRC
   resolve_enum STACK_STYLE PR_AGENT_STACK_STYLE tip tip sequential; STACK_STYLE=$RES; SRC_STACK_STYLE=$RES_SRC
-  resolve_enum STACK_MERGE PR_AGENT_STACK_MERGE off off auto; STACK_MERGE=$RES; SRC_STACK_MERGE=$RES_SRC
+  resolve_enum STACK_MERGE PR_AGENT_STACK_MERGE on on off auto; STACK_MERGE=$RES; SRC_STACK_MERGE=$RES_SRC
 }
 
 FULL_CHECK_EVERY=10   # cycles; forces a full feedback fetch even if nothing looks changed
@@ -1183,6 +1186,9 @@ sync_scan() { # mode(report|apply|watch) [dep-filter-pr] -> detect PRs behind ba
   for pr in $(scan_sync_candidates); do
     case " $ifm_sync " in *" $pr "*) map_del "$pr" sync_pending; chain_owned+="$pr "; continue ;; esac   # the chain owns the member
     if [ "$(map_get "$pr" paused)" = "1" ]; then map_del "$pr" sync_pending; continue; fi
+    # a restack-only child claimed this member in the same poll: a sync queued behind it would start
+    # on a stale "behind" verdict once the restack frees its slot — re-evaluate next poll instead
+    if [ "$mode" = "watch" ]; then case " ${STACK_CLAIMED:-} " in *" $pr "*) continue ;; esac; fi
     [ -n "$depf" ] && { depf_match "$pr" "$depf" || continue; }
     head="$(branch_head "$pr")"; branch="$(pr_info "$pr" branch)"; key="$(sync_key "$head" "$bsha")"
     if pr_behind_base "$pr" "$bsha"; then
@@ -1508,6 +1514,7 @@ chain_gate_verdict() { # gate-output member -> the member's verdict field from c
 }
 
 # --- stack restack engine ---------------------------------------------------------
+RST_REWROTE='' RST_HINT=''   # 1 once restack_run_locked pushed a rewrite; retry advice override for restack-only runs, whose user may not want --apply's merge
 RST_WT='' RST_LOCKS=() RST_STACK_LOCK=''   # live scratch worktree + owned member/chain lock records — globals because EXIT traps can't see locals
 
 restack_release_locks() { # -> release every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
@@ -1832,7 +1839,7 @@ restack_run() { # chain-id -> acquire ordered member locks, run restack_run_lock
     if [ "$n" -ge "$MAX_FAILS" ]; then
       map_set "$bottom" stack_blocked_key "$key"
       map_set "$bottom" stack_phase blocked
-      echo "  restack blocked after $MAX_FAILS failures — manual resolution needed, then re-run 'pr-agent stack --apply'"
+      echo "  restack blocked after $MAX_FAILS failures — manual resolution needed, then ${RST_HINT:-re-run 'pr-agent stack --apply'}"
       notify "stack #$bottom" "Restack failed $MAX_FAILS times — needs you"
     fi
   fi
@@ -1841,6 +1848,7 @@ restack_run() { # chain-id -> acquire ordered member locks, run restack_run_lock
 
 restack_run_locked() { # chain-id -> capture → rebase → merge fallback → atomic push → repair → state (member locks held)
   local id="$1" us=$'\x1f' bottom="$1" key members rd base wt plan rows rrc=0 mode pushrc=0
+  RST_REWROTE=''
   members="$(chain_members "$id")"
   rd="$(repo_dir)"; base="$(default_base)"
   key="$(stack_key "$id")"
@@ -1916,12 +1924,13 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
     map_set "$bottom" stack_phase blocked
     echo "  restack halted: merge conflict — manual resolution needed"
     if [ "$(map_get "$bottom" stack_commented_key)" != "$key" ]; then
-      local body
+      local body retry='re-run `pr-agent stack --apply` — containment will verify the repair'
+      [ -z "$RST_HINT" ] || retry="$RST_HINT"
       body="Restack halted: rebasing and merging both hit a real conflict in this chain (member branch \`$cb\`). Resolve manually:
 1. \`git fetch origin\` and check out the conflicting member branch
 2. rebase it onto its parent (or \`origin/$base\` for the bottom), resolving conflicts, then force-push
 3. rebase each child branch onto its rewritten parent, bottom-up
-4. re-run \`pr-agent stack --apply\` — containment will verify the repair"
+4. $retry"
       gh pr comment "$bottom" --repo "$(repo)" --body "$body" >>"$LOG_FILE" 2>&1 || true
       map_set "$bottom" stack_commented_key "$key"
     fi
@@ -1942,6 +1951,8 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
     log "stack #$bottom: atomic push rejected"
     return 1
   fi
+
+  RST_REWROTE=1
 
   # report per-member outcome, then repair member worktrees
   local br os res st count bw=0 npushed=0 pos=0 num line nmerged=0
@@ -2644,14 +2655,12 @@ stack_acquire_locks() { # bottom members... -> synchronously acquire locks/stack
   return 0
 }
 
-stack_fork_child() { # bottom members... -> the forked watch-mode unit: restack + merge step, lock hygiene by trap
-  # owns the parent-acquired locks: member locks release inside restack right after repair when a
-  # restack runs, and the exit trap sweeps anything left (early deferral paths and no-restack
-  # transitions) plus the stack lock — a crashed child can't hold the chain hostage past the
-  # watcher's own startup lock sweep. PRAGENT_STACK_MEMBERS is the parent's exact acquisition
-  # list: cache drift must never rewrite the release record or the chain being executed.
-  local bottom="$1" m held adopt_failed=''; shift
-  held="$*"
+stack_child_adopt() { # bottom members... -> claim the parent-acquired locks + install the cleanup traps; rc 1 when adoption failed and was rolled back
+  # The forked child owns the parent-acquired locks: member locks release inside restack right after
+  # repair when a restack runs, and the exit trap sweeps anything left (early deferral paths and
+  # no-restack transitions) plus the stack lock — a crashed child can't hold the chain hostage past
+  # the watcher's own startup lock sweep.
+  local bottom="$1" m adopt_failed=''; shift
   RST_LOCKS=()
   for m in "$@"; do RST_LOCKS+=("$m"); run_lock_claim "$m" || adopt_failed=1; done
   RST_STACK_LOCK="stack-$bottom"
@@ -2666,28 +2675,69 @@ stack_fork_child() { # bottom members... -> the forked watch-mode unit: restack 
     RST_LOCKS=()
     RST_STACK_LOCK=''
     log "stack #$bottom: lock adoption failed — will retry next cycle"
-    return 0
+    return 1
   fi
   trap restack_trap_cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+}
+
+stack_fork_child() { # bottom members... -> the forked STACK_MERGE=auto unit: restack + merge step, lock hygiene by trap
+  # PRAGENT_STACK_MEMBERS is the parent's exact acquisition list: cache drift must never rewrite
+  # the release record or the chain being executed.
+  local bottom="$1" held; shift
+  held="$*"
+  stack_child_adopt "$bottom" "$@" || return 0
   PRAGENT_STACK_PRELOCKED=1 PRAGENT_STACK_MEMBERS="$held" stack_merge_run "$bottom" watch || true
 }
 
-stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bounded by CONCURRENCY
+stack_restack_child() { # bottom members... -> the forked STACK_MERGE=on unit: restack only — must never call into the merge orchestration (114)
+  local bottom="$1" held rc=0; shift
+  held="$*"
+  stack_child_adopt "$bottom" "$@" || return 0
+  # The parent judged the chain before waiting for a slot: an approval may have been withdrawn or a
+  # manual --apply may have started since. Re-judge under the locks, on a fresh cache.
+  refresh_prs 0 >/dev/null 2>&1 || return 0
+  case "$(map_get "$bottom" stack_phase)" in merging|verifying|merge_blocked|merge_refused) return 0 ;; esac
+  chain_ready "$bottom" $held || return 0
+  RST_HINT='push the fix — the watcher retries once the branches change'
+  PRAGENT_STACK_PRELOCKED=1 PRAGENT_STACK_MEMBERS="$held" restack_run "$bottom" || rc=$?
+  # the watcher's stdout is discarded, so results need log(); deferrals (rc 2) and no-ops stay silent
+  case "$rc" in
+    0) [ -z "$RST_REWROTE" ] || log "stack #$bottom: restacked approved chain (${held// / → })" ;;
+    1) log "stack #$bottom: restack failed ($(map_num "$bottom" stack_fails)/$MAX_FAILS)" ;;
+    3) log "stack #$bottom: restack halted on a merge conflict — manual resolution needed" ;;
+  esac
+  return 0
+}
+
+chain_ready() { # chain-id members... -> 0 when every member passes the pre-restack gate
+  local id="$1" gate m; shift
+  gate="$(chain_gate "$id" pre-restack)"
+  for m in "$@"; do
+    case "$(chain_gate_verdict "$gate" "$m")" in ok*) ;; *) return 1 ;; esac
+  done
+  return 0
+}
+
+STACK_CLAIMED=''   # members handed to restack-only children this poll — sync_scan leaves them alone until the next one
+
+stack_scan() { # mode(watch) -> auto: advance in-flight chains + fork ready chains; on: fork restack-only children for ready, out-of-date chains (both bounded by CONCURRENCY)
   # Runs before sync_scan in the watch loop so a ready chain claims its bottom PR before main-sync
   # can spawn a redundant agent session. Everything is non-blocking: one transition per chain per
   # cycle, never a sleep-poll — CONCURRENCY slots stay free for normal review rounds.
-  [ "$STACK_MERGE" = "auto" ] || return 0
-  local us=$'\x1f' ifb ifm line id members reason m gv ready key halted_members
+  STACK_CLAIMED=''
+  case "$STACK_MERGE" in on|auto) ;; *) return 0 ;; esac
+  local us=$'\x1f' ifb ifm line id members reason m key halted_members fetched=''
 
-  # 1. advance active in-flight chains first — one non-blocking transition each
+  # 1. advance active in-flight chains first — one non-blocking transition each (auto only: every
+  # in-flight transition is a merge step)
   while IFS="$us" read -r ifb ifm; do
     [ -n "$ifb" ] || continue
     while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
     stack_acquire_locks "$ifb" $ifm || continue
     ( stack_fork_child "$ifb" $ifm ) &
-  done < <(chain_inflight)
+  done < <([ "$STACK_MERGE" != "auto" ] || chain_inflight)
 
   # 2. discover ready chains over the cycle's already-refreshed cache
   local rows; rows="$(find_chains)"
@@ -2705,19 +2755,30 @@ stack_scan() { # mode(watch) -> advance in-flight chains + fork ready chains bou
     done
     [ -z "$intersects" ] || continue
     case "$(map_get "$id" stack_phase)" in merge_blocked|merge_refused) continue ;; esac
-    # backoff: blocked keys skip automatic execution — manual --apply is the retry path
+    if [ "$STACK_MERGE" = "on" ]; then
+      case "$(map_get "$id" stack_phase)" in merging|verifying) continue ;; esac
+    fi
+    chain_ready "$id" $members || continue
+    if [ "$STACK_MERGE" = "on" ] && [ -z "$fetched" ]; then
+      # chain keys read the local origin/<base>, which nothing else refreshes when MAIN_SYNC=0 —
+      # without this a converged chain would never notice the base moving
+      fetch_base "$(default_base)" || true
+      fetched=1
+    fi
     key="$(stack_key "$id" 2>/dev/null || true)"
+    # backoff: blocked keys skip automatic execution — manual --apply is the retry path
     if [ -n "$key" ] && [ "$key" = "$(map_get "$id" stack_blocked_key)" ]; then continue; fi
-    ready=1
-    local gate; gate="$(chain_gate "$id" pre-restack)"
-    for m in $members; do
-      gv="$(chain_gate_verdict "$gate" "$m")"
-      case "$gv" in ok*) ;; *) ready=0 ;; esac
-    done
-    [ "$ready" -eq 1 ] || continue
+    # already converged for these exact heads + base: nothing to restack, so no fork
+    if [ "$STACK_MERGE" = "on" ] && [ -n "$key" ] && [ "$(map_get "$id" stack_phase)" = "restacked" ] \
+       && [ "$key" = "$(map_get "$id" stack_restacked_key)" ]; then continue; fi
     chain_idle $members || continue       # a live agent or held lock anywhere defers the whole chain
     while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
     stack_acquire_locks "$id" $members || continue   # synchronous — no TOCTOU before the fork
+    if [ "$STACK_MERGE" = "on" ]; then
+      STACK_CLAIMED+="$members "
+      ( stack_restack_child "$id" $members ) &
+      continue
+    fi
     log "stack #$id: auto-merging ready chain ($STACK_STYLE style)"
     ( stack_fork_child "$id" $members ) &
   done <<<"$rows"
@@ -3140,7 +3201,7 @@ watch_loop() {
         while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$CONCURRENCY" ]; do sleep 2; done
         ( check_pr "$pr" "$sig" || true ) &
       done
-      if [ "$STACK_MERGE" = "auto" ]; then stack_scan watch || true; fi
+      if [ "$STACK_MERGE" != "off" ]; then stack_scan watch || true; fi
       if [ "$MAIN_SYNC" = "1" ]; then sync_scan watch || true; fi
     elif [ "$gh_down" -eq 0 ]; then
       gh_down=1; log "WARNING can't reach GitHub (gh auth status?) — retrying every ${INTERVAL}s"

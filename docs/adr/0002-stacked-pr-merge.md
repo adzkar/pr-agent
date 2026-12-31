@@ -4,6 +4,7 @@
 - **Date:** 2026-12-04
 - **Landed in:** unreleased at write time — the milestone PRs land after
   `v0.4.0` (the current release); expected in the next minor release.
+- **Amended:** 2026-12-31 (#103) — `STACK_MERGE=on`, restack only, is the new default; see D5
 - **Scope:** `pr-agent` (`stack` command, `STACK_MERGE`/`STACK_STYLE` settings, watch-loop integration)
 
 ## Context
@@ -30,7 +31,8 @@ This feature automates that endgame: detect chains and their readiness,
 re-linearize ("restack") approved chains, merge them into the destination
 branch with a tip-merge cascade by default or sequentially when configured,
 and optionally automate the whole flow in the watcher behind a config key
-that defaults OFF.
+(as amended by #103, that key defaults to restacking only; merging stays
+opt-in).
 
 ### Terminology
 
@@ -57,7 +59,8 @@ that defaults OFF.
    command — or, when explicitly opted in, automatically in the watcher.
 4. Resume safely from every halt — never leave a half-rewritten remote or
    an unresumable in-flight merge.
-5. Zero behavior change for existing users who don't opt in.
+5. Zero behavior change for existing users who don't opt in. *(Superseded
+   by #103 for restacking — see D5; merging is still opt-in.)*
 
 ### Non-goals
 
@@ -259,10 +262,20 @@ sequential stops with an explanatory deferral there (re-runs resume, but
 cannot progress while the protection rule strands members).
 `STACK_STYLE=tip|sequential` (default `tip`) resolves through `resolve_enum`.
 
-**D5 — Manual first, automation opt-in and OFF by default.**
+**D5 — Manual first, merging opt-in, restacking on by default (amended by #103).**
 `pr-agent stack` (report) and `pr-agent stack --apply [chain-id]`
 (end-to-end execution) work regardless of `STACK_MERGE`. Watcher
-automation requires `STACK_MERGE=auto` explicitly. Both enum keys join
+merging requires `STACK_MERGE=auto` explicitly. The original decision kept
+all watcher automation off by default; #103 added `on` (restack ready
+chains, never retarget or merge) and made it the default, because approved
+stacks otherwise go stale unattended. `off` disables both. `on` runs its own
+child, `stack_restack_child`, which calls `restack_run` directly instead of
+passing a flag through `stack_merge_run`, so the merge code is unreachable
+from it. It ignores in-flight and parked chains, re-checks phase and gate
+under the locks, and skips converged chains by `stack_restacked_key` before
+forking. The accepted cost: upgrading starts lease-pinned force-pushes with
+no opt-in, and stale-approval dismissal can repeat each time the base moves.
+Both enum keys join
 `SETTINGS` via the new `resolve_enum` helper with the usual env → saved
 → default fallthrough, `SETTING_NOTES` rejection reporting, and
 `save_config` pinning rules; neither is a display key, so no `CFG_SRC_*`
@@ -401,6 +414,8 @@ Positive:
 
 - One command (`pr-agent stack --apply`) completes an approved chain
   end-to-end: no manual rebase endgame, no ordering mistakes.
+- Default automation (`STACK_MERGE=on`) keeps approved chains current
+  without merging them.
 - Opt-in automation (`STACK_MERGE=auto`) finishes chains as they become
   ready, without ever racing review rounds or main-sync.
 - Every halt is resumable and specific — the command's output is the
@@ -428,11 +443,14 @@ Costs and risks:
 
 ## Migration and compatibility
 
-Fully additive. `STACK_MERGE` defaults to `off`; absent keys resolve to
-defaults — no config migration is needed or performed. Read-only
-commands never evaluate or mutate chain state. The only new writes in
-the default configuration are none: nothing happens until the user runs
-`pr-agent stack --apply` or sets `STACK_MERGE=auto`. `pr-agent reset N`
+As first shipped this was fully additive, with `STACK_MERGE` defaulting to
+`off`. Since #103 it defaults to `on`: absent keys resolve to the new
+default, so an existing setup with no saved value starts restacking (and
+force-pushing) ready chains once it is upgraded and the watcher restarted.
+Saved `off`/`auto` values are respected, `save_config` never pins the
+default, and no config migration is performed. Nothing is merged until the
+user runs `pr-agent stack --apply` or sets `STACK_MERGE=auto`. Read-only
+commands never evaluate or mutate chain state. `pr-agent reset N`
 clears the `stack_*` keys along with existing sync/session state.
 `watch_loop`'s startup lock sweep cleans orphaned `locks/stack-*` after
 crashed watchers, but it consults owner metadata first: live/manual
@@ -467,7 +485,7 @@ Landed as four stacked implementation layers, each with its own harness:
    externally completed chain), cascade strays with deduplicated comment,
    executor-lock coverage, sequential order, settings resolution.
 4. **Watcher automation** (`tests/stack-watch.sh`) — extracted-function
-   scan gating: off-by-default, readiness/scope/pause enforcement,
+   scan gating: restack-only default, readiness/scope/pause enforcement,
    idle/lock deferral, blocked-key skip, synchronous sorted lock
    acquisition after the `CONCURRENCY` slot with rollback, serialized
    stale-lock recovery under racing breakers and an externally held mutex,

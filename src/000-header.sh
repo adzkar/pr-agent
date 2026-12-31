@@ -104,10 +104,13 @@
 #                         review watcher skips. After a verified sync push, dep-gated
 #                         drafts ('do not review before #N' banner, all N merged) are
 #                         marked ready and unbannered. (default 0)
-#   PR_AGENT_STACK_MERGE  auto = each poll also advances in-flight stacked chains and executes
-#                         fully-ready ones end-to-end (restack → tip retarget → merge → cascade
-#                         verification). Off by default — zero behavior change. Requires the repo
-#                         to allow merge-commit merges. (default off)
+#   PR_AGENT_STACK_MERGE  on = each poll restacks fully-approved stacked chains that fell out of
+#                         date (atomic force-with-lease push) — never retargets or merges, and
+#                         leaves in-flight merges alone. auto = also advances in-flight chains and
+#                         executes ready ones end-to-end (restack → tip retarget → merge → cascade
+#                         verification; the repo must allow merge-commit merges). off = no stack
+#                         automation. The push can dismiss approvals where branch protection
+#                         dismisses stale reviews. (default on)
 #   PR_AGENT_STACK_STYLE  tip (default) = retarget just the tip PR and let GitHub's merge cascade
 #                         absorb the chain; sequential = retarget + merge members bottom-up.
 #                         Sequential halts on repos requiring up-to-date branches. (default tip)
