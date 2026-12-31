@@ -1952,8 +1952,6 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
     return 1
   fi
 
-  RST_REWROTE=1
-
   # report per-member outcome, then repair member worktrees
   local br os res st count bw=0 npushed=0 pos=0 num line nmerged=0
   while IFS="$us" read -r br os res st count; do
@@ -1980,6 +1978,7 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
     [ -n "$br" ] && [ "$res" != "$os" ] && npushed=$(( npushed + 1 ))
     [ "$st" = "merged" ] && nmerged=$(( nmerged + 1 ))
   done < <(printf '%s\n' "$rows")
+  [ "$npushed" -eq 0 ] || RST_REWROTE=1
   if [ "$mode" = "rebase" ]; then
     if [ "$nmerged" -gt 0 ]; then
       echo "  pushed $npushed rewritten branches atomically (force-with-lease; merge-carrying members preserved via merge)"
