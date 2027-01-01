@@ -1,4 +1,5 @@
 # --- stack restack engine ---------------------------------------------------------
+RST_REWROTE='' RST_HINT=''   # 1 once restack_run_locked pushed a rewrite; retry advice override for restack-only runs, whose user may not want --apply's merge
 RST_WT='' RST_LOCKS=() RST_STACK_LOCK=''   # live scratch worktree + owned member/chain lock records — globals because EXIT traps can't see locals
 
 restack_release_locks() { # -> release every lock recorded in RST_LOCKS, then clear the record (idempotent; never touches unrecorded locks)
@@ -323,7 +324,7 @@ restack_run() { # chain-id -> acquire ordered member locks, run restack_run_lock
     if [ "$n" -ge "$MAX_FAILS" ]; then
       map_set "$bottom" stack_blocked_key "$key"
       map_set "$bottom" stack_phase blocked
-      echo "  restack blocked after $MAX_FAILS failures — manual resolution needed, then re-run 'pr-agent stack --apply'"
+      echo "  restack blocked after $MAX_FAILS failures — manual resolution needed, then ${RST_HINT:-re-run 'pr-agent stack --apply'}"
       notify "stack #$bottom" "Restack failed $MAX_FAILS times — needs you"
     fi
   fi
@@ -332,6 +333,7 @@ restack_run() { # chain-id -> acquire ordered member locks, run restack_run_lock
 
 restack_run_locked() { # chain-id -> capture → rebase → merge fallback → atomic push → repair → state (member locks held)
   local id="$1" us=$'\x1f' bottom="$1" key members rd base wt plan rows rrc=0 mode pushrc=0
+  RST_REWROTE=''
   members="$(chain_members "$id")"
   rd="$(repo_dir)"; base="$(default_base)"
   key="$(stack_key "$id")"
@@ -407,12 +409,13 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
     map_set "$bottom" stack_phase blocked
     echo "  restack halted: merge conflict — manual resolution needed"
     if [ "$(map_get "$bottom" stack_commented_key)" != "$key" ]; then
-      local body
+      local body retry='re-run `pr-agent stack --apply` — containment will verify the repair'
+      [ -z "$RST_HINT" ] || retry="$RST_HINT"
       body="Restack halted: rebasing and merging both hit a real conflict in this chain (member branch \`$cb\`). Resolve manually:
 1. \`git fetch origin\` and check out the conflicting member branch
 2. rebase it onto its parent (or \`origin/$base\` for the bottom), resolving conflicts, then force-push
 3. rebase each child branch onto its rewritten parent, bottom-up
-4. re-run \`pr-agent stack --apply\` — containment will verify the repair"
+4. $retry"
       gh pr comment "$bottom" --repo "$(repo)" --body "$body" >>"$LOG_FILE" 2>&1 || true
       map_set "$bottom" stack_commented_key "$key"
     fi
@@ -460,6 +463,7 @@ restack_run_locked() { # chain-id -> capture → rebase → merge fallback → a
     [ -n "$br" ] && [ "$res" != "$os" ] && npushed=$(( npushed + 1 ))
     [ "$st" = "merged" ] && nmerged=$(( nmerged + 1 ))
   done < <(printf '%s\n' "$rows")
+  [ "$npushed" -eq 0 ] || RST_REWROTE=1
   if [ "$mode" = "rebase" ]; then
     if [ "$nmerged" -gt 0 ]; then
       echo "  pushed $npushed rewritten branches atomically (force-with-lease; merge-carrying members preserved via merge)"

@@ -383,6 +383,14 @@ restack_cleanup_probe() { # wt -> clean wt with RST_WT published, print the post
   restack_cleanup "$1"
   printf '%s' "$RST_WT"
 }
+restack_run_locked_indeterminate() { # chain-id -> run restack_run_locked with containment forced indeterminate; append the final RST_REWROTE marker
+  chain_containment() { echo "unknown — fixture override"; return 2; }
+  refresh_prs() { return 1; }
+  local rc=0
+  restack_run_locked "$1" || rc=$?
+  printf '__RST_REWROTE=%s__\n' "${RST_REWROTE:-0}"
+  return "$rc"
+}
 EOF
 cat >"$T/run.sh" <<EOF
 #!/usr/bin/env bash
@@ -429,6 +437,28 @@ cleared7="$("$T/run.sh" "$sd7" restack_cleanup_probe "$wt7")"
 check "cleanup clears the published scratch global" "" "$cleared7"
 check "cleanup removes the scratch dir" "0" "$([ -d "$wt7" ] && echo 1 || echo 0)"
 check "cleanup unregisters the worktree" "0" "$(git -C "$D7/repo" worktree list | grep -c -- '-restack-' || true)"
+
+echo "stack-restack: an all-skipped cascade does not count as a rewrite"
+
+D15="$T/noop-indeterminate"; mkrepo "$D15"
+git -C "$D15/repo" fetch -q origin
+sd15="$T/nistate"; mkdir -p "$sd15"
+echo main >"$sd15/base"; echo "10 11" >"$sd15/targets"
+echo "$(cd "$D15/repo" && pwd -P)" >"$sd15/repo_dir"; echo '{"prs":{}}' >"$sd15/map.json"
+cat >"$sd15/prs.jsonl" <<EOF
+{"number":10,"branch":"feat/a","base":"main","head":"$(git -C "$D15/repo" rev-parse "origin/feat/a")","state":"OPEN","draft":false,"review":"APPROVED","mergeable":"MERGEABLE","ci":"pass","cross":false,"author":"alice"}
+{"number":11,"branch":"feat/b","base":"feat/a","head":"$(git -C "$D15/repo" rev-parse "origin/feat/b")","state":"OPEN","draft":false,"review":"APPROVED","mergeable":"MERGEABLE","ci":"pass","cross":false,"author":"alice"}
+EOF
+pre_a15="$(git -C "$D15/remote.git" rev-parse refs/heads/feat/a)"
+pre_b15="$(git -C "$D15/remote.git" rev-parse refs/heads/feat/b)"
+rc15=0
+out="$("$T/run.sh" "$sd15" restack_run_locked_indeterminate 10 2>&1)" || rc15=$?
+check "indeterminate no-op restack succeeds" "0" "$rc15"
+check "both members reported already contained" "2" "$(printf '%s\n' "$out" | grep -c 'already contained' || true)"
+marker15="$(printf '%s\n' "$out" | awk '/__RST_REWROTE=/ { v=$0 } END { print v }')"
+check "all-skipped cascade leaves rewrite evidence clear" "__RST_REWROTE=0__" "$marker15"
+check "bottom ref unmoved by all-skipped cascade" "$pre_a15" "$(git -C "$D15/remote.git" rev-parse refs/heads/feat/a)"
+check "tip ref unmoved by all-skipped cascade" "$pre_b15" "$(git -C "$D15/remote.git" rev-parse refs/heads/feat/b)"
 
 echo "stack-restack: worktree repair safety variants"
 

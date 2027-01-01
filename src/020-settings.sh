@@ -123,7 +123,7 @@ load_settings() { # -> populate settings + SRC_<name> provenance; sources $STATE
   resolve_str  UPDATE_CHECK PR_AGENT_UPDATE_CHECK 1;        UPDATE_CHECK=$RES;    SRC_UPDATE_CHECK=$RES_SRC
   resolve_num  UPDATE_CHECK_EVERY PR_AGENT_UPDATE_CHECK_EVERY 86400; UPDATE_CHECK_EVERY=$RES; SRC_UPDATE_CHECK_EVERY=$RES_SRC
   resolve_enum STACK_STYLE PR_AGENT_STACK_STYLE tip tip sequential; STACK_STYLE=$RES; SRC_STACK_STYLE=$RES_SRC
-  resolve_enum STACK_MERGE PR_AGENT_STACK_MERGE off off auto; STACK_MERGE=$RES; SRC_STACK_MERGE=$RES_SRC
+  resolve_enum STACK_MERGE PR_AGENT_STACK_MERGE on on off auto; STACK_MERGE=$RES; SRC_STACK_MERGE=$RES_SRC
 }
 
 FULL_CHECK_EVERY=10   # cycles; forces a full feedback fetch even if nothing looks changed

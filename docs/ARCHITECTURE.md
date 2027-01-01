@@ -37,7 +37,7 @@ first, `000-header.sh`, starts with the shebang instead.)
 | stack detection | `src/110-stack-detect.sh` | Chain detection: `chain_rows`/`chain_inflight`/`chain_frozen`/`find_chains` (union-find over the open same-repo PR cache — forks, duplicate heads, cycles, orphaned segments; active `merging`/`verifying` and parked `merge_blocked`/`merge_refused` members excluded from fresh discovery and their chains reconstructed from persisted `stack_members`), `chain_gate` (per-member readiness, pre-restack vs pre-merge conflict strictness), `chain_containment` (fetch + cached-head equality + bottom-up ancestry), `stack_key` (SHA-256 over ordered members/heads + destination SHA), `chain_gate_verdict` |
 | stack restack | `src/112-stack-restack.sh` | `restack_*` — per-run detached scratch-worktree rebase cascade with merge fallback, plumbing-state conflict detection, single `--atomic` push (`--force-with-lease` in rebase mode, ff-only in merge mode), clean-worktree repair, ordered lock acquisition with rollback, keyed backoff |
 | stack merge | `src/114-stack-merge.sh` | `repo_merge_caps`/`pr_auto_merge_armed`/`merge_tip`/`merge_sequential`/`merge_verify_cascade`/`stack_merge_run_locked`/`stack_merge_run` — in-flight topology persisted before the tip retarget, `--match-head-commit` pinning, pinned-head auto-merge polling without repeat `gh pr merge` calls, counted backoff for transient merge refusals (pending checks, unknown mergeability, and armed auto-merge stay neutral), permanent capability refusals parked immediately as `merge_refused` (cached negatives re-probed fresh so a stale cache never blocks a resume; an externally merged tip resumes through cascade verification), cascade verification with stray surfacing, phase-based resume, and executor-lock mutual exclusion across the whole orchestration |
-| stack watch + command | `src/116-stack-watch.sh` | `chain_idle`/`stack_acquire_locks`/`stack_fork_child`/`stack_scan` — watch-mode automation: the `CONCURRENCY` slot is waited for before synchronous lock acquisition, owner-aware stale lock recovery, one non-blocking transition per chain per cycle, and halted-merge exclusion (`merge_refused` bottoms, a `merge_blocked` bottom, or any recorded stray intersecting a rediscovered chain stay manual); `stack_print_chain`/`cmd_stack` — the `pr-agent stack` report and `--apply` entry |
+| stack watch + command | `src/116-stack-watch.sh` | `chain_idle`/`stack_acquire_locks`/`stack_child_adopt`/`stack_fork_child` (`auto`: restack + merge)/`stack_restack_child` (`on`: restack only, never enters `114`)/`chain_ready`/`stack_scan` — watch-mode automation: the `CONCURRENCY` slot is waited for before synchronous lock acquisition, owner-aware stale lock recovery, one non-blocking transition per chain per cycle, and halted-merge exclusion (`merge_refused` bottoms, a `merge_blocked` bottom, or any recorded stray intersecting a rediscovered chain stay manual); `stack_print_chain`/`cmd_stack` — the `pr-agent stack` report and `--apply` entry |
 | agent | `src/120-agent.sh` | `build_prompt`, `devin_flags` (permission mode, the optional `MODEL` pin as `--model`, then optional sandbox — emitted on every fresh/resumed invocation), `session_ids`/`new_session_id` (diff `devin list` before/after), `write_running_marker` (temp+`mv` atomic marker publication), `run_agent` (resume `devin -r` else start new; `ensure_worktree` rc 4 → `worktree_blocked`) |
 | per-PR check | `src/130-check.sh` | `check_pr` — the per-PR round; `skip_reason` |
 | watcher | `src/140-watcher.sh` | `watch_sweep_orphans` (startup cleanup that preserves live-owned locks/live agent pids, serializes stale-lock reclamation, and clears `.stale.*`/aged `.tmp.*` residue), `watch_loop` (re-cd's to `repo_dir` each cycle; re-probes `worktree_blocked` PRs via `still_blocked`), `pid_is_watcher`/`is_running`, `pr_sig`, `install_launchd` (fixed-env launchd plist — `PATH`/`HOME`/repo/state/`DEVIN_BIN`; ambient `DEVIN_MODEL` is not propagated), `cmd_on`, `kill_agents`, `cmd_off` |
@@ -141,6 +141,7 @@ for pr in $(targets):              # all open non-draft PRs (PR_AUTHOR_FILTER sc
     pr_sig unchanged && cycle % 10 != 0 → skip   # cheap dedupe vs full fetch
     while jobs -rp >= CONCURRENCY: sleep 2       # cap parallel rounds
     ( check_pr pr sig ) &
+STACK_MERGE=on (default) → stack_scan watch   # restack ready, out-of-date chains only (before sync)
 STACK_MERGE=auto → stack_scan watch   # advance in-flight chains, execute ready ones (before sync)
 MAIN_SYNC=1 → sync_scan watch      # catch branches fallen behind base (skips in-flight chain members)
 sleep INTERVAL
@@ -256,6 +257,32 @@ retried. `RST_LOCKS` records member locks released after the restack leg;
 `stack_merge_run` wrapper or inherited from the watch parent — held through
 the merge legs and released when the orchestrator returns (or at child exit).
 `pr-agent reset` clears the stack keys.
+
+### Restack-only watch (`STACK_MERGE=on`)
+
+```
+stack_scan (parent, each poll)
+  in-flight pass skipped — every in-flight transition is a merge step
+  per chain: skip merging/verifying/merge_blocked/merge_refused, halted strays,
+    any member failing the pre-restack gate
+  fetch origin/<base> once per poll, only when a chain passed the gate — the
+    chain key reads the local ref, which nothing else refreshes with MAIN_SYNC=0
+  skip when key == stack_blocked_key (backoff), or when phase is restacked and
+    key == stack_restacked_key (converged: no fork, push or log line)
+  chain_idle → CONCURRENCY slot → stack_acquire_locks → record STACK_CLAIMED
+  ( stack_restack_child bottom members ) &
+stack_restack_child
+  stack_child_adopt                  # same lock handoff + traps as the auto child
+  refresh_prs 0 → re-check phase and gate under the locks (the slot wait may have
+    outlived an approval, or a manual --apply may have started a merge)
+  restack_run → log only a push, a failure or a conflict halt
+```
+
+`stack_restack_child` calls `restack_run` directly, so no retarget or merge code
+is reachable from it. A chain that is current but was never stamped forks once,
+silently, so `restack_run_locked` can record its key. `STACK_CLAIMED` holds the
+members forked this poll: `sync_scan watch` skips them, since a sync queued for
+the restack's slot would otherwise start on a stale "behind" verdict.
 
 ### Feedback filtering (`filter_feedback`)
 
